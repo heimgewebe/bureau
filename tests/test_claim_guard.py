@@ -3586,6 +3586,15 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "head-drift",
         "base-drift",
         "dirty",
+        "dirty-approved",
+        "dirty-digest-mismatch",
+        "dirty-wrong-run",
+        "dirty-staged",
+        "dirty-untracked",
+        "dirty-content-drift",
+        "dirty-lost",
+        "dirty-prior-scope",
+        "dirty-current-scope",
         "missing-lease",
         "missing-canonical-branch-lease",
         "missing-physical-branch-lease",
@@ -3606,6 +3615,7 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
 def test_own_pr_continuation_reuses_exact_terminal_workspace(
     registry_factory, tmp_path, monkeypatch, case
 ):
+    import hashlib
     from dataclasses import replace
     from pathlib import Path
 
@@ -3614,7 +3624,14 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     root = registry_factory(1, mode="write")
     task_id = "BUR-TEST-001-T001"
     scope_path = root / "src/feature.py"
-    _t068_bind_task_scope(root, [f"path:{scope_path}"], isolation="worktree")
+    other_path = root / "src/other.py"
+    prior_scope = [f"path:{scope_path}"]
+    if case in {"dirty-prior-scope", "dirty-current-scope"}:
+        other_path.parent.mkdir(exist_ok=True)
+        other_path.write_text("original tracked file")
+    if case == "dirty-current-scope":
+        prior_scope.append(f"path:{other_path}")
+    _t068_bind_task_scope(root, prior_scope, isolation="worktree")
     baseline = init_clean_origin_main(root)
     git_output(root, "remote", "add", "origin", "git@github.com:heimgewebe/example.git")
     registry = Registry.load(root)
@@ -3693,6 +3710,47 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         pr = replace(pr, changed_paths=("src/feature.py", "src/foreign.py"))
     if case == "dirty":
         (workspace / "src/feature.py").write_text("unpublished foreign change")
+    dirty_approved = case.startswith("dirty-")
+    if dirty_approved:
+        (workspace / "src/feature.py").write_text("retained approved change")
+        paths = ["src/feature.py"]
+        if case in {"dirty-prior-scope", "dirty-current-scope"}:
+            (workspace / "src/other.py").write_text("approved but out of one scope")
+            paths.append("src/other.py")
+        patch = subprocess.check_output(
+            ["git", "-C", str(workspace), "diff", "--binary", "--no-ext-diff",
+             "--no-textconv", "--no-renames", "--no-color", "HEAD", "--"],
+        )
+        spec = json.loads(json.dumps(registry.tasks[task_id].raw))
+        if case == "dirty-prior-scope":
+            spec["execution"]["grabowski_resources"].append(f"path:{other_path}")
+        if case == "dirty-current-scope":
+            spec["execution"]["grabowski_resources"].remove(f"path:{other_path}")
+        spec.setdefault("metadata", {})["own_pr_retained_patch"] = {
+            "schema_version": 1,
+            "previous_run_id": prior["run_id"] if case != "dirty-wrong-run" else "wrong-run",
+            "head_oid": head,
+            "paths": paths,
+            "patch_sha256": (
+                hashlib.sha256(patch).hexdigest() if case != "dirty-digest-mismatch" else "0" * 64
+            ),
+        }
+        store.put_task_spec(
+            spec,
+            idempotency_key="own-pr-approved-retained-patch-r1",
+            expected_revision=None,
+            source="operator-intake-authorized-proposal",
+        )
+        dispatcher = Dispatcher(
+            registry, store,
+            open_pr_reservations_provider=lambda _registry: list(current),
+        )
+        if case == "dirty-staged":
+            git_output(workspace, "add", "src/feature.py")
+        if case == "dirty-untracked":
+            (workspace / "unexpected.txt").write_text("foreign")
+        if case == "dirty-lost":
+            (workspace / "src/feature.py").write_text("first useful change")
     current[:] = [pr]
     if case == "other-pr-conflict":
         current.append(_t068_reservation(number=100, paths=("src/feature.py",)))
@@ -3716,6 +3774,13 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         "incomplete",
         "scope-escape",
         "dirty",
+        "dirty-digest-mismatch",
+        "dirty-wrong-run",
+        "dirty-staged",
+        "dirty-untracked",
+        "dirty-lost",
+        "dirty-prior-scope",
+        "dirty-current-scope",
         "other-pr-conflict",
         "ordinary-unapproved",
         "automatic",
@@ -3738,6 +3803,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     )["intent"]
     proof = intent["operator_approval"]["own_pr_continuation"]
     assert proof["previous_run_id"] == prior["run_id"]
+    if dirty_approved:
+        assert proof["retained_patch"] == spec["metadata"]["own_pr_retained_patch"]
     assert intent["workspace"]["workspace_path"] == str(workspace)
     assert intent["workspace"]["workspace_branch"] == branch
     assert intent["workspace"]["baseline_commit"] == head
@@ -3755,6 +3822,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         "foreign-canonical-branch-lease": canonical_branch_key,
         "foreign-physical-branch-lease": physical_branch_key,
     }
+    if case == "dirty-content-drift":
+        (workspace / "src/feature.py").write_text("different unpublished change")
     if case == "head-drift":
         current[:] = [replace(pr, head_oid="c" * 40)]
     if case == "base-drift":
@@ -3777,7 +3846,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 "UPDATE leases SET owner_id='foreign-live-owner' WHERE resource_key=?",
                 (lease_cases[case],),
             )
-    if case in {"head-drift", "base-drift", "cleanup-race", "scope-drift"} | lease_cases.keys():
+    if case in {
+        "head-drift", "base-drift", "cleanup-race", "scope-drift", "dirty-content-drift",
+    } | lease_cases.keys():
         with pytest.raises(bureau_v2.legacy.StateError):
             dispatcher.commit_claim_intent(intent, binding, resource_db=db)
         assert len(store.list_runs()) == 1
@@ -3789,7 +3860,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     assert run["workspace_path"] == str(workspace)
     assert run["workspace_branch"] == branch
     assert git_output(workspace, "rev-parse", "HEAD") == head
-    assert (workspace / "src/feature.py").read_text() == "first useful change"
+    assert (workspace / "src/feature.py").read_text() == (
+        "retained approved change" if dirty_approved else "first useful change"
+    )
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"
     with pytest.raises(bureau_v2.legacy.StateError, match="transferred"):

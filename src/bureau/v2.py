@@ -2496,6 +2496,94 @@ def _repo_paths_overlap(left: str, right: str) -> bool:
     shared = min(len(left_parts), len(right_parts))
     return left_parts[:shared] == right_parts[:shared]
 
+def _own_pr_retained_patch(
+    task: legacy.Task,
+    repo: Path,
+    path: Path,
+    scope: dict[str, Any],
+    old_intent: dict[str, Any],
+    *,
+    previous_run_id: str,
+    head_oid: str,
+) -> dict[str, Any] | None:
+    """Bind a specifically approved, tracked-only retained patch, never adopt unknown edits.
+
+    The TaskSpec revision is already bound to the operator-approved claim. Its
+    optional exact patch binding does not grant authority: the original claim
+    scope, current scope and existing transfer/lease checks still apply.
+    """
+    def read_git(*args: str) -> bytes:
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith("GIT_")}
+        environment.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1",
+                            "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
+        try:
+            result = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(path),
+                 "-c", "core.fsmonitor=false", *args],
+                env=environment, capture_output=True, check=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise legacy.StateError("retained patch Git observation unavailable") from exc
+        return result.stdout
+
+    status_args = ("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                   "--ignore-submodules=none")
+    status = read_git(*status_args)
+    metadata = task.raw.get("metadata") or {}
+    approved = metadata.get("own_pr_retained_patch")
+    if not status:
+        if (isinstance(approved, dict)
+                and approved.get("previous_run_id") == previous_run_id
+                and approved.get("head_oid") == head_oid):
+            raise legacy.StateError("approved retained patch missing")
+        return None
+    if not isinstance(approved, dict):
+        raise legacy.StateError("unapproved dirty own PR continuation")
+    if (approved.get("schema_version") != 1
+            or approved.get("previous_run_id") != previous_run_id
+            or approved.get("head_oid") != head_oid
+            or not isinstance(approved.get("patch_sha256"), str)
+            or re.fullmatch(r"[a-f0-9]{64}", approved["patch_sha256"]) is None):
+        raise legacy.StateError("retained patch approval not bound to prior run and head")
+    entries = status.split(b"\0")
+    if entries.pop() != b"" or any(not entry.startswith(b" M ") for entry in entries):
+        raise legacy.StateError("retained patch contains staged, untracked or unsupported changes")
+    try:
+        paths = sorted(entry[3:].decode("utf-8") for entry in entries)
+    except UnicodeError as exc:
+        raise legacy.StateError("retained patch path is not UTF-8") from exc
+    if (not paths or len(set(paths)) != len(paths)
+            or approved.get("paths") != paths):
+        raise legacy.StateError("retained patch path set differs from approval")
+    prior_keys = old_intent.get("required_resource_keys")
+    if not isinstance(prior_keys, list):
+        raise legacy.StateError("retained patch prior scope unavailable")
+    for relative in paths:
+        parsed = PurePosixPath(relative)
+        target = path / relative
+        if (parsed.is_absolute() or ".." in parsed.parts
+                or parsed.as_posix() != relative or relative not in scope["paths"]
+                or "path:" + str(repo / relative) not in prior_keys
+                or target.resolve() != target
+                or not stat.S_ISREG(target.lstat().st_mode)):
+            raise legacy.StateError("retained patch outside exact original and current file scope")
+    patch = read_git("diff", "--binary", "--no-ext-diff", "--no-textconv",
+                     "--no-renames", "--no-color", "HEAD", "--")
+    observed = {
+        "schema_version": 1,
+        "previous_run_id": previous_run_id,
+        "head_oid": head_oid,
+        "paths": paths,
+        "patch_sha256": hashlib.sha256(patch).hexdigest(),
+    }
+    if (not patch or len(patch) > 8 * 1024 * 1024 or observed != approved
+            or read_git(*status_args) != status
+            or read_git("rev-parse", "HEAD").decode("ascii").strip() != head_oid):
+        raise legacy.StateError("retained patch preimage differs from approval")
+    return observed
+
+
 def _own_pr_continuation(
     connection: sqlite3.Connection,
     task: legacy.Task,
@@ -2600,9 +2688,12 @@ def _own_pr_continuation(
             or _current_followup_identity(repo) != _current_followup_identity(path)
             or _git(path, "branch", "--show-current").stdout.strip() != pr.branch
             or _git(path, "rev-parse", "HEAD").stdout.strip() != pr.head_oid
-            or _git(path, "status", "--porcelain").stdout.strip()
         ):
             return None
+        retained_patch = _own_pr_retained_patch(
+            task, repo, path, scope, old_intent,
+            previous_run_id=row["run_id"], head_oid=pr.head_oid,
+        )
         identity = _current_followup_identity(repo)
         source_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     except (
@@ -2625,6 +2716,7 @@ def _own_pr_continuation(
         "previous_run_id": row["run_id"],
         "previous_envelope_sha256": row["envelope_sha256"],
         "previous_workspace_state": row["workspace_state"],
+        **({"retained_patch": retained_patch} if retained_patch is not None else {}),
         "repository_identity_sha256": identity,
         "workspace": {
             "repository": str(repo),

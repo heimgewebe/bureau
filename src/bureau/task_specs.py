@@ -1309,11 +1309,23 @@ def put_runtime_refresh_protected_publication_activation(
 def current_projection(connection: sqlite3.Connection) -> dict[str, Any]:
     validate_schema(connection)
     tasks: dict[str, dict[str, Any]] = {}
-    for pointer in connection.execute(
-        "SELECT task_id,current_revision,spec_sha256,updated_at FROM task_specs ORDER BY task_id"
+    # One statement binds each pointer to its revision on the same read
+    # snapshot. LEFT JOIN preserves a missing revision as a hard failure;
+    # INNER JOIN would silently drop a corrupted pointer.
+    for row in connection.execute(
+        "SELECT p.task_id AS pointer_task_id,p.current_revision,"
+        "p.spec_sha256 AS pointer_digest,r.task_id,r.revision,r.parent_revision,"
+        "r.spec_sha256,r.spec_json,r.source,r.created_at "
+        "FROM task_specs p LEFT JOIN task_spec_revisions r "
+        "ON r.task_id=p.task_id AND r.revision=p.current_revision ORDER BY p.task_id"
     ):
-        item = get_current(connection, str(pointer["task_id"]))
-        assert item is not None
+        if row["task_id"] is None:
+            raise TaskSpecError(
+                f"unknown TaskSpec revision: {row['pointer_task_id']}@{row['current_revision']}"
+            )
+        item = _validated_row(row)
+        if item["spec_sha256"] != row["pointer_digest"]:
+            raise TaskSpecError("TaskSpec current pointer digest mismatch")
         tasks[item["task_id"]] = {
             "revision": item["revision"],
             "spec_sha256": item["spec_sha256"],

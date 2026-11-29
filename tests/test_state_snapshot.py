@@ -678,14 +678,35 @@ def test_snapshot_cli_rejects_auto_merge_before_publication(monkeypatch, tmp_pat
         ])
 
 
-def test_checked_in_public_snapshot_is_valid_if_present() -> None:
+def test_checked_in_public_state_artifact_is_valid_if_present() -> None:
     path = Path(__file__).parents[1] / state_snapshot.PUBLIC_SNAPSHOT_PATH
     if not path.exists():
-        pytest.skip("no public snapshot is checked in on this revision")
-    assert (
-        state_snapshot.validate_public_snapshot(state_snapshot.read_public_snapshot(path))["status"]
-        == "valid"
-    )
+        pytest.skip("no public state artifact is checked in on this revision")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("kind") == "bureau_public_state_pointer":
+        assert type(payload["schema_version"]) is int
+        assert {key: value for key, value in payload.items() if key != "note"} == {
+            "schema_version": 1,
+            "kind": "bureau_public_state_pointer",
+            "repository": "heimgewebe/bureau",
+            "snapshot_branch": state_snapshot.PUBLIC_BRANCH,
+            "snapshot_path": state_snapshot.PUBLIC_SNAPSHOT_PATH.as_posix(),
+            "snapshot_url": (
+                f"https://github.com/heimgewebe/bureau/blob/{state_snapshot.PUBLIC_BRANCH}/"
+                f"{state_snapshot.PUBLIC_SNAPSHOT_PATH.as_posix()}"
+            ),
+            "authority": "non-authoritative public transparency projection",
+        }
+        assert isinstance(payload.get("note"), str) and payload["note"].strip()
+        with pytest.raises(state_snapshot.StateSnapshotError):
+            state_snapshot.read_public_snapshot(path)
+    else:
+        assert (
+            state_snapshot.validate_public_snapshot(state_snapshot.read_public_snapshot(path))[
+                "status"
+            ]
+            == "valid"
+        )
 
 
 def test_state_snapshot_already_current_verifies_branch_without_review_pr(

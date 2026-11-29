@@ -1,64 +1,10 @@
 {
-  "counts": {
-    "tasks_by_state": {
-      "blocked": 3,
-      "cancelled": 401,
-      "inbox": 1,
-      "planned": 57,
-      "ready": 290,
-      "superseded": 81,
-      "verified": 789
-    },
-    "tasks_total": 1622
-  },
-  "event_checkpoint": {
-    "id": 19229
-  },
-  "frontier": {
-    "blocked": 1622,
-    "eligible": 0,
-    "tasks_by_effective_state": {
-      "blocked": 3,
-      "cancelled": 401,
-      "inbox": 1,
-      "planned": 57,
-      "ready": 53,
-      "stale": 0,
-      "superseded": 81,
-      "verified": 1026
-    },
-    "tasks_total": 1622
-  },
-  "generated_at": "2026-11-14T20:21:43.513070Z",
-  "kind": "bureau_public_state_snapshot",
-  "redaction": {
-    "fail_closed": true,
-    "forbidden_categories": [
-      "local_paths",
-      "secrets_and_credentials",
-      "prompt_material",
-      "raw_logs_and_traces",
-      "personally_identifying_information"
-    ],
-    "profile": "public-safe-v1",
-    "scanner": "recursive-key-and-value-marker-scan-v1",
-    "schema_version": 1
-  },
-  "release": {
-    "commit": "4954dcfaa5126fbf43f5457e6aec558ec413a091",
-    "schema_version": 1
-  },
-  "repository": "heimgewebe/bureau",
-  "roots": {
-    "public_receipt_identities": {
-      "count": 317,
-      "merkle_sha256": "947de105dcd5c25c9d3c85ca28c734b16f100265a23a9484b631fe5dc56d142c"
-    },
-    "public_task_identities": {
-      "count": 1622,
-      "merkle_sha256": "1495a7583c5427944533b646aaa516f9cf321b029a7391adf7b45d8e04d51663"
-    }
-  },
   "schema_version": 1,
-  "snapshot_sha256": "7b15188958a1b77c9256753f9e0f6955c66db6649a949447f31f5ea9ffaecb8c"
+  "kind": "bureau_public_state_pointer",
+  "repository": "heimgewebe/bureau",
+  "snapshot_branch": "automation/bureau-state-snapshot",
+  "snapshot_path": "registry/public-state.json",
+  "snapshot_url": "https://github.com/heimgewebe/bureau/blob/automation/bureau-state-snapshot/registry/public-state.json",
+  "authority": "non-authoritative public transparency projection",
+  "note": "This file on main is a pointer, not a state snapshot. Read the dedicated snapshot branch for the latest published aggregate counts and checkpoint; use the live Bureau StateStore for operational decisions."
 }

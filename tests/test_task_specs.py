@@ -86,6 +86,89 @@ def test_revision_cas_and_idempotent_replay(tmp_path: Path) -> None:
         )
 
 
+def test_current_projection_is_bound_and_has_constant_sql_count(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    for task_id in ("TEST-T003", "TEST-T001", "TEST-T002"):
+        store.put_task_spec(
+            _spec(task_id), idempotency_key=f"seed-{task_id}",
+            expected_revision=None, source="test",
+        )
+    store.put_task_spec(
+        _spec("TEST-T001", title="second"), idempotency_key="r2",
+        expected_revision=1, source="test",
+    )
+    with store.connect() as connection:
+        expected = {}
+        for task_id in ("TEST-T001", "TEST-T002", "TEST-T003"):
+            item = task_specs.get_current(connection, task_id)
+            expected[task_id] = {
+                "revision": item["revision"],
+                "spec_sha256": item["spec_sha256"],
+                "spec": item["spec"],
+            }
+        statements = []
+        connection.set_trace_callback(statements.append)
+        try:
+            actual = task_specs.current_projection(connection)
+        finally:
+            connection.set_trace_callback(None)
+    assert actual["tasks"] == expected
+    assert list(actual["tasks"]) == list(expected)
+    assert actual["tasks"]["TEST-T001"]["revision"] == 2
+    assert len(statements) == 4  # three schema checks and one projection query
+
+
+def test_current_projection_empty(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with store.connect() as connection:
+        assert task_specs.current_projection(connection) == {
+            "schema_version": task_specs.TASK_SPEC_PROJECTION_SCHEMA_VERSION,
+            "tasks": {},
+        }
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (
+            "UPDATE task_specs SET current_revision=999 WHERE task_id='TEST-T001'",
+            "unknown TaskSpec revision",
+        ),
+        (
+            "UPDATE task_specs SET spec_sha256='" + "f" * 64 + "' WHERE task_id='TEST-T001'",
+            "current pointer digest mismatch",
+        ),
+        (
+            "UPDATE task_spec_revisions SET spec_json='{}' WHERE task_id='TEST-T001'",
+            "TaskSpec id must be",
+        ),
+        (
+            "UPDATE task_spec_revisions SET spec_sha256='"
+            + "f" * 64 + "' WHERE task_id='TEST-T001'",
+            "revision digest mismatch",
+        ),
+        (
+            "UPDATE task_spec_revisions SET parent_revision=42 WHERE task_id='TEST-T001'",
+            "revision lineage is invalid",
+        ),
+    ],
+)
+def test_current_projection_fails_closed_on_corrupt_revision_or_pointer(
+    tmp_path: Path, sql: str, message: str,
+) -> None:
+    store = _store(tmp_path)
+    store.put_task_spec(
+        _spec(), idempotency_key="seed", expected_revision=None, source="test",
+    )
+    with store.connect() as connection:
+        # Corrupt only the disposable database, never the active StateStore.
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("PRAGMA ignore_check_constraints=ON")
+        connection.execute(sql)
+        with pytest.raises(task_specs.TaskSpecError, match=message):
+            task_specs.current_projection(connection)
+
+
 def test_task_spec_by_digest_reads_historical_revision_without_mutation(
     tmp_path: Path,
 ) -> None:

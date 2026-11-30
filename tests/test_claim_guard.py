@@ -3578,6 +3578,14 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
     "case",
     [
         "exact",
+        "remote-ahead",
+        "remote-ahead-dirty",
+        "remote-ahead-missing-lease",
+        "remote-ahead-hidden-index",
+        "remote-ahead-inflight",
+        "remote-ahead-post-effect-failure",
+        "remote-ahead-late-foreign",
+        "remote-diverged",
         "fork",
         "missing-origin",
         "wrong-task",
@@ -3698,6 +3706,25 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         base_branch="main",
         same_repository_head=True,
     )
+    local_head = head
+    if case.startswith("remote-"):
+        remote_checkout = tmp_path / "remote-pr-head"
+        remote_parent = baseline if case == "remote-diverged" else head
+        git_output(root, "worktree", "add", "--detach", str(remote_checkout), remote_parent)
+        (remote_checkout / "src").mkdir(exist_ok=True)
+        (remote_checkout / "src/feature.py").write_text("published descendant")
+        git_output(remote_checkout, "add", "src/feature.py")
+        git_output(remote_checkout, "commit", "-m", "remote-only advance")
+        head = git_output(remote_checkout, "rev-parse", "HEAD")
+        git_output(root, "worktree", "remove", str(remote_checkout))
+        pr = replace(pr, head_oid=head)
+        if case == "remote-ahead-dirty":
+            (workspace / "src/feature.py").write_text("local uncommitted work")
+        if case == "remote-ahead-hidden-index":
+            git_output(workspace, "update-index", "--assume-unchanged", "src/feature.py")
+        if case == "remote-ahead-inflight":
+            git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
+            (git_dir / "CHERRY_PICK_HEAD").write_text(head + "\n")
     if case == "fork":
         pr = replace(pr, head_repository="foreign/example", same_repository_head=False)
     if case == "missing-origin":
@@ -3769,6 +3796,10 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         return
     if case in {
         "fork",
+        "remote-ahead-dirty",
+        "remote-ahead-hidden-index",
+        "remote-ahead-inflight",
+        "remote-diverged",
         "missing-origin",
         "wrong-task",
         "incomplete",
@@ -3808,6 +3839,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     assert intent["workspace"]["workspace_path"] == str(workspace)
     assert intent["workspace"]["workspace_branch"] == branch
     assert intent["workspace"]["baseline_commit"] == head
+    assert git_output(workspace, "rev-parse", "HEAD") == local_head  # intent is read-only
     workspace_key = f"path:{workspace}"
     canonical_branch_key = f"repo:{root.resolve()}:branch:{branch}"
     physical_branch_key = f"repo:{workspace}:branch:{branch}"
@@ -3816,6 +3848,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     )
     lease_cases = {
         "missing-lease": workspace_key,
+        "remote-ahead-missing-lease": workspace_key,
         "missing-canonical-branch-lease": canonical_branch_key,
         "missing-physical-branch-lease": physical_branch_key,
         "foreign-lease": workspace_key,
@@ -3836,7 +3869,11 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     binding, db = coordinated_lease_database(
         tmp_path / "new-leases",
         intent,
-        omit={lease_cases[case]} if case.startswith("missing-") else None,
+        omit=(
+            {lease_cases[case]}
+            if case.startswith("missing-") or case == "remote-ahead-missing-lease"
+            else None
+        ),
     )
     if case.startswith("foreign-"):
         import sqlite3
@@ -3852,7 +3889,47 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         with pytest.raises(bureau_v2.legacy.StateError):
             dispatcher.commit_claim_intent(intent, binding, resource_db=db)
         assert len(store.list_runs()) == 1
+        if case != "cleanup-race":
+            assert git_output(workspace, "rev-parse", "HEAD") == local_head
         return
+    if case == "remote-ahead-late-foreign":
+        observe_prs = dispatcher._open_pr_reservations
+        observations = 0
+
+        def late_foreign(*args, **kwargs):
+            nonlocal observations
+            observations += 1
+            observed = observe_prs(*args, **kwargs)
+            if observations > 1:
+                observed.append(_t068_reservation(number=100, paths=("src/feature.py",)))
+            return observed
+
+        monkeypatch.setattr(dispatcher, "_open_pr_reservations", late_foreign)
+        with pytest.raises(bureau_v2.legacy.StateError, match="scope changed"):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        return
+    if case == "remote-ahead-post-effect-failure":
+        materialize = bureau_v2._materialize_own_pr_fast_forward
+
+        def interrupted(*args, **kwargs):
+            materialize(*args, **kwargs)
+            raise bureau_v2.legacy.StateError("simulated failure after fast-forward")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bureau_v2, "_materialize_own_pr_fast_forward", interrupted)
+            with pytest.raises(bureau_v2.legacy.StateError, match="simulated failure"):
+                dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == head
+        with pytest.raises(bureau_v2.legacy.StateError):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        intent = dispatcher.claim_intent(
+            "recovery-worker", ("repository",), task_id=task_id, approved=True,
+        )["intent"]
+        assert "fast_forward" not in intent["operator_approval"]["own_pr_continuation"]
+        binding, db = coordinated_lease_database(tmp_path / "recovery-leases", intent)
     result = dispatcher.checkout_claim_intent(intent, binding, resource_db=db)
     assert result["status"] == "claimed"
     run = result["run"]
@@ -3861,7 +3938,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     assert run["workspace_branch"] == branch
     assert git_output(workspace, "rev-parse", "HEAD") == head
     assert (workspace / "src/feature.py").read_text() == (
-        "retained approved change" if dirty_approved else "first useful change"
+        "retained approved change" if dirty_approved
+        else "published descendant" if case.startswith("remote-ahead") else "first useful change"
     )
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"

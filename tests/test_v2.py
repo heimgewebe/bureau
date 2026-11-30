@@ -168,7 +168,7 @@ def test_claim_coordination_status_ignores_unrelated_newer_task_spec(
             expected_revision=current["revision"],
             source="test-newer-registry",
         )
-    with pytest.raises(StateError, match="unknown resource repo.newer"):
+    with pytest.raises(StateError, match=r"unknown resource repo\.newer"):
         Dispatcher(registry, store)
 
     state_db = tmp_path / "state" / "bureau.sqlite3"

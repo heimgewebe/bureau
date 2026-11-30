@@ -3696,7 +3696,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         if case == "orphaned-external":
             with store.immediate() as connection:
                 connection.execute(
-                    "UPDATE runs SET external_system='test',external_id='still-bound' WHERE run_id=?",
+                    "UPDATE runs SET external_system='test',external_id='still-bound' "
+                    "WHERE run_id=?",
                     (prior["run_id"],),
                 )
         if case == "orphaned-missing-event":

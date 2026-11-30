@@ -149,6 +149,43 @@ def claim_and_complete(root: Path, tmp_path: Path, monkeypatch):
     return registry, store, run, receipt
 
 
+def test_claim_coordination_status_ignores_unrelated_newer_task_spec(
+    registry_factory, tmp_path, monkeypatch, capsys
+):
+    root = registry_factory(2)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    store.import_registry_task_specs(registry)
+    other = next(task_id for task_id in registry.tasks if task_id != run["task_id"])
+    current = store.task_spec(other)
+    spec = json.loads(json.dumps(current["spec"]))
+    spec["claims"][0]["resource"] = "repo.newer"
+    with store.immediate() as connection:
+        task_specs._put_validated_material(
+            connection,
+            spec,
+            idempotency_key="test-newer-resource",
+            expected_revision=current["revision"],
+            source="test-newer-registry",
+        )
+    with pytest.raises(StateError, match="unknown resource repo.newer"):
+        Dispatcher(registry, store)
+
+    state_db = tmp_path / "state" / "bureau.sqlite3"
+    args = ["--root", str(root), "--state-db", str(state_db), "--json", "--json-envelope"]
+    code = bureau_cli.main([*args, "claim-coordination-status", run["run_id"]])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0, output
+    assert output["result"]["run"]["run_id"] == run["run_id"]
+    assert output["result"]["status"] == "uncoordinated"
+
+    code = bureau_cli.main([*args, "claim-coordination-status", "missing-run"])
+    output = json.loads(capsys.readouterr().out)
+    assert code != 0
+    assert "unknown run missing-run" in json.dumps(output)
+    assert "repo.newer" not in json.dumps(output)
+
+
 def test_schema_contract_rejects_missing_goal(registry_factory):
     root = registry_factory(1)
     initiative = root / "registry/initiatives/main.json"

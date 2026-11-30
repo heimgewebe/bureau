@@ -116,6 +116,7 @@ def test_validation_tiers_preserve_full_final_check_and_real_admission_checks():
     assert "validate-admission: lint systemkatalog-boundary" in makefile
     assert "PYTHONPATH=src python -m bureau.cli --root . check" in makefile
     assert "PYTHONPATH=src pytest tests/test_bureau.py" in makefile
+    assert "test:\n\tPYTHONPATH=src pytest --durations=20\n" in makefile
 
 @pytest.mark.parametrize(
     "case",

@@ -20,7 +20,7 @@ systemkatalog-boundary:
 	PYTHONPATH=src python -m bureau.systemkatalog_boundary --root . --json >/dev/null
 
 test:
-	PYTHONPATH=src pytest
+	PYTHONPATH=src pytest --durations=20
 
 lint:
 	ruff check src tests

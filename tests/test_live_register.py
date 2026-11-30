@@ -1187,3 +1187,26 @@ def test_operator_context_is_candidate_only(registry_factory, tmp_path) -> None:
             source="test",
             operator_context={"idempotency_key": "forbidden"},
         )
+
+def test_live_list_cli_repository_selector_parity(registry_factory, tmp_path, capsys):
+    root, _registry, store = setup_live(registry_factory, tmp_path)
+    (root / "registry/resources/heim-pc.json").write_text(json.dumps({
+        "schema_version": 1, "id": "repo.heim-pc", "type": "git-repository",
+        "parent": "root", "path": str(root / "heim-pc"),
+        "github_slug": "heimgewebe/heim-pc",
+    }), encoding="utf-8")
+    registry = Registry.load(root)
+    event = live_register_record(
+        registry, store, kind="candidate_task", repo="repo.heim-pc", title="Alias parity",
+    )
+    base = ["--root", str(root), "--state-db", str(store.path), "--json", "live-list"]
+    results = []
+    for selector in ("heim-pc", "heimgewebe/heim-pc", "repo.heim-pc"):
+        assert bureau_cli.main([*base, "--repo", selector]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["filters"]["repo"] == "repo.heim-pc"
+        assert [x["event_id"] for x in result["records"]] == [event["event_id"]]
+        results.append(result)
+    assert results[0]["summary"] == results[1]["summary"] == results[2]["summary"]
+    assert bureau_cli.main([*base, "--repo", "unknown"]) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "unknown-read-repository-selector"

@@ -14,6 +14,7 @@ from bureau.github_repository import (
     canonical_slug_from_pull_requests,
     classify_repository_identities,
     resolve_github_repository,
+    resolve_read_repository_resource,
     validate_github_repository_slug,
 )
 from bureau.legacy import Registry, Resource, ValidationError
@@ -423,3 +424,33 @@ def test_classification_grants_no_new_authority():
     assert "branch deletion or dirty-state authority" in metadata["does_not_establish"]
     assert "merge readiness" in metadata["does_not_establish"]
     assert "claim or queue authority" in metadata["does_not_establish"]
+
+def test_read_selector_resolves_registry_identity_without_changing_write_resolver(
+    registry_factory,
+) -> None:
+    root = registry_factory()
+    registry = Registry.load(root)
+    registry.resources["repo.heim-pc"] = Resource(
+        id="repo.heim-pc", type="git-repository", parent="root", capacity=None,
+        path=str(root / "heim-pc"), github_slug="heimgewebe/heim-pc", grabowski_key=None,
+    )
+    for selector in ("heim-pc", "heimgewebe/heim-pc", "repo.heim-pc"):
+        resource = resolve_read_repository_resource(registry, selector)
+        assert resource == "repo.heim-pc"
+        assert resolve_github_repository(registry, repo_resource=resource).repository == (
+            "heimgewebe/heim-pc"
+        )
+    assert resolve_read_repository_resource(registry, "repo.alpha") == "repo.alpha"
+    with pytest.raises(RepositoryIdentifierError) as missing:
+        resolve_read_repository_resource(registry, "unknown")
+    assert missing.value.code == "unknown-read-repository-selector"
+    registry.resources["repo.other"] = Resource(
+        id="repo.other", type="git-repository", parent="root", capacity=None,
+        path=str(root / "other"), github_slug="another/heim-pc", grabowski_key=None,
+    )
+    with pytest.raises(RepositoryIdentifierError) as ambiguous:
+        resolve_read_repository_resource(registry, "heim-pc")
+    assert ambiguous.value.code == "ambiguous-read-repository-selector"
+    assert resolve_read_repository_resource(registry, "heimgewebe/heim-pc") == "repo.heim-pc"
+    with pytest.raises(RepositoryIdentifierError):
+        resolve_github_repository(registry, legacy_repo="heim-pc")

@@ -1003,3 +1003,33 @@ def test_projection_exposes_bounded_control_plane_metrics(registry_factory) -> N
     assert control["metrics"]["intake"]["source"] == (
         "StateStore Live Register candidate projection"
     )
+
+def test_cli_status_projection_read_repository_selector_parity(
+    registry_factory, capsys, monkeypatch
+) -> None:
+    root = registry_factory()
+    (root / "registry/resources/heim-pc.json").write_text(json.dumps({
+        "schema_version": 1, "id": "repo.heim-pc", "type": "git-repository",
+        "parent": "root", "path": str(root / "heim-pc"),
+        "github_slug": "heimgewebe/heim-pc",
+    }), encoding="utf-8")
+    observed = []
+
+    def fake_observe(observation_root, *, repository, registry, state_db, state_root):
+        observed.append(repository)
+        return github_observation(None)
+
+    monkeypatch.setattr("bureau.github_observer.observe_pull_requests", fake_observe)
+    base = [
+        "--root", str(root), "--state-root", str(root / "no-state"), "--json",
+        "status-projection", "--github-max-age", "999999999",
+    ]
+    for selector in ("heim-pc", "heimgewebe/heim-pc", "repo.heim-pc"):
+        assert main([*base, "--repo", selector]) == 0
+        assert json.loads(capsys.readouterr().out)["github_observation"]["healthy"] is True
+    assert observed == ["heimgewebe/heim-pc"] * 3
+    assert main([*base, "--repo", "unknown"]) == 0
+    blocked = json.loads(capsys.readouterr().out)["github_observation"]
+    assert blocked["healthy"] is False
+    assert "unknown-read-repository-selector" in blocked["blocked_reason"]
+    assert len(observed) == 3

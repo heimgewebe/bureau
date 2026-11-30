@@ -6843,6 +6843,28 @@ class Dispatcher(legacy.Dispatcher):
                 self.registry, self.store, task, intent, lease_binding, resource_db,
                 runtime_identity=self.runtime_identity,
             )
+        # Refresh the provider and physical convergence proof before opening
+        # the StateStore write transaction. Unrelated heartbeat/dispatch writers
+        # must remain free while the provider or Git observation is slow.
+        if continuation is not None and "fast_forward" in continuation:
+            fresh_effect_prs = self._open_pr_reservations(strict=True, target_task=task)
+            with self.store.connect() as state_connection:
+                effect_overlays = self.store.overlays(state_connection, self.registry)
+                if not _own_pr_continuation_commit_matches(
+                    continuation, _own_pr_continuation(
+                        state_connection, task, fresh_effect_prs, self.registry
+                    ),
+                ):
+                    raise legacy.StateError(
+                        "own PR continuation changed before convergence transfer"
+                    )
+            if _task_open_pr_scope_assessment(
+                task, fresh_effect_prs, self.registry, effect_overlays, continuation=continuation,
+            ) != fresh_open_pr_scope:
+                raise legacy.StateError("open PR scope changed at convergence transfer")
+            # The existing in-transaction continuation and eligibility checks
+            # consume the freshest observation, never perform provider I/O.
+            fresh_open_pr_reservations = fresh_effect_prs
         envelope: dict[str, Any]
         run: dict[str, Any]
         with self.store.immediate() as connection:
@@ -7049,22 +7071,14 @@ class Dispatcher(legacy.Dispatcher):
             envelope_sha = legacy.sha256_json(envelope)
             request_id = f"{intent['run_id']}:dispatch-1"
             if continuation is not None and "fast_forward" in continuation:
-                # The operator's checkout effect must already be complete.
-                # Revalidate live PR/scope and exact physical postimage before
-                # ownership transfer; no Git mutation in this transaction.
-                assert normalized_lease is not None
-                assert isinstance(lease_binding, dict)
-                fresh_effect_prs = self._open_pr_reservations(strict=True, target_task=task)
-                if not _own_pr_continuation_commit_matches(
-                    continuation, _own_pr_continuation(
-                        connection, task, fresh_effect_prs, self.registry
-                    ),
-                ):
-                    raise legacy.StateError(
-                        "own PR continuation changed before convergence transfer"
-                    )
+                # The latest provider observation and full convergence proof
+                # were obtained before the write transaction. Recheck the
+                # scope against the actual transaction overlays and live leases.
+                if normalized_lease is None or not isinstance(lease_binding, dict):
+                    raise legacy.StateError("own PR convergence lease binding unavailable")
                 if _task_open_pr_scope_assessment(
-                    task, fresh_effect_prs, self.registry, overlays, continuation=continuation,
+                    task, fresh_open_pr_reservations, self.registry, overlays,
+                    continuation=continuation,
                 ) != fresh_open_pr_scope:
                     raise legacy.StateError("open PR scope changed at convergence transfer")
                 try:

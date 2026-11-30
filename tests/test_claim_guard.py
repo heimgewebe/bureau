@@ -3592,6 +3592,7 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "remote-ahead-post-effect-failure",
         "remote-ahead-late-foreign",
         "remote-ahead-independent-lease-writer",
+        "remote-ahead-independent-state-writer",
         "remote-ahead-not-materialized",
         "remote-ahead-partial-effect",
         "remote-ahead-late-index-missing",
@@ -3991,7 +3992,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         assert len(store.list_runs()) == 1
         assert git_output(workspace, "rev-parse", "HEAD") == head
         return
-    if case == "remote-ahead-independent-lease-writer":
+    if case in {"remote-ahead-independent-lease-writer",
+                "remote-ahead-independent-state-writer"}:
         import sqlite3
 
         observe_prs = dispatcher._open_pr_reservations
@@ -4003,10 +4005,16 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             observed = observe_prs(*args, **kwargs)
             if observations > 1:
                 # Actual independent write during the final provider observation.
-                # The shared resource DB must not already be pinned.
-                with sqlite3.connect(db, timeout=0) as writer:
-                    writer.execute("INSERT INTO metadata(key,value) VALUES (?,?)",
-                                   ("unrelated-writer-observed", "yes"))
+                if case == "remote-ahead-independent-lease-writer":
+                    with sqlite3.connect(db, timeout=0) as writer:
+                        writer.execute("INSERT INTO metadata(key,value) VALUES (?,?)",
+                                       ("unrelated-writer-observed", "yes"))
+                else:
+                    with sqlite3.connect(store.path, timeout=0) as writer:
+                        writer.execute(
+                            "CREATE TABLE IF NOT EXISTS unrelated_writer_observed (value TEXT)"
+                        )
+                        writer.execute("INSERT INTO unrelated_writer_observed VALUES ('yes')")
             return observed
 
         monkeypatch.setattr(dispatcher, "_open_pr_reservations", independent_writer)
@@ -4050,6 +4058,13 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         with sqlite3.connect(db) as reader:
             assert reader.execute(
                 "SELECT value FROM metadata WHERE key=?", ("unrelated-writer-observed",),
+            ).fetchone() == ("yes",)
+    if case == "remote-ahead-independent-state-writer":
+        import sqlite3
+
+        with sqlite3.connect(store.path) as reader:
+            assert reader.execute(
+                "SELECT value FROM unrelated_writer_observed",
             ).fetchone() == ("yes",)
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"

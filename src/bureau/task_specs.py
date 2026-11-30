@@ -674,7 +674,8 @@ def _validated_row(row: Mapping[str, Any]) -> dict[str, Any]:
     task_id = str(row["task_id"])
     if canonical["id"] != task_id:
         raise TaskSpecError("TaskSpec revision id does not match row task_id")
-    digest = task_spec_digest(canonical)
+    # The canonical object is already normalized; hash it without a second round-trip.
+    digest = legacy.sha256_json(canonical)
     if digest != row["spec_sha256"]:
         raise TaskSpecError("TaskSpec revision digest mismatch")
     revision = int(row["revision"])

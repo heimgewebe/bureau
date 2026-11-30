@@ -2584,13 +2584,165 @@ def _own_pr_retained_patch(
     return observed
 
 
-def _own_pr_continuation(
+def _own_pr_convergence_git(path: Path, *args: str) -> bytes:
+    """Read-only Git observation for retained-worktree continuation."""
+    from .repo_scan import _git_env
+
+    env = {**_git_env(), "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path),
+             "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-c", "merge.autostash=false", "-c", "submodule.recurse=false",
+             "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+            env=env, capture_output=True, check=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise legacy.StateError("own PR convergence Git observation failed") from exc
+    return result.stdout
+
+
+def _own_pr_convergence_observation(path: Path, branch: str) -> dict[str, Any]:
+    """Prove clean physical checkout, without trusting hidden index flags."""
+    def read(*args: str) -> bytes:
+        return _own_pr_convergence_git(path, *args)
+
+    try:
+        if (
+            Path(os.fsdecode(read("rev-parse", "--show-toplevel").strip())) != path
+            or read("symbolic-ref", "--short", "HEAD").decode("utf-8").strip() != branch
+            or read("rev-parse", "--is-shallow-repository").strip() != b"false"
+            or read("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                    "--ignore-submodules=none")
+        ):
+            raise legacy.StateError("own PR convergence requires a clean attached full checkout")
+        git_dir = Path(os.fsdecode(read("rev-parse", "--absolute-git-dir").strip()))
+        common_raw = Path(os.fsdecode(read("rev-parse", "--git-common-dir").strip()))
+        common = (path / common_raw).resolve() if not common_raw.is_absolute() else common_raw
+        if any((git_dir / marker).exists() or (git_dir / marker).is_symlink() for marker in (
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
+            "rebase-merge", "rebase-apply", "sequencer", "index.lock",
+        )):
+            raise legacy.StateError("own PR convergence has an in-flight Git operation")
+        index = (git_dir / "index").lstat()
+        if not stat.S_ISREG(index.st_mode) or index.st_nlink != 1:
+            raise legacy.StateError("own PR convergence index identity unavailable")
+        flags = read("ls-files", "-v", "-z").split(b"\0")
+        stages = read("ls-files", "--stage", "-z")
+        if any(not entry.startswith(b"H ") for entry in flags if entry) or any(
+            entry.startswith(b"160000 ") or entry.split(b"\t", 1)[0].split(b" ")[-1] != b"0"
+            for entry in stages.split(b"\0") if entry
+        ):
+            raise legacy.StateError("own PR convergence has hidden index flags or submodules")
+        identities = []
+        for directory in (path, git_dir, common):
+            observed = directory.lstat()
+            if directory.resolve() != directory or not stat.S_ISDIR(observed.st_mode):
+                raise legacy.StateError("own PR convergence physical identity unavailable")
+            identities.append([str(directory), observed.st_dev, observed.st_ino])
+        head = read("rev-parse", "HEAD").decode("ascii").strip()
+        if not _GIT_OID_RE.fullmatch(head):
+            raise legacy.StateError("own PR convergence HEAD invalid")
+        return {"head": head, "physical_identity": identities,
+                "index_sha256": hashlib.sha256(stages).hexdigest()}
+    except legacy.StateError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise legacy.StateError("own PR convergence checkout observation failed") from exc
+
+
+def _own_pr_fast_forward_proof(path: Path, branch: str, target: str) -> dict[str, Any]:
+    preimage = _own_pr_convergence_observation(path, branch)
+    if preimage["head"] == target or not _GIT_OID_RE.fullmatch(target):
+        raise legacy.StateError("own PR convergence requires a strict descendant")
+    if _own_pr_convergence_git(path, "cat-file", "-t", target).strip() != b"commit":
+        raise legacy.StateError("own PR convergence exact commit unavailable")
+    _own_pr_convergence_git(path, "merge-base", "--is-ancestor", preimage["head"], target)
+    if any(entry.startswith(b"160000 ") for entry in
+           _own_pr_convergence_git(path, "ls-tree", "-r", "-z", target).split(b"\0")):
+        raise legacy.StateError("own PR convergence target has submodules")
+    # Ignored local files are not included in porcelain status. Reject both
+    # exact and ancestor/descendant collisions with the target tracked tree.
+    target_paths = set(
+        _own_pr_convergence_git(path, "ls-tree", "-r", "--name-only", "-z", target).split(b"\0")
+    ) - {b""}
+    target_ancestors = set()
+    for entry in target_paths:
+        parts = entry.split(b"/")
+        target_ancestors.update(b"/".join(parts[:i]) for i in range(1, len(parts)))
+    ignored = _own_pr_convergence_git(
+        path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+    ).split(b"\0")
+    for entry in ignored:
+        entry = entry.rstrip(b"/")
+        if not entry:
+            continue
+        parts = entry.split(b"/")
+        if (entry in target_paths or entry in target_ancestors
+                or any(b"/".join(parts[:i]) in target_paths for i in range(1, len(parts)))):
+            raise legacy.StateError("own PR convergence target collides with ignored local data")
+    if _own_pr_convergence_observation(path, branch) != preimage:
+        raise legacy.StateError("own PR convergence preimage changed")
+    return {"schema_version": 1, "materialization": "operator-branch-cas-v1",
+            "target": target, "preimage": preimage}
+
+
+def _own_pr_continuation_commit_matches(
+    expected: dict[str, Any], observed: dict[str, Any] | None,
+) -> bool:
+    """Accept only the exact already-materialized operator target.
+
+    The issued intent records the clean strict-descendant proof. The pickup
+    operator owns the Git effect under the acquired path/branch leases. Bureau
+    neither runs a checkout mutation nor holds a global resource-store lock
+    during Git; it independently verifies the same retained physical checkout
+    and complete existing continuation contract before transferring ownership.
+    """
+    proof = expected.get("fast_forward")
+    if proof is None:
+        return expected == observed
+    if (
+        not isinstance(proof, dict)
+        or proof.get("schema_version") != 1
+        or proof.get("materialization") != "operator-branch-cas-v1"
+        or proof.get("target") != expected.get("head_oid")
+        or observed is None
+        or "retained_patch" in observed
+        or {key: value for key, value in expected.items() if key != "fast_forward"} != observed
+    ):
+        return False
+    try:
+        workspace = expected["workspace"]
+        path = Path(workspace["workspace_path"])
+        preimage = proof["preimage"]
+        target = proof["target"]
+        old_head = preimage["head"]
+        if old_head == target or not _GIT_OID_RE.fullmatch(old_head):
+            return False
+        actual = _own_pr_convergence_observation(path, workspace["workspace_branch"])
+        if (
+            actual["head"] != target
+            or actual["physical_identity"] != preimage["physical_identity"]
+        ):
+            return False
+        _own_pr_convergence_git(path, "merge-base", "--is-ancestor", old_head, target)
+        return _own_pr_convergence_observation(path, workspace["workspace_branch"]) == actual
+    except (KeyError, TypeError, ValueError, OSError, legacy.StateError):
+        return False
+
+
+_OwnPrContinuationState = tuple[
+    OpenPullRequestReservation, dict[str, Any], dict[str, Any], dict[str, Any]
+]
+
+
+def _own_pr_continuation_state(
     connection: sqlite3.Connection,
     task: legacy.Task,
     reservations: list[legacy.Reservation],
     registry: Registry,
-) -> dict[str, Any] | None:
-    """Derive a single exact continuation from a terminal run and live PR scope."""
+) -> _OwnPrContinuationState | None:
+    """Check persisted prior-run/workspace lineage and scope, without Git or provider I/O."""
     if (
         task.mode != "interactive-agent"
         or not _task_uses_worktree_workspace(task)
@@ -2641,7 +2793,7 @@ def _own_pr_continuation(
     ).fetchone()
     if (
         row is None
-        or row["state"] != "failed"
+        or row["state"] not in {"failed", "orphaned"}
         or row["workspace_state"] not in {"active", "preserved"}
         or row["repository_path"] != scope["repository"]
         or row["workspace_branch"] != pr.branch
@@ -2649,6 +2801,11 @@ def _own_pr_continuation(
         or not row["workspace_path"]
         or row["workspace_path"] != row["stored_path"]
     ):
+        return None
+    orphaned = row["state"] == "orphaned"
+    # Reuse the native stale-orphan lifecycle predicate, without closing or
+    # rewriting the historical run. A missing heartbeat alone is insufficient.
+    if orphaned and _historical_orphaned_closeout_precondition_reason(connection, row) is not None:
         return None
     if (
         connection.execute(
@@ -2678,6 +2835,20 @@ def _own_pr_continuation(
             or old_workspace["baseline_commit"] != row["stored_baseline"]
         ):
             return None
+    except (KeyError, TypeError, ValueError, legacy.StateError):
+        return None
+    return pr, scope, dict(row), old_intent
+
+
+def _own_pr_continuation_observation(
+    task: legacy.Task, state: _OwnPrContinuationState | None,
+) -> dict[str, Any] | None:
+    """Perform full read-only checkout observation from one captured lineage."""
+    if state is None:
+        return None
+    pr, scope, row, old_intent = state
+    orphaned = row["state"] == "orphaned"
+    try:
         repo = Path(scope["repository"])
         path = Path(row["workspace_path"])
         if (
@@ -2687,13 +2858,28 @@ def _own_pr_continuation(
             or (_github_repository_for_path(repo) or "").casefold() != pr.repository.casefold()
             or _current_followup_identity(repo) != _current_followup_identity(path)
             or _git(path, "branch", "--show-current").stdout.strip() != pr.branch
-            or _git(path, "rev-parse", "HEAD").stdout.strip() != pr.head_oid
         ):
             return None
-        retained_patch = _own_pr_retained_patch(
-            task, repo, path, scope, old_intent,
-            previous_run_id=row["run_id"], head_oid=pr.head_oid,
-        )
+        fast_forward = None
+        retained_patch = None
+        if orphaned:
+            # An automatically orphaned run may transfer its already-published
+            # exact clean checkout only. Never transport a dirty patch or
+            # authorize a new Git effect from that weaker terminal state.
+            if (task.raw.get("metadata") or {}).get("own_pr_retained_patch") is not None:
+                return None
+            if _own_pr_convergence_observation(path, pr.branch)["head"] != pr.head_oid:
+                return None
+        elif _git(path, "rev-parse", "HEAD").stdout.strip() == pr.head_oid:
+            retained_patch = _own_pr_retained_patch(
+                task, repo, path, scope, old_intent,
+                previous_run_id=row["run_id"], head_oid=pr.head_oid,
+            )
+        else:
+            # Never rebase or transport an approved dirty retained patch across heads.
+            if (task.raw.get("metadata") or {}).get("own_pr_retained_patch") is not None:
+                return None
+            fast_forward = _own_pr_fast_forward_proof(path, pr.branch, pr.head_oid)
         identity = _current_followup_identity(repo)
         source_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     except (
@@ -2716,7 +2902,9 @@ def _own_pr_continuation(
         "previous_run_id": row["run_id"],
         "previous_envelope_sha256": row["envelope_sha256"],
         "previous_workspace_state": row["workspace_state"],
+        **({"previous_run_state": "orphaned"} if orphaned else {}),
         **({"retained_patch": retained_patch} if retained_patch is not None else {}),
+        **({"fast_forward": fast_forward} if fast_forward is not None else {}),
         "repository_identity_sha256": identity,
         "workspace": {
             "repository": str(repo),
@@ -2726,6 +2914,17 @@ def _own_pr_continuation(
             "source_head_at_intent": source_head,
         },
     }
+
+
+def _own_pr_continuation(
+    connection: sqlite3.Connection,
+    task: legacy.Task,
+    reservations: list[legacy.Reservation],
+    registry: Registry,
+) -> dict[str, Any] | None:
+    return _own_pr_continuation_observation(
+        task, _own_pr_continuation_state(connection, task, reservations, registry),
+    )
 
 
 def _task_open_pr_scope_assessment(
@@ -6631,12 +6830,22 @@ class Dispatcher(legacy.Dispatcher):
             else []
         )
         continuation = approval_data.get("own_pr_continuation")
+        convergence = continuation is not None and (
+            "fast_forward" in continuation or continuation.get("previous_run_state") == "orphaned"
+        )
         with self.store.connect() as state_connection:
             fresh_overlays = self.store.overlays(state_connection, self.registry)
-            if continuation is not None and continuation != _own_pr_continuation(
-                state_connection, task, fresh_open_pr_reservations, self.registry
+            if (
+                continuation is not None and not convergence
+                and not _own_pr_continuation_commit_matches(
+                    continuation, _own_pr_continuation(
+                        state_connection, task, fresh_open_pr_reservations, self.registry
+                    ),
+                )
             ):
-                raise legacy.StateError("own PR continuation changed after intent")
+                raise legacy.StateError(
+                    "own PR continuation changed or not materialized after intent"
+                )
         fresh_open_pr_scope = _task_open_pr_scope_assessment(
             task, fresh_open_pr_reservations, self.registry, fresh_overlays,
             continuation=continuation,
@@ -6690,6 +6899,43 @@ class Dispatcher(legacy.Dispatcher):
                 self.registry, self.store, task, intent, lease_binding, resource_db,
                 runtime_identity=self.runtime_identity,
             )
+        # For the new convergence paths, verify live exclusive checkout leases
+        # before the full provider/Git observation. Only persisted lineage,
+        # scope and live lease checks are repeated under the StateStore lock.
+        convergence_state = None
+        if convergence:
+            if not isinstance(lease_binding, dict):
+                raise legacy.StateError("own PR convergence lease binding unavailable")
+            try:
+                runtime_refresh.validate_live_lease_binding(
+                    intent, lease_binding, resource_db=resource_db,
+                    min_remaining_seconds=COORDINATED_CLAIM_MIN_LEASE_SECONDS,
+                    required_metadata={
+                        "task_id": task.id, "run_id": intent["run_id"],
+                        "claim_intent_sha256": intent["intent_sha256"],
+                    },
+                )
+            except runtime_refresh.RuntimeRefreshError as exc:
+                raise legacy.StateError(
+                    f"own PR convergence lease validation failed: {exc.code}"
+                ) from exc
+            fresh_effect_prs = self._open_pr_reservations(strict=True, target_task=task)
+            with self.store.connect() as state_connection:
+                effect_overlays = self.store.overlays(state_connection, self.registry)
+                convergence_state = _own_pr_continuation_state(
+                    state_connection, task, fresh_effect_prs, self.registry
+                )
+                if not _own_pr_continuation_commit_matches(
+                    continuation, _own_pr_continuation_observation(task, convergence_state),
+                ):
+                    raise legacy.StateError(
+                        "own PR continuation changed or not materialized after intent"
+                    )
+            if _task_open_pr_scope_assessment(
+                task, fresh_effect_prs, self.registry, effect_overlays, continuation=continuation,
+            ) != fresh_open_pr_scope:
+                raise legacy.StateError("open PR scope changed at convergence transfer")
+            fresh_open_pr_reservations = fresh_effect_prs
         envelope: dict[str, Any]
         run: dict[str, Any]
         with self.store.immediate() as connection:
@@ -6718,8 +6964,15 @@ class Dispatcher(legacy.Dispatcher):
             if current_plan_sha != intent["plan_sha256"]:
                 raise legacy.StateError("coordinated claim plan changed after intent")
             if continuation is not None:
-                if continuation != _own_pr_continuation(
-                    connection, task, fresh_open_pr_reservations, self.registry
+                if convergence:
+                    if convergence_state is None or convergence_state != _own_pr_continuation_state(
+                        connection, task, fresh_open_pr_reservations, self.registry,
+                    ):
+                        raise legacy.StateError("own PR lineage changed before claim CAS")
+                elif not _own_pr_continuation_commit_matches(
+                    continuation, _own_pr_continuation(
+                        connection, task, fresh_open_pr_reservations, self.registry
+                    ),
                 ):
                     raise legacy.StateError("own PR continuation changed before claim CAS")
                 expected_workspace = continuation["workspace"]
@@ -6893,6 +7146,30 @@ class Dispatcher(legacy.Dispatcher):
             envelope_json = legacy.canonical_json(envelope)
             envelope_sha = legacy.sha256_json(envelope)
             request_id = f"{intent['run_id']}:dispatch-1"
+            if convergence:
+                # Full checkout proof was obtained under the owner-bound
+                # leases before the write transaction; verify scope and lease
+                # lineage again before transferring the persisted ownership.
+                if normalized_lease is None or not isinstance(lease_binding, dict):
+                    raise legacy.StateError("own PR convergence lease binding unavailable")
+                if _task_open_pr_scope_assessment(
+                    task, fresh_open_pr_reservations, self.registry, overlays,
+                    continuation=continuation,
+                ) != fresh_open_pr_scope:
+                    raise legacy.StateError("open PR scope changed at convergence transfer")
+                try:
+                    runtime_refresh.validate_live_lease_binding(
+                        intent, lease_binding, resource_db=resource_db,
+                        min_remaining_seconds=COORDINATED_CLAIM_MIN_LEASE_SECONDS,
+                        required_metadata={
+                            "task_id": task.id, "run_id": intent["run_id"],
+                            "claim_intent_sha256": intent["intent_sha256"],
+                        },
+                    )
+                except runtime_refresh.RuntimeRefreshError as exc:
+                    raise legacy.StateError(
+                        f"own PR convergence lease validation failed: {exc.code}"
+                    ) from exc
             connection.execute(
                 """
                 INSERT INTO runs(run_id,task_id,worker_id,attempt,state,task_sha256,

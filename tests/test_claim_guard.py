@@ -3578,6 +3578,12 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
     "case",
     [
         "exact",
+        "orphaned-exact",
+        "orphaned-dirty",
+        "orphaned-inflight",
+        "orphaned-external",
+        "orphaned-missing-event",
+        "orphaned-head-drift",
         "remote-ahead",
         "remote-ahead-dirty",
         "remote-ahead-missing-lease",
@@ -3683,8 +3689,30 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     git_output(workspace, "add", "src/feature.py")
     git_output(workspace, "commit", "-m", "publish real change")
     head = git_output(workspace, "rev-parse", "HEAD")
-    bureau_v2.fail_run(store, prior["run_id"], "published PR; work remains")
-    bureau_v2.preserve_workspace(store, prior["run_id"], "open PR")
+    if case.startswith("orphaned-"):
+        # Exercise the actual native stale-run transition in this isolated DB.
+        assert prior["run_id"] in dispatcher.reconcile(stale_after=-1)["orphaned"]
+        assert store.run(prior["run_id"])["state"] == "orphaned"
+        if case == "orphaned-external":
+            with store.immediate() as connection:
+                connection.execute(
+                    "UPDATE runs SET external_system='test',external_id='still-bound' WHERE run_id=?",
+                    (prior["run_id"],),
+                )
+        if case == "orphaned-missing-event":
+            with store.immediate() as connection:
+                connection.execute(
+                    "DELETE FROM events WHERE run_id=? AND event_type='run-orphaned'",
+                    (prior["run_id"],),
+                )
+        if case == "orphaned-dirty":
+            (workspace / "src/feature.py").write_text("unverified local change")
+        if case == "orphaned-inflight":
+            git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
+            (git_dir / "CHERRY_PICK_HEAD").write_text(head + "\n")
+    else:
+        bureau_v2.fail_run(store, prior["run_id"], "published PR; work remains")
+        bureau_v2.preserve_workspace(store, prior["run_id"], "open PR")
     if case == "revised-intake":
         del spec["execution"]["baseline_commit"]
         store.put_task_spec(
@@ -3730,6 +3758,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         if case == "remote-ahead-inflight":
             git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
             (git_dir / "CHERRY_PICK_HEAD").write_text(head + "\n")
+    if case == "orphaned-head-drift":
+        pr = replace(pr, head_oid=baseline)
     if case == "fork":
         pr = replace(pr, head_repository="foreign/example", same_repository_head=False)
     if case == "missing-origin":
@@ -3801,6 +3831,11 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         return
     if case in {
         "fork",
+        "orphaned-dirty",
+        "orphaned-inflight",
+        "orphaned-external",
+        "orphaned-missing-event",
+        "orphaned-head-drift",
         "remote-ahead-dirty",
         "remote-ahead-hidden-index",
         "remote-ahead-inflight",
@@ -3839,6 +3874,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     )["intent"]
     proof = intent["operator_approval"]["own_pr_continuation"]
     assert proof["previous_run_id"] == prior["run_id"]
+    if case == "orphaned-exact":
+        assert "fast_forward" not in proof
+        assert "retained_patch" not in proof
     if dirty_approved:
         assert proof["retained_patch"] == spec["metadata"]["own_pr_retained_patch"]
     assert intent["workspace"]["workspace_path"] == str(workspace)
@@ -4014,6 +4052,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             ).fetchone() == ("yes",)
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"
+    if case == "orphaned-exact":
+        assert store.run(prior["run_id"])["state"] == "orphaned"
     with pytest.raises(bureau_v2.legacy.StateError, match="transferred"):
         bureau_v2.cleanup_workspace(store, prior["run_id"], force=True)
     with pytest.raises(bureau_v2.legacy.StateError, match="transferred"):

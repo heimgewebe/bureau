@@ -2768,7 +2768,7 @@ def _own_pr_continuation(
     ).fetchone()
     if (
         row is None
-        or row["state"] != "failed"
+        or row["state"] not in {"failed", "orphaned"}
         or row["workspace_state"] not in {"active", "preserved"}
         or row["repository_path"] != scope["repository"]
         or row["workspace_branch"] != pr.branch
@@ -2776,6 +2776,11 @@ def _own_pr_continuation(
         or not row["workspace_path"]
         or row["workspace_path"] != row["stored_path"]
     ):
+        return None
+    orphaned = row["state"] == "orphaned"
+    # Reuse the native stale-orphan lifecycle predicate, without closing or
+    # rewriting the historical run. A missing heartbeat alone is insufficient.
+    if orphaned and _historical_orphaned_closeout_precondition_reason(connection, row) is not None:
         return None
     if (
         connection.execute(
@@ -2818,7 +2823,15 @@ def _own_pr_continuation(
             return None
         fast_forward = None
         retained_patch = None
-        if _git(path, "rev-parse", "HEAD").stdout.strip() == pr.head_oid:
+        if orphaned:
+            # An automatically orphaned run may transfer its already-published
+            # exact clean checkout only. Never transport a dirty patch or
+            # authorize a new Git effect from that weaker terminal state.
+            if (task.raw.get("metadata") or {}).get("own_pr_retained_patch") is not None:
+                return None
+            if _own_pr_convergence_observation(path, pr.branch)["head"] != pr.head_oid:
+                return None
+        elif _git(path, "rev-parse", "HEAD").stdout.strip() == pr.head_oid:
             retained_patch = _own_pr_retained_patch(
                 task, repo, path, scope, old_intent,
                 previous_run_id=row["run_id"], head_oid=pr.head_oid,
@@ -2850,6 +2863,7 @@ def _own_pr_continuation(
         "previous_run_id": row["run_id"],
         "previous_envelope_sha256": row["envelope_sha256"],
         "previous_workspace_state": row["workspace_state"],
+        **({"previous_run_state": "orphaned"} if orphaned else {}),
         **({"retained_patch": retained_patch} if retained_patch is not None else {}),
         **({"fast_forward": fast_forward} if fast_forward is not None else {}),
         "repository_identity_sha256": identity,

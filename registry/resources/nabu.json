@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "repo.nabu",
+  "type": "git-repository",
+  "parent": "repo",
+  "path": "/home/alex/repos/nabu",
+  "github_slug": "heimgewebe/nabu",
+  "grabowski_key": "repo:/home/alex/repos/nabu",
+  "metadata": {
+    "registered_at": "2026-11-30",
+    "purpose": "Canonical NABU application sources, tests and documentation; host deployment and hardware remain in repo.heim-pc"
+  }
+}

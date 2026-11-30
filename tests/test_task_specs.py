@@ -118,6 +118,30 @@ def test_current_projection_is_bound_and_has_constant_sql_count(tmp_path: Path) 
     assert len(statements) == 4  # three schema checks and one projection query
 
 
+def test_current_projection_normalizes_each_revision_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path)
+    spec = _spec(title="Unicode \u00e4 and nested values")
+    spec["metadata"]["nested"]["keep"].append({"z": True, "a": None})
+    stored = store.put_task_spec(
+        spec, idempotency_key="seed", expected_revision=None, source="test",
+    )
+    original = task_specs._canonical_spec
+    calls = []
+
+    def counted(value):
+        calls.append(value["id"])
+        return original(value)
+
+    monkeypatch.setattr(task_specs, "_canonical_spec", counted)
+    with store.connect() as connection:
+        projected = task_specs.current_projection(connection)["tasks"][spec["id"]]
+    assert projected["spec"] == spec
+    assert projected["spec_sha256"] == stored["spec_sha256"]
+    assert calls == [spec["id"]]
+
+
 def test_current_projection_empty(tmp_path: Path) -> None:
     store = _store(tmp_path)
     with store.connect() as connection:

@@ -2661,6 +2661,26 @@ def _own_pr_fast_forward_proof(path: Path, branch: str, target: str) -> dict[str
     if any(entry.startswith(b"160000 ") for entry in
            _own_pr_convergence_git(path, "ls-tree", "-r", "-z", target).split(b"\0")):
         raise legacy.StateError("own PR convergence target has submodules")
+    # Ignored local files are not included in porcelain status. Reject both
+    # exact and ancestor/descendant collisions with the target tracked tree.
+    target_paths = set(
+        _own_pr_convergence_git(path, "ls-tree", "-r", "--name-only", "-z", target).split(b"\0")
+    ) - {b""}
+    target_ancestors = set()
+    for entry in target_paths:
+        parts = entry.split(b"/")
+        target_ancestors.update(b"/".join(parts[:i]) for i in range(1, len(parts)))
+    ignored = _own_pr_convergence_git(
+        path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+    ).split(b"\0")
+    for entry in ignored:
+        entry = entry.rstrip(b"/")
+        if not entry:
+            continue
+        parts = entry.split(b"/")
+        if (entry in target_paths or entry in target_ancestors
+                or any(b"/".join(parts[:i]) in target_paths for i in range(1, len(parts)))):
+            raise legacy.StateError("own PR convergence target collides with ignored local data")
     if _own_pr_convergence_observation(path, branch) != preimage:
         raise legacy.StateError("own PR convergence preimage changed")
     return {"schema_version": 1, "materialization": "operator-branch-cas-v1",
@@ -2711,13 +2731,18 @@ def _own_pr_continuation_commit_matches(
         return False
 
 
-def _own_pr_continuation(
+_OwnPrContinuationState = tuple[
+    OpenPullRequestReservation, dict[str, Any], dict[str, Any], dict[str, Any]
+]
+
+
+def _own_pr_continuation_state(
     connection: sqlite3.Connection,
     task: legacy.Task,
     reservations: list[legacy.Reservation],
     registry: Registry,
-) -> dict[str, Any] | None:
-    """Derive a single exact continuation from a terminal run and live PR scope."""
+) -> _OwnPrContinuationState | None:
+    """Check persisted prior-run/workspace lineage and scope, without Git or provider I/O."""
     if (
         task.mode != "interactive-agent"
         or not _task_uses_worktree_workspace(task)
@@ -2810,6 +2835,20 @@ def _own_pr_continuation(
             or old_workspace["baseline_commit"] != row["stored_baseline"]
         ):
             return None
+    except (KeyError, TypeError, ValueError, legacy.StateError):
+        return None
+    return pr, scope, dict(row), old_intent
+
+
+def _own_pr_continuation_observation(
+    task: legacy.Task, state: _OwnPrContinuationState | None,
+) -> dict[str, Any] | None:
+    """Perform full read-only checkout observation from one captured lineage."""
+    if state is None:
+        return None
+    pr, scope, row, old_intent = state
+    orphaned = row["state"] == "orphaned"
+    try:
         repo = Path(scope["repository"])
         path = Path(row["workspace_path"])
         if (
@@ -2875,6 +2914,17 @@ def _own_pr_continuation(
             "source_head_at_intent": source_head,
         },
     }
+
+
+def _own_pr_continuation(
+    connection: sqlite3.Connection,
+    task: legacy.Task,
+    reservations: list[legacy.Reservation],
+    registry: Registry,
+) -> dict[str, Any] | None:
+    return _own_pr_continuation_observation(
+        task, _own_pr_continuation_state(connection, task, reservations, registry),
+    )
 
 
 def _task_open_pr_scope_assessment(
@@ -6780,12 +6830,18 @@ class Dispatcher(legacy.Dispatcher):
             else []
         )
         continuation = approval_data.get("own_pr_continuation")
+        convergence = continuation is not None and (
+            "fast_forward" in continuation or continuation.get("previous_run_state") == "orphaned"
+        )
         with self.store.connect() as state_connection:
             fresh_overlays = self.store.overlays(state_connection, self.registry)
-            if continuation is not None and not _own_pr_continuation_commit_matches(
-                continuation, _own_pr_continuation(
-                    state_connection, task, fresh_open_pr_reservations, self.registry
-                ),
+            if (
+                continuation is not None and not convergence
+                and not _own_pr_continuation_commit_matches(
+                    continuation, _own_pr_continuation(
+                        state_connection, task, fresh_open_pr_reservations, self.registry
+                    ),
+                )
             ):
                 raise legacy.StateError(
                     "own PR continuation changed or not materialized after intent"
@@ -6843,27 +6899,42 @@ class Dispatcher(legacy.Dispatcher):
                 self.registry, self.store, task, intent, lease_binding, resource_db,
                 runtime_identity=self.runtime_identity,
             )
-        # Refresh the provider and physical convergence proof before opening
-        # the StateStore write transaction. Unrelated heartbeat/dispatch writers
-        # must remain free while the provider or Git observation is slow.
-        if continuation is not None and "fast_forward" in continuation:
+        # For the new convergence paths, verify live exclusive checkout leases
+        # before the full provider/Git observation. Only persisted lineage,
+        # scope and live lease checks are repeated under the StateStore lock.
+        convergence_state = None
+        if convergence:
+            if not isinstance(lease_binding, dict):
+                raise legacy.StateError("own PR convergence lease binding unavailable")
+            try:
+                runtime_refresh.validate_live_lease_binding(
+                    intent, lease_binding, resource_db=resource_db,
+                    min_remaining_seconds=COORDINATED_CLAIM_MIN_LEASE_SECONDS,
+                    required_metadata={
+                        "task_id": task.id, "run_id": intent["run_id"],
+                        "claim_intent_sha256": intent["intent_sha256"],
+                    },
+                )
+            except runtime_refresh.RuntimeRefreshError as exc:
+                raise legacy.StateError(
+                    f"own PR convergence lease validation failed: {exc.code}"
+                ) from exc
             fresh_effect_prs = self._open_pr_reservations(strict=True, target_task=task)
             with self.store.connect() as state_connection:
                 effect_overlays = self.store.overlays(state_connection, self.registry)
+                convergence_state = _own_pr_continuation_state(
+                    state_connection, task, fresh_effect_prs, self.registry
+                )
                 if not _own_pr_continuation_commit_matches(
-                    continuation, _own_pr_continuation(
-                        state_connection, task, fresh_effect_prs, self.registry
-                    ),
+                    continuation, _own_pr_continuation_observation(task, convergence_state),
                 ):
                     raise legacy.StateError(
-                        "own PR continuation changed before convergence transfer"
+                        "own PR continuation changed or not materialized after intent"
                     )
             if _task_open_pr_scope_assessment(
                 task, fresh_effect_prs, self.registry, effect_overlays, continuation=continuation,
             ) != fresh_open_pr_scope:
                 raise legacy.StateError("open PR scope changed at convergence transfer")
-            # The existing in-transaction continuation and eligibility checks
-            # consume the freshest observation, never perform provider I/O.
             fresh_open_pr_reservations = fresh_effect_prs
         envelope: dict[str, Any]
         run: dict[str, Any]
@@ -6893,7 +6964,12 @@ class Dispatcher(legacy.Dispatcher):
             if current_plan_sha != intent["plan_sha256"]:
                 raise legacy.StateError("coordinated claim plan changed after intent")
             if continuation is not None:
-                if not _own_pr_continuation_commit_matches(
+                if convergence:
+                    if convergence_state is None or convergence_state != _own_pr_continuation_state(
+                        connection, task, fresh_open_pr_reservations, self.registry,
+                    ):
+                        raise legacy.StateError("own PR lineage changed before claim CAS")
+                elif not _own_pr_continuation_commit_matches(
                     continuation, _own_pr_continuation(
                         connection, task, fresh_open_pr_reservations, self.registry
                     ),
@@ -7070,10 +7146,10 @@ class Dispatcher(legacy.Dispatcher):
             envelope_json = legacy.canonical_json(envelope)
             envelope_sha = legacy.sha256_json(envelope)
             request_id = f"{intent['run_id']}:dispatch-1"
-            if continuation is not None and "fast_forward" in continuation:
-                # The latest provider observation and full convergence proof
-                # were obtained before the write transaction. Recheck the
-                # scope against the actual transaction overlays and live leases.
+            if convergence:
+                # Full checkout proof was obtained under the owner-bound
+                # leases before the write transaction; verify scope and lease
+                # lineage again before transferring the persisted ownership.
                 if normalized_lease is None or not isinstance(lease_binding, dict):
                     raise legacy.StateError("own PR convergence lease binding unavailable")
                 if _task_open_pr_scope_assessment(

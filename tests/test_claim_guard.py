@@ -3579,6 +3579,7 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
     [
         "exact",
         "orphaned-exact",
+        "orphaned-exact-independent-git-writer",
         "orphaned-dirty",
         "orphaned-inflight",
         "orphaned-external",
@@ -3593,6 +3594,12 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "remote-ahead-late-foreign",
         "remote-ahead-independent-lease-writer",
         "remote-ahead-independent-state-writer",
+        "remote-ahead-independent-git-writer",
+        "remote-ahead-late-lineage-drift",
+        "remote-ahead-ignored-file",
+        "remote-ahead-ignored-directory",
+        "remote-ahead-ignored-ancestor",
+        "remote-ahead-ignored-unrelated",
         "remote-ahead-not-materialized",
         "remote-ahead-partial-effect",
         "remote-ahead-late-index-missing",
@@ -3651,6 +3658,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         other_path.write_text("original tracked file")
     if case == "dirty-current-scope":
         prior_scope.append(f"path:{other_path}")
+    if case.startswith("remote-ahead-ignored-"):
+        prior_scope.append(f"path:{other_path}")
+        (root / ".gitignore").write_text("src/other.py\n")
     _t068_bind_task_scope(root, prior_scope, isolation="worktree")
     baseline = init_clean_origin_main(root)
     git_output(root, "remote", "add", "origin", "git@github.com:heimgewebe/example.git")
@@ -3749,10 +3759,28 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         (remote_checkout / "src").mkdir(exist_ok=True)
         (remote_checkout / "src/feature.py").write_text("published descendant")
         git_output(remote_checkout, "add", "src/feature.py")
+        if case in {"remote-ahead-ignored-file", "remote-ahead-ignored-directory",
+                    "remote-ahead-ignored-ancestor"}:
+            target = remote_checkout / "src/other.py"
+            if case == "remote-ahead-ignored-ancestor":
+                target.mkdir()
+                target = target / "child"
+            target.write_text("published tracked content")
+            git_output(remote_checkout, "add", "-f", str(target.relative_to(remote_checkout)))
+            pr = replace(
+                pr, changed_paths=("src/feature.py", str(target.relative_to(remote_checkout))),
+            )
         git_output(remote_checkout, "commit", "-m", "remote-only advance")
         head = git_output(remote_checkout, "rev-parse", "HEAD")
         git_output(root, "worktree", "remove", str(remote_checkout))
         pr = replace(pr, head_oid=head)
+        if case.startswith("remote-ahead-ignored-"):
+            ignored = workspace / "src/other.py"
+            if case == "remote-ahead-ignored-directory":
+                ignored.mkdir()
+                ignored = ignored / "child"
+            ignored.write_text("local ignored data")
+            assert not git_output(workspace, "status", "--porcelain")
         if case == "remote-ahead-dirty":
             (workspace / "src/feature.py").write_text("local uncommitted work")
         if case == "remote-ahead-hidden-index":
@@ -3841,6 +3869,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         "remote-ahead-dirty",
         "remote-ahead-hidden-index",
         "remote-ahead-inflight",
+        "remote-ahead-ignored-file",
+        "remote-ahead-ignored-directory",
+        "remote-ahead-ignored-ancestor",
         "remote-diverged",
         "missing-origin",
         "wrong-task",
@@ -3867,6 +3898,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 approved=case != "ordinary-unapproved",
             )
         assert len(store.list_runs()) == 1
+        if case.startswith("remote-ahead-ignored-"):
+            assert ignored.read_text() == "local ignored data"
+            assert git_output(workspace, "rev-parse", "HEAD") == local_head
         return
     intent = dispatcher.claim_intent(
         "new-worker",
@@ -3876,7 +3910,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     )["intent"]
     proof = intent["operator_approval"]["own_pr_continuation"]
     assert proof["previous_run_id"] == prior["run_id"]
-    if case == "orphaned-exact":
+    if case.startswith("orphaned-exact"):
         assert "fast_forward" not in proof
         assert "retained_patch" not in proof
     if dirty_approved:
@@ -4041,6 +4075,39 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         )["intent"]
         assert "fast_forward" not in intent["operator_approval"]["own_pr_continuation"]
         binding, db = coordinated_lease_database(tmp_path / "recovery-leases", intent)
+    if case.endswith("-independent-git-writer"):
+        import sqlite3
+
+        original_git = bureau_v2._own_pr_convergence_git
+        with sqlite3.connect(store.path) as writer:
+            writer.execute("CREATE TABLE unrelated_git_writer (value TEXT)")
+
+        def git_with_independent_writer(*args):
+            with sqlite3.connect(store.path, timeout=0) as writer:
+                writer.execute("INSERT INTO unrelated_git_writer VALUES ('yes')")
+            return original_git(*args)
+
+        monkeypatch.setattr(bureau_v2, "_own_pr_convergence_git", git_with_independent_writer)
+    if case == "remote-ahead-late-lineage-drift":
+        from contextlib import contextmanager
+
+        original_immediate = store.immediate
+
+        @contextmanager
+        def drift_before_cas():
+            with original_immediate() as writer:
+                writer.execute(
+                    "UPDATE workspaces SET state='cleaned' WHERE run_id=?", (prior["run_id"],),
+                )
+            with original_immediate() as connection:
+                yield connection
+
+        monkeypatch.setattr(store, "immediate", drift_before_cas)
+        with pytest.raises(bureau_v2.legacy.StateError):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == head
+        return
     result = dispatcher.checkout_claim_intent(intent, binding, resource_db=db)
     assert result["status"] == "claimed"
     run = result["run"]
@@ -4068,7 +4135,14 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             ).fetchone() == ("yes",)
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"
-    if case == "orphaned-exact":
+    if case.endswith("-independent-git-writer"):
+        import sqlite3
+
+        with sqlite3.connect(store.path) as reader:
+            assert reader.execute("SELECT COUNT(*) FROM unrelated_git_writer").fetchone()[0] > 0
+    if case == "remote-ahead-ignored-unrelated":
+        assert ignored.read_text() == "local ignored data"
+    if case.startswith("orphaned-exact"):
         assert store.run(prior["run_id"])["state"] == "orphaned"
     with pytest.raises(bureau_v2.legacy.StateError, match="transferred"):
         bureau_v2.cleanup_workspace(store, prior["run_id"], force=True)

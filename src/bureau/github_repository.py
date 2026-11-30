@@ -357,6 +357,38 @@ def contradictory_canonical_identities(
     return tuple(sorted(conflicting))
 
 
+def resolve_read_repository_resource(registry: Registry, selector: str) -> str:
+    """Resolve a read filter against the existing registry, never write authority.
+
+    Exact resource identifiers remain usable for historical/component live records.
+    Repository aliases and slugs must resolve uniquely; no provider inference.
+    """
+    if not isinstance(selector, str) or not selector or selector.strip() != selector:
+        raise RepositoryIdentifierError(
+            "invalid-read-repository-selector", "Repository selector must be nonempty"
+        )
+    matches = set()
+    for resource in registry.resources.values():
+        if resource.id == selector and resource.id.startswith("repo."):
+            matches.add(resource.id)
+        if resource.type != "git-repository":
+            continue
+        if resource.id.startswith("repo.") and resource.id[5:] == selector:
+            matches.add(resource.id)
+        if isinstance(resource.github_slug, str) and (
+            resource.github_slug.casefold() == selector.casefold()
+            or resource.github_slug.rsplit("/", 1)[-1].casefold() == selector.casefold()
+        ):
+            matches.add(resource.id)
+    if len(matches) != 1:
+        raise RepositoryIdentifierError(
+            "ambiguous-read-repository-selector" if matches else "unknown-read-repository-selector",
+            "Repository selector must identify exactly one registry resource",
+            details={"selector": selector, "resource_ids": sorted(matches)},
+        )
+    return next(iter(matches))
+
+
 def resolve_github_repository(
     registry: Registry,
     *,

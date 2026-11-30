@@ -1413,10 +1413,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"live-list", "live-export", "live-retention"}:
             store = ReadOnlyStateStore(state_path, state_root)
             if args.command == "live-list":
+                repo_filter = args.repo
+                if repo_filter is not None:
+                    from .github_repository import (
+                        RepositoryIdentifierError,
+                        resolve_read_repository_resource,
+                    )
+
+                    try:
+                        repo_filter = resolve_read_repository_resource(
+                            Registry.load(root), repo_filter
+                        )
+                    except RepositoryIdentifierError as exc:
+                        emit(exc.payload(), args.json)
+                        return 2
                 value = live_register_list(
                     store,
                     kind=args.kind,
-                    repo=args.repo,
+                    repo=repo_filter,
                     thread_id=args.thread_id,
                     limit=args.limit,
                 )
@@ -1756,6 +1770,7 @@ def main(argv: list[str] | None = None) -> int:
             from .github_repository import (
                 RepositoryIdentifierError,
                 resolve_github_repository,
+                resolve_read_repository_resource,
             )
             from .state_backup import DEFAULT_BACKUP_ROOT, DEFAULT_RESTORE_RECEIPT_ROOT
             from .status_projection import control_plane_summary, status_projection
@@ -1770,8 +1785,10 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     selection = resolve_github_repository(
                         registry,
-                        repo_resource="repo.bureau" if args.repo is None else None,
-                        legacy_repo=args.repo,
+                        repo_resource=(
+                            "repo.bureau" if args.repo is None
+                            else resolve_read_repository_resource(registry, args.repo)
+                        ),
                     )
                 except RepositoryIdentifierError as exc:
                     github = _blocked_observation(

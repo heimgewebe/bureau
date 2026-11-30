@@ -8,10 +8,11 @@ import re
 import sqlite3
 import stat
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -80,6 +81,8 @@ EXTERNAL_AGENT_MARKERS = ("codex", "claude", "cline", "agy", "gemini", "jules")
 COORDINATED_CLAIM_INTENT_SCHEMA_VERSION = 1
 COORDINATED_CLAIM_INTENT_TTL_SECONDS = 300
 COORDINATED_CLAIM_MIN_LEASE_SECONDS = 60
+# Leave headroom below Grabowski's shared resource-writer busy timeout (10s).
+OWN_PR_CONVERGENCE_FENCE_GIT_SECONDS = 4.0
 COORDINATED_CLAIM_ISSUED_EVENT = "coordinated-claim-intent-issued"
 COORDINATED_CLAIM_ISSUANCE_SCHEMA_VERSION = 2
 COORDINATED_CLAIM_MUTATION_SCHEMA_VERSION = 1
@@ -2584,66 +2587,78 @@ def _own_pr_retained_patch(
     return observed
 
 
-def _own_pr_convergence_git(path: Path, *args: str) -> bytes:
+def _own_pr_convergence_git(
+    path: Path, *args: str, deadline: float | None = None,
+) -> bytes:
     """Bound Git I/O for the clean retained-worktree continuation only."""
     from .repo_scan import _git_env
 
     env = {**_git_env(), "GIT_NO_LAZY_FETCH": "1"}
+    timeout = 30.0 if deadline is None else min(30.0, deadline - time.monotonic())
+    if timeout <= 0:
+        raise legacy.StateError("own PR convergence fence Git budget expired")
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(path),
              "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
              "-c", "merge.autostash=false", "-c", "submodule.recurse=false",
              "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
-            env=env, capture_output=True, check=True, timeout=30,
+            env=env, capture_output=True, check=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise legacy.StateError("own PR convergence Git observation/effect failed") from exc
     return result.stdout
 
 
-def _own_pr_convergence_observation(path: Path, branch: str) -> dict[str, Any]:
+def _own_pr_convergence_observation(
+    path: Path, branch: str, *, deadline: float | None = None,
+) -> dict[str, Any]:
     """Prove clean physical checkout, without trusting hidden index flags."""
     def read(*args: str) -> bytes:
-        return _own_pr_convergence_git(path, *args)
+        return _own_pr_convergence_git(path, *args, deadline=deadline)
 
-    if (
-        Path(os.fsdecode(read("rev-parse", "--show-toplevel").strip())) != path
-        or read("symbolic-ref", "--short", "HEAD").decode("utf-8").strip() != branch
-        or read("rev-parse", "--is-shallow-repository").strip() != b"false"
-        or read("status", "--porcelain=v1", "-z", "--untracked-files=all",
-                "--ignore-submodules=none")
-    ):
-        raise legacy.StateError("own PR convergence requires a clean attached full checkout")
-    git_dir = Path(os.fsdecode(read("rev-parse", "--absolute-git-dir").strip()))
-    common_raw = Path(os.fsdecode(read("rev-parse", "--git-common-dir").strip()))
-    common = (path / common_raw).resolve() if not common_raw.is_absolute() else common_raw
-    if any((git_dir / marker).exists() or (git_dir / marker).is_symlink() for marker in (
-        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
-        "rebase-merge", "rebase-apply", "sequencer", "index.lock",
-    )):
-        raise legacy.StateError("own PR convergence has an in-flight Git operation")
-    index = (git_dir / "index").lstat()
-    if not stat.S_ISREG(index.st_mode) or index.st_nlink != 1:
-        raise legacy.StateError("own PR convergence index identity unavailable")
-    flags = read("ls-files", "-v", "-z").split(b"\0")
-    stages = read("ls-files", "--stage", "-z")
-    if any(not entry.startswith(b"H ") for entry in flags if entry) or any(
-        entry.startswith(b"160000 ") or entry.split(b"\t", 1)[0].split(b" ")[-1] != b"0"
-        for entry in stages.split(b"\0") if entry
-    ):
-        raise legacy.StateError("own PR convergence has hidden index flags or submodules")
-    identities = []
-    for directory in (path, git_dir, common):
-        observed = directory.lstat()
-        if directory.resolve() != directory or not stat.S_ISDIR(observed.st_mode):
-            raise legacy.StateError("own PR convergence physical identity unavailable")
-        identities.append([str(directory), observed.st_dev, observed.st_ino])
-    head = read("rev-parse", "HEAD").decode("ascii").strip()
-    if not _GIT_OID_RE.fullmatch(head):
-        raise legacy.StateError("own PR convergence HEAD invalid")
-    return {"head": head, "physical_identity": identities,
-            "index_sha256": hashlib.sha256(stages).hexdigest()}
+    try:
+        if (
+            Path(os.fsdecode(read("rev-parse", "--show-toplevel").strip())) != path
+            or read("symbolic-ref", "--short", "HEAD").decode("utf-8").strip() != branch
+            or read("rev-parse", "--is-shallow-repository").strip() != b"false"
+            or read("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                    "--ignore-submodules=none")
+        ):
+            raise legacy.StateError("own PR convergence requires a clean attached full checkout")
+        git_dir = Path(os.fsdecode(read("rev-parse", "--absolute-git-dir").strip()))
+        common_raw = Path(os.fsdecode(read("rev-parse", "--git-common-dir").strip()))
+        common = (path / common_raw).resolve() if not common_raw.is_absolute() else common_raw
+        if any((git_dir / marker).exists() or (git_dir / marker).is_symlink() for marker in (
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
+            "rebase-merge", "rebase-apply", "sequencer", "index.lock",
+        )):
+            raise legacy.StateError("own PR convergence has an in-flight Git operation")
+        index = (git_dir / "index").lstat()
+        if not stat.S_ISREG(index.st_mode) or index.st_nlink != 1:
+            raise legacy.StateError("own PR convergence index identity unavailable")
+        flags = read("ls-files", "-v", "-z").split(b"\0")
+        stages = read("ls-files", "--stage", "-z")
+        if any(not entry.startswith(b"H ") for entry in flags if entry) or any(
+            entry.startswith(b"160000 ") or entry.split(b"\t", 1)[0].split(b" ")[-1] != b"0"
+            for entry in stages.split(b"\0") if entry
+        ):
+            raise legacy.StateError("own PR convergence has hidden index flags or submodules")
+        identities = []
+        for directory in (path, git_dir, common):
+            observed = directory.lstat()
+            if directory.resolve() != directory or not stat.S_ISDIR(observed.st_mode):
+                raise legacy.StateError("own PR convergence physical identity unavailable")
+            identities.append([str(directory), observed.st_dev, observed.st_ino])
+        head = read("rev-parse", "HEAD").decode("ascii").strip()
+        if not _GIT_OID_RE.fullmatch(head):
+            raise legacy.StateError("own PR convergence HEAD invalid")
+        return {"head": head, "physical_identity": identities,
+                "index_sha256": hashlib.sha256(stages).hexdigest()}
+    except legacy.StateError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise legacy.StateError("own PR convergence checkout observation failed") from exc
 
 
 def _own_pr_fast_forward_proof(path: Path, branch: str, target: str) -> dict[str, Any]:
@@ -2662,16 +2677,15 @@ def _own_pr_fast_forward_proof(path: Path, branch: str, target: str) -> dict[str
 
 
 @contextmanager
-def _own_pr_convergence_lease_fence(
-    continuation: dict[str, Any] | None, resource_db: Path,
-) -> Iterator[None]:
-    """Pin owner leases through the effect; lock order matches task publication."""
-    if continuation is None or "fast_forward" not in continuation:
-        yield
-        return
+def _own_pr_convergence_lease_fence(resource_db: Path) -> Iterator[float]:
+    """Try-pin leases only at the local effect boundary, never during provider I/O.
+
+    StateStore already holds its write transaction. Never wait for the other
+    store here: a nonblocking acquisition cannot deadlock a resource-first writer.
+    """
     try:
         path = runtime_refresh._validate_resource_database_path(resource_db)
-        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5,
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0,
                                      isolation_level=None)
     except (sqlite3.Error, runtime_refresh.RuntimeRefreshError) as exc:
         raise legacy.StateError("own PR convergence lease fence unavailable") from exc
@@ -2680,7 +2694,7 @@ def _own_pr_convergence_lease_fence(
             connection.execute("BEGIN IMMEDIATE")
         except sqlite3.Error as exc:
             raise legacy.StateError("own PR convergence lease fence contended") from exc
-        yield
+        yield time.monotonic() + OWN_PR_CONVERGENCE_FENCE_GIT_SECONDS
     finally:
         if connection.in_transaction:
             connection.rollback()
@@ -2688,7 +2702,7 @@ def _own_pr_convergence_lease_fence(
 
 
 def _materialize_own_pr_fast_forward(
-    continuation: dict[str, Any], validate_lease: Callable[[], None],
+    continuation: dict[str, Any], validate_lease: Callable[[], None], *, deadline: float,
 ) -> None:
     """Apply only the intent-bound fast-forward; no reset, force or implicit stash."""
     workspace = continuation["workspace"]
@@ -2696,15 +2710,17 @@ def _materialize_own_pr_fast_forward(
     branch = workspace["workspace_branch"]
     proof = continuation["fast_forward"]
     target = continuation["head_oid"]
-    if _own_pr_fast_forward_proof(path, branch, target) != proof:
+    # Full immutable-object/ancestry proof was re-derived immediately before
+    # the fence. Recheck the mutable checkout preimage under the fence.
+    if _own_pr_convergence_observation(path, branch, deadline=deadline) != proof["preimage"]:
         raise legacy.StateError("own PR convergence proof changed before effect")
     validate_lease()
     # The issued intent + acquisition journal already persist the exact preimage.
     # An interruption after this effect leaves a remotely recoverable descendant;
     # the old intent is stale and a fresh exact-head claim can recover ownership.
     _own_pr_convergence_git(path, "merge", "--ff-only", "--no-autostash",
-                            "--no-overwrite-ignore", target)
-    observed = _own_pr_convergence_observation(path, branch)
+                            "--no-overwrite-ignore", target, deadline=deadline)
+    observed = _own_pr_convergence_observation(path, branch, deadline=deadline)
     if (observed["head"] != target
             or observed["physical_identity"] != proof["preimage"]["physical_identity"]):
         raise legacy.StateError("own PR convergence outcome requires readback")
@@ -6827,8 +6843,9 @@ class Dispatcher(legacy.Dispatcher):
             )
         envelope: dict[str, Any]
         run: dict[str, Any]
-        with (_own_pr_convergence_lease_fence(continuation, resource_db),
-              self.store.immediate() as connection):
+        # ExitStack outlives StateStore commit; only a divergent-head effect
+        # acquires the resource fence, after all remote observations/preflight.
+        with ExitStack() as effect_fence, self.store.immediate() as connection:
             duplicate = connection.execute(
                 "SELECT * FROM runs WHERE run_id=?", (intent["run_id"],)
             ).fetchone()
@@ -7030,8 +7047,8 @@ class Dispatcher(legacy.Dispatcher):
             envelope_sha = legacy.sha256_json(envelope)
             request_id = f"{intent['run_id']}:dispatch-1"
             if continuation is not None and "fast_forward" in continuation:
-                # All eligibility, exact workspace, intent and live lease checks
-                # have passed; the lease fence remains held through the run CAS.
+                # Re-observe the provider and complete the expensive proof before
+                # pinning the shared resource store for the bounded local effect.
                 assert normalized_lease is not None
                 assert isinstance(lease_binding, dict)
                 fresh_effect_prs = self._open_pr_reservations(strict=True, target_task=task)
@@ -7059,7 +7076,12 @@ class Dispatcher(legacy.Dispatcher):
                             f"own PR convergence lease validation failed: {exc.code}"
                         ) from exc
 
-                _materialize_own_pr_fast_forward(continuation, validate_convergence_lease)
+                deadline = effect_fence.enter_context(
+                    _own_pr_convergence_lease_fence(resource_db)
+                )
+                _materialize_own_pr_fast_forward(
+                    continuation, validate_convergence_lease, deadline=deadline,
+                )
             connection.execute(
                 """
                 INSERT INTO runs(run_id,task_id,worker_id,attempt,state,task_sha256,

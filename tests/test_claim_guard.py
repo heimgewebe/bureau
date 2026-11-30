@@ -3585,6 +3585,10 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "remote-ahead-inflight",
         "remote-ahead-post-effect-failure",
         "remote-ahead-late-foreign",
+        "remote-ahead-independent-lease-writer",
+        "remote-ahead-fence-contended",
+        "remote-ahead-late-index-missing",
+        "remote-ahead-fence-budget-expired",
         "remote-diverged",
         "fork",
         "missing-origin",
@@ -3910,6 +3914,75 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         assert len(store.list_runs()) == 1
         assert git_output(workspace, "rev-parse", "HEAD") == local_head
         return
+    if case == "remote-ahead-independent-lease-writer":
+        import sqlite3
+
+        observe_prs = dispatcher._open_pr_reservations
+        observations = 0
+
+        def independent_writer(*args, **kwargs):
+            nonlocal observations
+            observations += 1
+            observed = observe_prs(*args, **kwargs)
+            if observations > 1:
+                # Actual independent write during the final provider observation.
+                # The shared resource DB must not already be pinned.
+                with sqlite3.connect(db, timeout=0) as writer:
+                    writer.execute("INSERT INTO metadata(key,value) VALUES (?,?)",
+                                   ("unrelated-writer-observed", "yes"))
+            return observed
+
+        monkeypatch.setattr(dispatcher, "_open_pr_reservations", independent_writer)
+    if case == "remote-ahead-fence-contended":
+        import sqlite3
+
+        observe_prs = dispatcher._open_pr_reservations
+        observations = 0
+        with sqlite3.connect(db, timeout=0, isolation_level=None) as writer:
+            def contended(*args, **kwargs):
+                nonlocal observations
+                observations += 1
+                observed = observe_prs(*args, **kwargs)
+                if observations > 1:
+                    writer.execute("BEGIN IMMEDIATE")
+                return observed
+
+            monkeypatch.setattr(dispatcher, "_open_pr_reservations", contended)
+            try:
+                with pytest.raises(bureau_v2.legacy.StateError, match="fence contended"):
+                    dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+            finally:
+                if writer.in_transaction:
+                    writer.rollback()
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        return
+    if case == "remote-ahead-late-index-missing":
+        materialize = bureau_v2._materialize_own_pr_fast_forward
+        git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
+        index_path = git_dir / "index"
+        index_bytes = index_path.read_bytes()
+
+        def missing_index(*args, **kwargs):
+            index_path.unlink()
+            try:
+                materialize(*args, **kwargs)
+            finally:
+                index_path.write_bytes(index_bytes)
+
+        monkeypatch.setattr(bureau_v2, "_materialize_own_pr_fast_forward", missing_index)
+        with pytest.raises(bureau_v2.legacy.StateError):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        return
+    if case == "remote-ahead-fence-budget-expired":
+        monkeypatch.setattr(bureau_v2, "OWN_PR_CONVERGENCE_FENCE_GIT_SECONDS", 0.0)
+        with pytest.raises(bureau_v2.legacy.StateError, match="budget expired"):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        return
     if case == "remote-ahead-post-effect-failure":
         materialize = bureau_v2._materialize_own_pr_fast_forward
 
@@ -3941,6 +4014,13 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         "retained approved change" if dirty_approved
         else "published descendant" if case.startswith("remote-ahead") else "first useful change"
     )
+    if case == "remote-ahead-independent-lease-writer":
+        import sqlite3
+
+        with sqlite3.connect(db) as reader:
+            assert reader.execute(
+                "SELECT value FROM metadata WHERE key=?", ("unrelated-writer-observed",),
+            ).fetchone() == ("yes",)
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"
     with pytest.raises(bureau_v2.legacy.StateError, match="transferred"):

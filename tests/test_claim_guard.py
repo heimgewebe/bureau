@@ -3586,9 +3586,10 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "remote-ahead-post-effect-failure",
         "remote-ahead-late-foreign",
         "remote-ahead-independent-lease-writer",
-        "remote-ahead-fence-contended",
+        "remote-ahead-not-materialized",
+        "remote-ahead-partial-effect",
         "remote-ahead-late-index-missing",
-        "remote-ahead-fence-budget-expired",
+        "remote-ahead-materialized-foreign-lease",
         "remote-diverged",
         "fork",
         "missing-origin",
@@ -3896,6 +3897,43 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         if case != "cleanup-race":
             assert git_output(workspace, "rev-parse", "HEAD") == local_head
         return
+    if case.startswith("remote-ahead"):
+        assert proof["fast_forward"]["materialization"] == "operator-branch-cas-v1"
+        assert proof["fast_forward"]["preimage"]["head"] == local_head
+        # The real Git effect belongs to the lease-owning pickup operator.
+        # Bureau itself must never move HEAD, even when the intent is valid.
+        with pytest.raises(bureau_v2.legacy.StateError, match="not materialized"):
+            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        if case == "remote-ahead-not-materialized":
+            return
+        if case == "remote-ahead-partial-effect":
+            git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
+            (git_dir / "index.lock").write_text("interrupted Git effect")
+            (workspace / "src/feature.py").write_text("published descendant")
+            with pytest.raises(bureau_v2.legacy.StateError):
+                dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+            assert len(store.list_runs()) == 1
+            assert git_output(workspace, "rev-parse", "HEAD") == local_head
+            assert (git_dir / "index.lock").read_text() == "interrupted Git effect"
+            assert (workspace / "src/feature.py").read_text() == "published descendant"
+            return
+        git_output(workspace, "merge", "--ff-only", "--no-autostash",
+                   "--no-overwrite-ignore", head)
+        if case == "remote-ahead-materialized-foreign-lease":
+            import sqlite3
+
+            with sqlite3.connect(db) as connection:
+                connection.execute(
+                    "UPDATE leases SET owner_id='foreign-live-owner' WHERE resource_key=?",
+                    (workspace_key,),
+                )
+            with pytest.raises(bureau_v2.legacy.StateError):
+                dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+            assert len(store.list_runs()) == 1
+            assert git_output(workspace, "rev-parse", "HEAD") == head
+            return
     if case == "remote-ahead-late-foreign":
         observe_prs = dispatcher._open_pr_reservations
         observations = 0
@@ -3912,7 +3950,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         with pytest.raises(bureau_v2.legacy.StateError, match="scope changed"):
             dispatcher.commit_claim_intent(intent, binding, resource_db=db)
         assert len(store.list_runs()) == 1
-        assert git_output(workspace, "rev-parse", "HEAD") == local_head
+        assert git_output(workspace, "rev-parse", "HEAD") == head
         return
     if case == "remote-ahead-independent-lease-writer":
         import sqlite3
@@ -3933,71 +3971,24 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             return observed
 
         monkeypatch.setattr(dispatcher, "_open_pr_reservations", independent_writer)
-    if case == "remote-ahead-fence-contended":
-        import sqlite3
-
-        observe_prs = dispatcher._open_pr_reservations
-        observations = 0
-        with sqlite3.connect(db, timeout=0, isolation_level=None) as writer:
-            def contended(*args, **kwargs):
-                nonlocal observations
-                observations += 1
-                observed = observe_prs(*args, **kwargs)
-                if observations > 1:
-                    writer.execute("BEGIN IMMEDIATE")
-                return observed
-
-            monkeypatch.setattr(dispatcher, "_open_pr_reservations", contended)
-            try:
-                with pytest.raises(bureau_v2.legacy.StateError, match="fence contended"):
-                    dispatcher.commit_claim_intent(intent, binding, resource_db=db)
-            finally:
-                if writer.in_transaction:
-                    writer.rollback()
-        assert len(store.list_runs()) == 1
-        assert git_output(workspace, "rev-parse", "HEAD") == local_head
-        return
     if case == "remote-ahead-late-index-missing":
-        materialize = bureau_v2._materialize_own_pr_fast_forward
         git_dir = Path(git_output(workspace, "rev-parse", "--absolute-git-dir"))
         index_path = git_dir / "index"
         index_bytes = index_path.read_bytes()
-
-        def missing_index(*args, **kwargs):
-            index_path.unlink()
-            try:
-                materialize(*args, **kwargs)
-            finally:
-                index_path.write_bytes(index_bytes)
-
-        monkeypatch.setattr(bureau_v2, "_materialize_own_pr_fast_forward", missing_index)
-        with pytest.raises(bureau_v2.legacy.StateError):
-            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
-        assert len(store.list_runs()) == 1
-        assert git_output(workspace, "rev-parse", "HEAD") == local_head
-        return
-    if case == "remote-ahead-fence-budget-expired":
-        monkeypatch.setattr(bureau_v2, "OWN_PR_CONVERGENCE_FENCE_GIT_SECONDS", 0.0)
-        with pytest.raises(bureau_v2.legacy.StateError, match="budget expired"):
-            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
-        assert len(store.list_runs()) == 1
-        assert git_output(workspace, "rev-parse", "HEAD") == local_head
-        return
-    if case == "remote-ahead-post-effect-failure":
-        materialize = bureau_v2._materialize_own_pr_fast_forward
-
-        def interrupted(*args, **kwargs):
-            materialize(*args, **kwargs)
-            raise bureau_v2.legacy.StateError("simulated failure after fast-forward")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(bureau_v2, "_materialize_own_pr_fast_forward", interrupted)
-            with pytest.raises(bureau_v2.legacy.StateError, match="simulated failure"):
+        index_path.unlink()
+        try:
+            with pytest.raises(bureau_v2.legacy.StateError):
                 dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        finally:
+            index_path.write_bytes(index_bytes)
         assert len(store.list_runs()) == 1
         assert git_output(workspace, "rev-parse", "HEAD") == head
-        with pytest.raises(bureau_v2.legacy.StateError):
-            dispatcher.commit_claim_intent(intent, binding, resource_db=db)
+        return
+    if case == "remote-ahead-post-effect-failure":
+        # The completed checkout is independently recoverable even when
+        # a claim response or the entire old claim attempt is lost.
+        assert len(store.list_runs()) == 1
+        assert git_output(workspace, "rev-parse", "HEAD") == head
         intent = dispatcher.claim_intent(
             "recovery-worker", ("repository",), task_id=task_id, approved=True,
         )["intent"]

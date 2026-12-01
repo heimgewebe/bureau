@@ -1079,6 +1079,9 @@ def merge_lanes(
             alias_old.get("metadata") if isinstance(alias_old.get("metadata"), dict) else {}
         )
         metadata = {**alias_metadata, **old_metadata}
+        # These fields describe this cycle, not an earlier observation.
+        metadata.pop("github_observation_blocked", None)
+        metadata.pop("github_observation_incomplete", None)
         old_task_id = old.get("task_id")
         alias_task_id = alias_old.get("task_id")
         task_id = old_task_id or alias_task_id or candidate.get("task_id")
@@ -1241,6 +1244,9 @@ def merge_lanes(
             metadata = dict(
                 retained.get("metadata") if isinstance(retained.get("metadata"), dict) else {}
             )
+            metadata.pop("github_observation_blocked", None)
+            metadata.pop("github_observation_incomplete", None)
+            retained["metadata"] = metadata
             if retained.get("state") not in {"closed", "merged", "verified", "obsolete"}:
                 retained["state"] = "blocked"
                 if blocked_github_observation is not None and (
@@ -1305,6 +1311,39 @@ def rejected_unbound_lane(lane: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def github_observation_blocked_tasks(lanes: list[dict[str, Any]]) -> set[str]:
+    """A Task may have several candidates, but only one dispatch identity.
+
+    A current missing PR observation on any candidate must not be bypassed
+    by a branch/worktree alias. Historical, resolved observations are cleared
+    in merge_lanes; unrelated blocked lanes are not a task-wide PR gate.
+    """
+    blocked = [
+        item for item in lanes
+        if item.get("state") == "blocked"
+        and isinstance(item.get("metadata"), dict)
+        and (
+            item["metadata"].get("github_observation_blocked")
+            or item["metadata"].get("github_observation_incomplete")
+        )
+    ]
+    blocked_ids = {
+        item["task_id"] for item in blocked if is_canonical_bureau_task_id(item.get("task_id"))
+    }
+    blocked_branches = {
+        (item.get("repo"), item.get("branch")) for item in blocked
+        if item.get("repo") and item.get("branch")
+        and open_pull_request_can_match_local_branch(item)
+    }
+    blocked_ids.update(
+        item["task_id"] for item in lanes
+        if is_canonical_bureau_task_id(item.get("task_id"))
+        and (item.get("repo"), item.get("branch")) in blocked_branches
+        and open_pull_request_can_match_local_branch(item)
+    )
+    return blocked_ids
+
+
 def select_lanes_for_plan_with_evidence(
     lanes: list[dict[str, Any]], limits: dict[str, int] | None = None
 ) -> dict[str, Any]:
@@ -1313,6 +1352,17 @@ def select_lanes_for_plan_with_evidence(
     limits = {**DEFAULT_WIP_LIMITS, **(limits or {})}
     per_repo: dict[str, int] = {}
     selected_task_ids: set[str] = set()
+    blocked_task_ids = github_observation_blocked_tasks(lanes)
+    # Recompute the task-wide blocker rather than carrying it across cycles.
+    blocker = "canonical_task_pr_observation_unavailable"
+    for lane in lanes:
+        blockers = [item for item in lane.get("selection_blockers", []) if item != blocker]
+        if lane.get("task_id") in blocked_task_ids:
+            blockers.append(blocker)
+        if blockers:
+            lane["selection_blockers"] = blockers
+        else:
+            lane.pop("selection_blockers", None)
     coding = review = merge = 0
     for lane in sorted(lanes, key=lane_sort_key):
         if len(selected) >= limits["max_selected_lanes"]:
@@ -1330,6 +1380,8 @@ def select_lanes_for_plan_with_evidence(
             rejected_unbound.append(rejected_unbound_lane(lane))
             continue
         task_id = lane.get("task_id")
+        if is_canonical_bureau_task_id(task_id) and task_id in blocked_task_ids:
+            continue
         if is_canonical_bureau_task_id(task_id) and task_id in selected_task_ids:
             continue
         repo = str(lane.get("repo"))

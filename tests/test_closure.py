@@ -377,6 +377,69 @@ def test_previous_pr_keeps_github_observation_blocker(tmp_path, monkeypatch) -> 
     assert select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"] == []
 
 
+@pytest.mark.parametrize("observation", [
+    {"state": "blocked"},
+    {"state": "observed", "complete": False},
+])
+@pytest.mark.parametrize("initially_dirty", [False, True])
+def test_task_pr_observation_blocker_applies_to_dirty_alias(
+    tmp_path, monkeypatch, observation, initially_dirty
+) -> None:
+    from bureau.closure import OpenPullRequestObservation
+
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    bindings = {(str(worktree), "feat/example"): [run_binding(task_id, worktree)]}
+    states = {task_id: "ready"}
+    pr = {
+        "pr": 52,
+        "branch": "feat/example",
+        "observed_github_state": {
+            "state": "open", "merge_state_status": "CLEAN",
+            "review_decision": "APPROVED",
+        },
+    }
+    if initially_dirty:
+        (worktree / "dirty.txt").write_text("preserve work", encoding="utf-8")
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([pr]),
+    )
+    before = merge_lanes(
+        inventory_existing_work([source], run_bindings=bindings),
+        canonical_task_states=states,
+    )
+    assert len(select_lanes_for_plan_with_evidence(before["lanes"])["selected_lanes"]) == 1
+    if not initially_dirty:
+        (worktree / "dirty.txt").write_text("preserve work", encoding="utf-8")
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([], observed=False, complete=False),
+    )
+    failed = inventory_existing_work([source], run_bindings=bindings)
+    failed["github_observations"] = [
+        {"repo": str(repo), "observed_github_state": observation}
+    ]
+    blocked = merge_lanes(failed, before, canonical_task_states=states)
+    assert any(item["state"] == "blocked" and item["pr"] == 52 for item in blocked["lanes"])
+    assert select_lanes_for_plan_with_evidence(blocked["lanes"])["selected_lanes"] == []
+    # A separate task is still eligible. The blocker is neither repository-wide nor permanent.
+    unrelated = lane("unrelated", "active", "BUR-2026-001-T998", repo=str(repo))
+    assert select_lanes_for_plan_with_evidence(
+        [*blocked["lanes"], unrelated]
+    )["selected_lanes"] == [unrelated]
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([pr]),
+    )
+    recovered = merge_lanes(
+        inventory_existing_work([source], run_bindings=bindings),
+        blocked, canonical_task_states=states,
+    )
+    selected = select_lanes_for_plan_with_evidence(recovered["lanes"])["selected_lanes"]
+    assert len(selected) == 1 and selected[0]["task_id"] == task_id
+
+
 def test_binding_recovery_preserves_unrelated_blocker(tmp_path, monkeypatch) -> None:
     repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
     source = RepositorySource("repo", repo, "repo:repo")

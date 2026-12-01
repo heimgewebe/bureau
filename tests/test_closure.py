@@ -250,6 +250,27 @@ def test_binding_does_not_infer_from_branch_or_cross_repository(tmp_path: Path) 
     )
 
 
+def test_failed_worktree_status_cannot_establish_binding(tmp_path, monkeypatch) -> None:
+    from bureau import closure
+
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    original_git_stdout = closure.git_stdout
+
+    def status_failure(root, *arguments):
+        if root == worktree and arguments == ("status", "--porcelain"):
+            return None
+        return original_git_stdout(root, *arguments)
+
+    monkeypatch.setattr(closure, "git_stdout", status_failure)
+    observed = next(tree for tree in closure.worktrees(repo) if tree["path"] == str(worktree))
+    assert "dirty" not in observed
+    source = RepositorySource("repo", repo, "repo:repo")
+    inventory = inventory_existing_work(
+        [source], run_bindings={(str(worktree), "feat/example"): [run_binding(task_id, worktree)]}
+    )
+    assert all("task_id" not in item for item in inventory["candidates"])
+
+
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_noncurrent_or_conflicting_run_binding_is_blocked(tmp_path, ambiguous) -> None:
     repo = make_repo(tmp_path)

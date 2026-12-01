@@ -535,7 +535,9 @@ def worktrees(repo: Path) -> list[dict[str, Any]]:
             if current:
                 path = Path(str(current.get("path", ""))).expanduser()
                 if path.exists():
-                    current["dirty"] = bool(git_stdout(path, "status", "--porcelain"))
+                    status = git_stdout(path, "status", "--porcelain")
+                    if status is not None:
+                        current["dirty"] = bool(status)
                 items.append(current)
                 current = {}
             continue

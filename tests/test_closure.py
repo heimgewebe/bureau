@@ -302,6 +302,60 @@ def test_resolved_stale_binding_restores_lane(tmp_path, monkeypatch, dirty) -> N
     )
 
 
+@pytest.mark.parametrize("dirty", [False, True])
+def test_prless_binding_recovers_after_github_observation_outage(
+    tmp_path, monkeypatch, dirty
+) -> None:
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    if dirty:
+        (worktree / "dirty.txt").write_text("preserve work", encoding="utf-8")
+    source = RepositorySource("repo", repo, "repo:repo")
+    key = (str(worktree), "feat/example")
+    states = {task_id: "ready"}
+    stale = run_binding(task_id, worktree, eligible=False)
+    current = run_binding(task_id, worktree)
+    current["run_id"] = "BUR-RUN-current"
+    failed = inventory_existing_work([source], run_bindings={key: [stale]})
+    failed["github_observations"] = [
+        {"repo": str(repo), "observed_github_state": {"state": "blocked"}}
+    ]
+    previous = merge_lanes(failed, canonical_task_states=states)
+    assert all(item["state"] == "blocked" for item in previous["lanes"])
+    assert all(
+        item["next_action"] == "resolve conflicting canonical task binding before closure decision"
+        for item in previous["lanes"]
+    )
+    recovered = inventory_existing_work([source], run_bindings={key: [current, stale]})
+    recovered["github_observations"] = [
+        {"repo": str(repo), "observed_github_state": {"state": "observed", "complete": True}}
+    ]
+    result = merge_lanes(recovered, previous, canonical_task_states=states)
+    assert len(select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"]) == 1
+    assert all(item["state"] != "blocked" for item in result["lanes"])
+
+
+def test_previous_pr_keeps_github_observation_blocker(tmp_path, monkeypatch) -> None:
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    key = (str(worktree), "feat/example")
+    current = run_binding(task_id, worktree)
+    good = inventory_existing_work([source], run_bindings={key: [current]})
+    previous = merge_lanes(good)
+    old = previous["lanes"][0]
+    old["pr"] = 52
+    old["observed_github_state"] = {"state": "open"}
+    failed = inventory_existing_work([source], run_bindings={key: [current]})
+    failed["github_observations"] = [
+        {"repo": str(repo), "observed_github_state": {"state": "blocked"}}
+    ]
+    result = merge_lanes(failed, previous, canonical_task_states={task_id: "ready"})
+    item = result["lanes"][0]
+    assert item["state"] == "blocked"
+    assert item["pr"] == 52
+    assert item["next_action"] == "GitHub PR observation blocked; retry before closure decision"
+    assert select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"] == []
+
+
 def test_binding_recovery_preserves_unrelated_blocker(tmp_path, monkeypatch) -> None:
     repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
     source = RepositorySource("repo", repo, "repo:repo")

@@ -1044,6 +1044,12 @@ def merge_lanes(
             and candidate.get("observed_github_state") is None
             and has_previous_pr_state
         )
+        github_blocked_for_previous_pr = (
+            blocked_github_observation is not None and has_previous_pr_state
+        )
+        github_blocked = (
+            github_blocked_for_previous_pr or incomplete_pr_observation_for_previous_pr
+        )
         candidate_state = initial_lane_state(candidate)
         old_state = old.get("state") if old.get("state") in LANE_STATES else None
         preserve_existing_workflow_state = (
@@ -1056,9 +1062,7 @@ def merge_lanes(
                 )
             )
         )
-        if (
-            blocked_github_observation is not None and has_previous_pr_state
-        ) or incomplete_pr_observation_for_previous_pr:
+        if github_blocked:
             state = "blocked"
         elif preserve_existing_workflow_state:
             state = old_state
@@ -1089,7 +1093,7 @@ def merge_lanes(
             metadata["preserved_lane_state"] = old_state
             next_action = old.get("next_action") or next_action
             finishability = old.get("finishability", finishability)
-        if blocked_github_observation is not None and has_previous_pr_state:
+        if github_blocked_for_previous_pr:
             pr_value = old.get("pr") or alias_old.get("pr") if pr_value is None else pr_value
             pr_title = (
                 old.get("pr_title") or alias_old.get("pr_title")
@@ -1159,9 +1163,6 @@ def merge_lanes(
             binding_conflict_action,
             binding_unobserved_action,
         }
-        github_blocked = (
-            blocked_github_observation is not None or incomplete_pr_observation_for_previous_pr
-        )
         # A binding diagnostic must not overwrite an unrelated blocker's provenance.
         other_blocked = github_blocked or (state == "blocked" and not was_binding_blocked)
         if other_blocked and not github_blocked and not candidate.get("observed_github_state"):

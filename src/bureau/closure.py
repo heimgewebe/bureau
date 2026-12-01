@@ -1215,6 +1215,18 @@ def merge_lanes(
             state = "blocked"
             if not other_blocked:
                 next_action = binding_unobserved_action
+        # An explicit operator hold is not a transient observation failure.
+        # Preserve its state and instruction even when binding or PR evidence
+        # is currently unavailable. Canonical terminal state still wins below.
+        held = next(
+            (item for item in (old, alias_old) if item.get("state") == "paused"),
+            None,
+        )
+        if held is not None:
+            state = "paused"
+            next_action = held.get("next_action") or next_action
+            finishability = held.get("finishability", finishability)
+            metadata["preserved_lane_state"] = "paused"
         lane = {
             **old,
             "schema_version": SCHEMA_VERSION,
@@ -1257,7 +1269,10 @@ def merge_lanes(
             metadata.pop("github_observation_incomplete", None)
             retained["metadata"] = metadata
             if retained.get("state") not in {"closed", "merged", "verified", "obsolete"}:
-                retained["state"] = "blocked"
+                held = retained.get("state") == "paused"
+                held_action = retained.get("next_action")
+                if not held:
+                    retained["state"] = "blocked"
                 if blocked_github_observation is not None and (
                     retained.get("pr") is not None
                     or retained.get("observed_github_state") is not None
@@ -1278,6 +1293,8 @@ def merge_lanes(
                     retained["next_action"] = (
                         "source candidate disappeared; inspect before continuing"
                     )
+                if held:
+                    retained["next_action"] = held_action
                 retained["metadata"] = metadata
                 retained["updated_at"] = utc_now()
             retained = apply_manual_priority(retained, intents)
@@ -1329,18 +1346,24 @@ def github_observation_blocked_tasks(lanes: list[dict[str, Any]]) -> set[str]:
     """
     blocked = [
         item for item in lanes
-        if item.get("state") == "blocked"
+        if item.get("state") in {"blocked", "paused"}
         and isinstance(item.get("metadata"), dict)
         and (
             item["metadata"].get("github_observation_blocked")
             or item["metadata"].get("github_observation_incomplete")
         )
     ]
+    return canonical_task_ids_for_lane_scope(lanes, blocked)
+
+
+def canonical_task_ids_for_lane_scope(
+    lanes: list[dict[str, Any]], affected: list[dict[str, Any]]
+) -> set[str]:
     blocked_ids = {
-        item["task_id"] for item in blocked if is_canonical_bureau_task_id(item.get("task_id"))
+        item["task_id"] for item in affected if is_canonical_bureau_task_id(item.get("task_id"))
     }
     blocked_branches = {
-        (item.get("repo"), item.get("branch")) for item in blocked
+        (item.get("repo"), item.get("branch")) for item in affected
         if item.get("repo") and item.get("branch")
         and open_pull_request_can_match_local_branch(item)
     }
@@ -1362,16 +1385,22 @@ def select_lanes_for_plan_with_evidence(
     per_repo: dict[str, int] = {}
     selected_task_ids: set[str] = set()
     blocked_task_ids = github_observation_blocked_tasks(lanes)
+    paused_task_ids = canonical_task_ids_for_lane_scope(
+        lanes, [lane for lane in lanes if lane.get("state") == "paused"]
+    )
     # Derived diagnostics describe this cycle, not an earlier selection.
     blocker = "canonical_task_pr_observation_unavailable"
     unbound_blocker = "missing_canonical_bureau_task_id"
+    pause_blocker = "canonical_task_operator_paused"
     for lane in lanes:
         blockers = [
             item for item in lane.get("selection_blockers", [])
-            if item not in {blocker, unbound_blocker}
+            if item not in {blocker, unbound_blocker, pause_blocker}
         ]
         if lane.get("task_id") in blocked_task_ids:
             blockers.append(blocker)
+        if lane.get("task_id") in paused_task_ids:
+            blockers.append(pause_blocker)
         if lane_requires_canonical_task_id(lane) and not is_canonical_bureau_task_id(
             lane.get("task_id")
         ):
@@ -1394,7 +1423,9 @@ def select_lanes_for_plan_with_evidence(
             rejected_unbound.append(rejected_unbound_lane(lane))
             continue
         task_id = lane.get("task_id")
-        if is_canonical_bureau_task_id(task_id) and task_id in blocked_task_ids:
+        if is_canonical_bureau_task_id(task_id) and (
+            task_id in blocked_task_ids or task_id in paused_task_ids
+        ):
             continue
         if is_canonical_bureau_task_id(task_id) and task_id in selected_task_ids:
             continue

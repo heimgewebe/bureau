@@ -530,6 +530,103 @@ def test_pr_binding_recovery_restores_current_workflow_fields(
     assert brief["goal"] == item["next_action"]
 
 
+@pytest.mark.parametrize(
+    "failure", ["conflict", "unobserved", "github", "incomplete", "disappeared"]
+)
+def test_operator_pause_survives_transient_failure(tmp_path, monkeypatch, failure) -> None:
+    from bureau.closure import OpenPullRequestObservation
+
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    key = (str(worktree), "feat/example")
+    binding = run_binding(task_id, worktree)
+    states = {task_id: "ready"}
+    pr = {
+        "pr": 52, "branch": "feat/example",
+        "observed_github_state": {
+            "state": "open", "merge_state_status": "CLEAN",
+            "review_decision": "APPROVED",
+        },
+    }
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([pr]),
+    )
+    good = inventory_existing_work([source], run_bindings={key: [binding]})
+    initial = merge_lanes(good, canonical_task_states=states)
+    held = initial["lanes"][0]
+    held.update(state="paused", next_action="operator hold before merge", finishability=0.1)
+    bindings = {key: [binding]}
+    if failure == "conflict":
+        bindings = {key: [run_binding(task_id, worktree, eligible=False)]}
+    elif failure == "unobserved":
+        bindings = {}
+    failed = inventory_existing_work([source], run_bindings=bindings)
+    if failure in {"github", "incomplete", "disappeared"}:
+        monkeypatch.setattr(
+            "bureau.closure.observe_open_pull_requests",
+            lambda root: OpenPullRequestObservation([], observed=False, complete=False),
+        )
+        failed = inventory_existing_work([source], run_bindings=bindings)
+        if failure == "incomplete":
+            failed["github_observations"] = [{
+                "repo": str(repo),
+                "observed_github_state": {"state": "observed", "complete": False},
+            }]
+        elif failure == "disappeared":
+            failed["candidates"] = []
+    interrupted = merge_lanes(failed, initial, canonical_task_states=states)
+    assert interrupted["lanes"][0]["state"] == "paused"
+    assert interrupted["lanes"][0]["next_action"] == "operator hold before merge"
+    assert select_lanes_for_plan_with_evidence(interrupted["lanes"])["selected_lanes"] == []
+    recovered = merge_lanes(good, interrupted, canonical_task_states=states)
+    item = recovered["lanes"][0]
+    assert item["state"] == "paused"
+    assert item["next_action"] == "operator hold before merge"
+    assert item["finishability"] == 0.1
+    assert select_lanes_for_plan_with_evidence(recovered["lanes"])["selected_lanes"] == []
+    # Only an explicit resume removes the operator hold.
+    item.update(state="reviewing", next_action="operator resumed")
+    resumed = merge_lanes(good, recovered, canonical_task_states=states)
+    assert len(select_lanes_for_plan_with_evidence(resumed["lanes"])["selected_lanes"]) == 1
+
+
+def test_operator_pause_cannot_be_bypassed_by_task_alias(tmp_path, monkeypatch) -> None:
+    from bureau.closure import OpenPullRequestObservation
+
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    bindings = {(str(worktree), "feat/example"): [run_binding(task_id, worktree)]}
+    pr = {
+        "pr": 52, "branch": "feat/example",
+        "observed_github_state": {
+            "state": "open", "merge_state_status": "CLEAN",
+            "review_decision": "APPROVED",
+        },
+    }
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([pr]),
+    )
+    states = {task_id: "ready"}
+    initial = merge_lanes(
+        inventory_existing_work([source], run_bindings=bindings),
+        canonical_task_states=states,
+    )
+    initial["lanes"][0].update(state="paused", next_action="operator hold")
+    (worktree / "dirty.txt").write_text("preserve work")
+    observed = inventory_existing_work([source], run_bindings=bindings)
+    paused = merge_lanes(observed, initial, canonical_task_states=states)
+    assert len(paused["lanes"]) == 2
+    assert select_lanes_for_plan_with_evidence(paused["lanes"])["selected_lanes"] == []
+    unrelated = lane("unrelated", "active", "BUR-2026-001-T998", repo=str(repo))
+    selected = select_lanes_for_plan_with_evidence([*paused["lanes"], unrelated])
+    assert selected["selected_lanes"] == [unrelated]
+    # Completing a task remains authoritative even if a historical lane was paused.
+    done = merge_lanes(observed, paused, canonical_task_states={task_id: "verified"})
+    assert all(item["state"] == "verified" for item in done["lanes"])
+
+
 def test_distinct_task_requires_fresh_checkout_identity(tmp_path, monkeypatch) -> None:
     repo, worktree, old_task = setup_bound_cycle(tmp_path, monkeypatch, "ready")
     source = RepositorySource("repo", repo, "repo:repo")

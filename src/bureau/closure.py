@@ -1082,6 +1082,8 @@ def merge_lanes(
         # These fields describe this cycle, not an earlier observation.
         metadata.pop("github_observation_blocked", None)
         metadata.pop("github_observation_incomplete", None)
+        metadata.pop("preserved_lane_state", None)
+        metadata.pop("github_observation_candidate_state", None)
         old_task_id = old.get("task_id")
         alias_task_id = alias_old.get("task_id")
         task_id = old_task_id or alias_task_id or candidate.get("task_id")
@@ -1154,6 +1156,9 @@ def merge_lanes(
         current_task_id = (
             current_binding.get("task_id") if isinstance(current_binding, dict) else None
         )
+        # Do not transfer a retained lane's workflow/receipts to a different
+        # task, even when its former task is terminal. A distinct task uses
+        # a freshly registered branch/worktree identity, not a lane-file edit.
         current_binding_conflict = bool(current_task_id) and any(
             is_canonical_bureau_task_id(value) and value != current_task_id
             for value in (old_task_id, alias_task_id, binding_task_id)
@@ -1195,6 +1200,10 @@ def merge_lanes(
             metadata.pop("canonical_task_binding_unobserved", None)
             if was_binding_blocked and not github_blocked:
                 state = candidate_state
+                next_action = candidate.get("next_best_action")
+                finishability = candidate.get("finishability", 0.0)
+                metadata.pop("preserved_lane_state", None)
+                metadata.pop("github_observation_candidate_state", None)
         elif (
             inventory.get("canonical_task_projection") is True
             and is_canonical_bureau_task_id(task_id)

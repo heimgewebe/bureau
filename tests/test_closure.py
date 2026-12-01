@@ -479,6 +479,93 @@ def test_lost_current_binding_never_reuses_old_lane(tmp_path, monkeypatch) -> No
     assert "canonical_task_binding_unobserved" not in plan["selected_lanes"][0]["metadata"]
 
 
+@pytest.mark.parametrize("binding_failure", ["conflict", "unobserved"])
+def test_pr_binding_recovery_restores_current_workflow_fields(
+    tmp_path, monkeypatch, binding_failure
+) -> None:
+    from bureau.closure import OpenPullRequestObservation
+
+    _repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    key = (str(worktree), "feat/example")
+    binding = run_binding(task_id, worktree)
+    projection = ({task_id: "ready"}, {key: [binding]})
+    pr = {
+        "pr": 52,
+        "branch": "feat/example",
+        "observed_github_state": {
+            "state": "open", "merge_state_status": "CLEAN",
+            "review_decision": "APPROVED",
+        },
+    }
+    monkeypatch.setattr(
+        "bureau.closure.observe_open_pull_requests",
+        lambda root: OpenPullRequestObservation([pr]),
+    )
+    state = tmp_path / "closure"
+    initial = run_closure_cycle(state_root=state)
+    assert initial["selected_lane_count"] == 1
+    old = json.loads((state / "lanes.json").read_text())
+    old["lanes"][0].update(state="active", next_action="continue earlier work",
+                          finishability=0.1)
+    (state / "lanes.json").write_text(json.dumps(old))
+    preserved = run_closure_cycle(state_root=state)
+    assert preserved["selected_lanes"][0]["metadata"]["preserved_lane_state"] == "active"
+    unavailable = {key: [run_binding(task_id, worktree, eligible=False)]}
+    if binding_failure == "unobserved":
+        unavailable = {}
+    monkeypatch.setattr(
+        "bureau.closure.load_canonical_task_projection",
+        lambda: ({task_id: "ready"}, unavailable),
+    )
+    assert run_closure_cycle(state_root=state)["selected_lane_count"] == 0
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: projection)
+    recovered = run_closure_cycle(state_root=state)
+    assert recovered["selected_lane_count"] == 1
+    item = recovered["selected_lanes"][0]
+    assert item["next_action"] == item["source_candidate"]["next_best_action"]
+    assert item["finishability"] == item["source_candidate"]["finishability"]
+    assert "preserved_lane_state" not in item["metadata"]
+    assert "github_observation_candidate_state" not in item["metadata"]
+    brief = json.loads(Path(recovered["briefs"][0]["path"]).read_text())
+    assert brief["goal"] == item["next_action"]
+
+
+def test_distinct_task_requires_fresh_checkout_identity(tmp_path, monkeypatch) -> None:
+    repo, worktree, old_task = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    new_task = "BUR-2026-001-T998"
+    key = (str(worktree), "feat/example")
+    first = inventory_existing_work(
+        [source], run_bindings={key: [run_binding(old_task, worktree)]}
+    )
+    prior = merge_lanes(first, canonical_task_states={old_task: "ready"})
+    states = {old_task: "verified", new_task: "ready"}
+    conflicting = inventory_existing_work(
+        [source], run_bindings={key: [run_binding(new_task, worktree)]}
+    )
+    blocked = merge_lanes(conflicting, prior, canonical_task_states=states)
+    assert select_lanes_for_plan_with_evidence(blocked["lanes"])["selected_lanes"] == []
+    assert blocked["lanes"][0]["metadata"]["canonical_task_binding_conflict"]
+    # Preserve the old lane and use a new task-bound branch/worktree, not a JSON edit.
+    fresh = tmp_path / "fresh-worktree"
+    git(repo, "worktree", "add", "-b", "feat/new-task", str(fresh), "feat/example")
+    binding = run_binding(new_task, fresh)
+    binding["workspace_branch"] = "feat/new-task"
+    inventory = inventory_existing_work(
+        [source], run_bindings={
+            key: [run_binding(old_task, worktree)],
+            (str(fresh), "feat/new-task"): [binding],
+        },
+    )
+    result = merge_lanes(inventory, blocked, canonical_task_states=states)
+    selected = select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"]
+    assert len(selected) == 1
+    assert selected[0]["task_id"] == new_task
+    assert selected[0]["branch"] == "feat/new-task"
+    assert any(item["task_id"] == old_task and item["state"] == "verified"
+               for item in result["lanes"])
+
+
 def test_selection_deduplicates_task_across_candidates() -> None:
     values = [
         lane("branch", "merge_candidate", "BUR-2026-001-T001"),

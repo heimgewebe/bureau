@@ -1149,7 +1149,27 @@ def merge_lanes(
             is_canonical_bureau_task_id(value) and value != current_task_id
             for value in (old_task_id, alias_task_id, binding_task_id)
         )
-        if task_id_conflict or binding_conflict or current_binding_conflict or current_conflict:
+        binding_conflict_action = (
+            "resolve conflicting canonical task binding before closure decision"
+        )
+        binding_unobserved_action = (
+            "current canonical run binding not observed; inspect before continuing"
+        )
+        was_binding_blocked = old_state == "blocked" and old.get("next_action") in {
+            binding_conflict_action,
+            binding_unobserved_action,
+        }
+        github_blocked = (
+            blocked_github_observation is not None or incomplete_pr_observation_for_previous_pr
+        )
+        # A binding diagnostic must not overwrite an unrelated blocker's provenance.
+        other_blocked = github_blocked or (state == "blocked" and not was_binding_blocked)
+        if other_blocked and not github_blocked and not candidate.get("observed_github_state"):
+            next_action = old.get("next_action") or next_action
+        has_binding_conflict = bool(
+            task_id_conflict or binding_conflict or current_binding_conflict or current_conflict
+        )
+        if has_binding_conflict:
             metadata["canonical_task_binding_conflict"] = {
                 "lane_task_id": task_id,
                 "old_task_id": old_task_id,
@@ -1160,26 +1180,26 @@ def merge_lanes(
             }
             metadata.pop("canonical_task_binding", None)
             state = "blocked"
-            next_action = "resolve conflicting canonical task binding before closure decision"
+            if not other_blocked:
+                next_action = binding_conflict_action
         elif current_task_id:
             task_id = current_task_id
             metadata["canonical_task_binding"] = current_binding
             metadata.pop("canonical_task_binding_conflict", None)
-            was_unobserved = metadata.pop("canonical_task_binding_unobserved", False)
-            if (
-                was_unobserved
-                and old_state == "blocked"
-                and blocked_github_observation is None
-                and not incomplete_pr_observation_for_previous_pr
-            ):
+            metadata.pop("canonical_task_binding_unobserved", None)
+            if was_binding_blocked and not github_blocked:
                 state = candidate_state
-        elif inventory.get("canonical_task_projection") is True and is_canonical_bureau_task_id(task_id):
+        elif (
+            inventory.get("canonical_task_projection") is True
+            and is_canonical_bureau_task_id(task_id)
+        ):
             # Persisted lane metadata is not authority for this cycle. If the
             # current run/worktree evidence disappears, block rather than replay it.
             metadata.pop("canonical_task_binding", None)
             metadata["canonical_task_binding_unobserved"] = True
             state = "blocked"
-            next_action = "current canonical run binding not observed; inspect before continuing"
+            if not other_blocked:
+                next_action = binding_unobserved_action
         lane = {
             **old,
             "schema_version": SCHEMA_VERSION,
@@ -1202,7 +1222,7 @@ def merge_lanes(
             "updated_at": utc_now(),
         }
         lane = apply_manual_priority(lane, intents)
-        if not (task_id_conflict or binding_conflict or current_binding_conflict or current_conflict):
+        if not has_binding_conflict:
             lane = apply_canonical_task_state(lane, canonical_task_states or {})
         lanes.append(lane)
         seen.add(fingerprint)

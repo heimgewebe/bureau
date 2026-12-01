@@ -147,7 +147,8 @@ def test_run_selects_bound_lane_and_generates_brief(tmp_path: Path, monkeypatch)
     assert plan["unbound_selected_rejected_count"] == 0
     assert plan["canonical_task_bound_count"] == 1
     assert plan["selected_lanes"][0]["task_id"] == task_id
-    assert plan["selected_lanes"][0]["metadata"]["canonical_task_binding"]["run_id"] == "BUR-RUN-test"
+    binding = plan["selected_lanes"][0]["metadata"]["canonical_task_binding"]
+    assert binding["run_id"] == "BUR-RUN-test"
     assert closure_bridge_task_ids(state_root / "plan.json") == {task_id}
     brief_path = Path(plan["briefs"][0]["path"])
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
@@ -267,6 +268,59 @@ def test_noncurrent_or_conflicting_run_binding_is_blocked(tmp_path, ambiguous) -
     assert only["state"] == "blocked"
     assert "canonical_task_binding_conflict" in only["metadata"]
     assert select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"] == []
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_resolved_stale_binding_restores_lane(tmp_path, monkeypatch, dirty) -> None:
+    _repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    if dirty:
+        (worktree / "dirty.txt").write_text("preserve work", encoding="utf-8")
+    key = (str(worktree), "feat/example")
+    states = {task_id: "ready"}
+    stale = run_binding(task_id, worktree, eligible=False)
+    monkeypatch.setattr(
+        "bureau.closure.load_canonical_task_projection", lambda: (states, {key: [stale]})
+    )
+    state = tmp_path / "closure"
+    assert run_closure_cycle(state_root=state)["selected_lane_count"] == 0
+    before = json.loads((state / "lanes.json").read_text())
+    assert all(item["state"] == "blocked" for item in before["lanes"])
+    assert all(
+        "canonical_task_binding_conflict" in item["metadata"] for item in before["lanes"]
+    )
+    current = run_binding(task_id, worktree)
+    current["run_id"] = "BUR-RUN-current"
+    monkeypatch.setattr(
+        "bureau.closure.load_canonical_task_projection", lambda: (states, {key: [current, stale]})
+    )
+    plan = run_closure_cycle(state_root=state)
+    assert plan["selected_lane_count"] == 1
+    after = json.loads((state / "lanes.json").read_text())
+    assert all(item["state"] != "blocked" for item in after["lanes"])
+    assert all(
+        "canonical_task_binding_conflict" not in item["metadata"] for item in after["lanes"]
+    )
+
+
+def test_binding_recovery_preserves_unrelated_blocker(tmp_path, monkeypatch) -> None:
+    repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    source = RepositorySource("repo", repo, "repo:repo")
+    key = (str(worktree), "feat/example")
+    current = run_binding(task_id, worktree)
+    good = inventory_existing_work([source], run_bindings={key: [current]})
+    lanes = merge_lanes(good)
+    old = lanes["lanes"][0]
+    old["state"] = "blocked"
+    old["next_action"] = "await manual prerequisite"
+    stale = inventory_existing_work(
+        [source], run_bindings={key: [run_binding(task_id, worktree, eligible=False)]}
+    )
+    blocked = merge_lanes(stale, lanes)
+    assert blocked["lanes"][0]["next_action"] == "await manual prerequisite"
+    restored = merge_lanes(good, blocked)
+    assert restored["lanes"][0]["state"] == "blocked"
+    assert restored["lanes"][0]["next_action"] == "await manual prerequisite"
+    assert select_lanes_for_plan_with_evidence(restored["lanes"])["selected_lanes"] == []
 
 
 def test_lost_current_binding_never_reuses_old_lane(tmp_path, monkeypatch) -> None:

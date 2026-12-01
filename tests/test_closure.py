@@ -4,11 +4,15 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from bureau.closure import (
     AGENT_BRIEF_REQUIRED_FIELDS,
     RepositorySource,
+    bind_inventory_candidate,
     inventory_existing_work,
     is_canonical_bureau_task_id,
+    load_canonical_task_projection,
     load_canonical_task_states,
     merge_lanes,
     run_closure_cycle,
@@ -94,6 +98,7 @@ def test_run_rejects_unbound_lane_and_records_evidence(tmp_path: Path, monkeypat
     repo = make_repo(tmp_path)
     registry = write_source_registry(tmp_path, repo)
     monkeypatch.setenv("BUREAU_DISCOVERY_REGISTRY", str(registry))
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: ({}, {}))
     plan = run_closure_cycle(state_root=tmp_path / "closure")
     assert plan["selected_lane_count"] == 0
     assert plan["briefs"] == []
@@ -106,21 +111,44 @@ def test_run_rejects_unbound_lane_and_records_evidence(tmp_path: Path, monkeypat
     assert lanes["lanes"][0]["next_action"] == UNBOUND_ACTION
 
 
-def test_run_selects_bound_lane_and_generates_brief(tmp_path: Path, monkeypatch) -> None:
+def run_binding(task_id: str, worktree: Path, *, eligible: bool = True) -> dict[str, object]:
+    return {
+        "source": "bureau-state-store-run",
+        "task_id": task_id,
+        "run_id": "BUR-RUN-test",
+        "task_sha256": "a" * 64,
+        "plan_sha256": "b" * 64,
+        "workspace_path": str(worktree),
+        "workspace_branch": "feat/example",
+        "eligible": eligible,
+    }
+
+
+def setup_bound_cycle(tmp_path: Path, monkeypatch, state: str):
     repo = make_repo(tmp_path)
+    worktree = tmp_path / "bound-worktree"
+    git(repo, "worktree", "add", str(worktree), "feat/example")
     registry = write_source_registry(tmp_path, repo)
     monkeypatch.setenv("BUREAU_DISCOVERY_REGISTRY", str(registry))
-    source = RepositorySource("repo", repo, "repo:repo")
-    lanes = merge_lanes(inventory_existing_work([source]))
-    lanes["lanes"][0]["task_id"] = "BUR-2026-001-T999"
+    task_id = "BUR-2026-001-T999"
+    binding = run_binding(task_id, worktree)
+    projection = ({task_id: state}, {(str(worktree), "feat/example"): [binding]})
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: projection)
+    return repo, worktree, task_id
+
+
+def test_run_selects_bound_lane_and_generates_brief(tmp_path: Path, monkeypatch) -> None:
+    from bureau.v2 import closure_bridge_task_ids
+
+    _repo, _worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
     state_root = tmp_path / "closure"
-    state_root.mkdir()
-    (state_root / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
     plan = run_closure_cycle(state_root=state_root)
     assert plan["selected_lane_count"] == 1
     assert plan["unbound_selected_rejected_count"] == 0
     assert plan["canonical_task_bound_count"] == 1
-    assert plan["selected_lanes"][0]["task_id"] == "BUR-2026-001-T999"
+    assert plan["selected_lanes"][0]["task_id"] == task_id
+    assert plan["selected_lanes"][0]["metadata"]["canonical_task_binding"]["run_id"] == "BUR-RUN-test"
+    assert closure_bridge_task_ids(state_root / "plan.json") == {task_id}
     brief_path = Path(plan["briefs"][0]["path"])
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     assert not validate_brief(brief)
@@ -128,45 +156,144 @@ def test_run_selects_bound_lane_and_generates_brief(tmp_path: Path, monkeypatch)
         assert field in brief
 
 
-
 def test_verified_canonical_task_is_not_selected_again(tmp_path: Path, monkeypatch) -> None:
-    repo = make_repo(tmp_path)
-    source = RepositorySource("repo", repo, "repo:repo")
-    lanes = merge_lanes(inventory_existing_work([source]))
-    task_id = "BUR-2026-001-T999"
-    lanes["lanes"][0]["task_id"] = task_id
+    _repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "verified")
+    (worktree / "dirty.txt").write_text("preserve this work\n", encoding="utf-8")
     state_root = tmp_path / "closure"
-    state_root.mkdir()
-    (state_root / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
-    bureau_root = tmp_path / "bureau"
-    task_dir = bureau_root / "registry/tasks"
-    task_dir.mkdir(parents=True)
-    (task_dir / f"{task_id}.json").write_text(
-        json.dumps({"id": task_id, "state": "verified"}), encoding="utf-8"
-    )
-    registry = write_source_registry(tmp_path, repo)
-    monkeypatch.setenv("BUREAU_DISCOVERY_REGISTRY", str(registry))
-    monkeypatch.setenv("BUREAU_REGISTRY_ROOT", str(bureau_root))
-
     plan = run_closure_cycle(state_root=state_root)
 
     assert plan["canonical_task_state_count"] == 1
     assert plan["selected_lane_count"] == 0
-    assert plan["selected_lanes"] == []
     updated = json.loads((state_root / "lanes.json").read_text(encoding="utf-8"))
-    assert updated["lanes"][0]["state"] == "verified"
-    assert updated["lanes"][0]["metadata"]["canonical_task_state"] == "verified"
+    bound = [item for item in updated["lanes"] if item.get("task_id") == task_id]
+    assert len(bound) == 2  # branch and dirty-worktree candidates
+    assert all(item["state"] == "verified" for item in bound)
+    assert all(item["metadata"]["canonical_task_state"] == "verified" for item in bound)
+    assert (worktree / "dirty.txt").exists()
 
 
-def test_load_canonical_task_states_reads_registry_root(tmp_path: Path) -> None:
-    task_dir = tmp_path / "registry/tasks"
-    task_dir.mkdir(parents=True)
-    (task_dir / "BUR-2026-001-T001.json").write_text(
-        json.dumps({"id": "BUR-2026-001-T001", "state": "verified"}),
-        encoding="utf-8",
+def test_load_canonical_task_states_uses_authoritative_revision(tmp_path, registry_factory) -> None:
+    from bureau.v2 import Registry, StateStore
+
+    root = registry_factory(1)
+    registry = Registry.load(root)
+    task_id = "BUR-TEST-001-T001"
+    db = tmp_path / "state" / "bureau.sqlite3"
+    store = StateStore(db)
+    store.import_registry_task_specs(registry)
+    spec = dict(registry.tasks[task_id].raw)
+    assert spec["state"] == "ready"
+    spec["state"] = "cancelled"
+    store.register_task_spec_with_legacy_import(
+        registry, spec, idempotency_key="closure-test-cancel", expected_revision=1, source="test"
+    )
+    assert Registry.load(root).tasks[task_id].state == "ready"
+    assert load_canonical_task_states(root, state_db=db) == {task_id: "cancelled"}
+
+
+def test_load_real_state_store_run_projection(tmp_path, registry_factory) -> None:
+    from bureau.v2 import Dispatcher, Registry, StateStore
+
+    root = registry_factory(1)
+    registry = Registry.load(root)
+    db = tmp_path / "state" / "bureau.sqlite3"
+    store = StateStore(db)
+    store.import_registry_task_specs(registry)
+    claimed = Dispatcher(registry, store).claim_next("closure-test", ("repository",))
+    run = claimed["run"]
+    # Deliberately attach synthetic workspace fields to the isolated test DB;
+    # no live state or production checkout participates in the fixture.
+    worktree = tmp_path / "worktree"
+    with store.connect() as connection:
+        connection.execute(
+            "UPDATE runs SET workspace_path=?, workspace_branch=? WHERE run_id=?",
+            (str(worktree), "feat/example", run["run_id"]),
+        )
+    states, bindings = load_canonical_task_projection(root, state_db=db)
+    assert states[run["task_id"]] == "ready"
+    binding = bindings[(str(worktree), "feat/example")][0]
+    assert binding["task_id"] == run["task_id"]
+    assert binding["run_id"] == run["run_id"]
+    assert binding["eligible"] is True
+
+
+def test_unobserved_authority_invalidates_old_plan(tmp_path, monkeypatch) -> None:
+    state = tmp_path / "closure"
+    state.mkdir()
+    (state / "plan.json").write_text(json.dumps({"selected_lane_count": 1}), encoding="utf-8")
+
+    def unavailable():
+        raise RuntimeError("StateStore unavailable")
+
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", unavailable)
+    with pytest.raises(RuntimeError, match="StateStore unavailable"):
+        run_closure_cycle(state_root=state)
+    plan = json.loads((state / "plan.json").read_text(encoding="utf-8"))
+    assert plan["degraded"] is True
+    assert plan["selected_lane_count"] == 0
+    assert plan["selected_lanes"] == []
+
+
+def test_binding_does_not_infer_from_branch_or_cross_repository(tmp_path: Path) -> None:
+    worktree = tmp_path / "actual"
+    binding = run_binding("BUR-2026-001-T999", worktree)
+    bindings = {(str(worktree), "feat/example"): [binding]}
+    candidate = {"branch": "feat/example", "kind": "branch", "head": "abc"}
+    unrelated = {"path": str(tmp_path / "other"), "head": "abc", "dirty": False}
+    assert "task_id" not in bind_inventory_candidate(
+        dict(candidate), {"feat/example": [unrelated]}, bindings
+    )
+    tree = {"path": str(worktree), "head": "abc", "dirty": False}
+    assert "task_id" not in bind_inventory_candidate(
+        {**candidate, "is_cross_repository": True}, {"feat/example": [tree]}, bindings
     )
 
-    assert load_canonical_task_states(tmp_path) == {"BUR-2026-001-T001": "verified"}
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_noncurrent_or_conflicting_run_binding_is_blocked(tmp_path, ambiguous) -> None:
+    repo = make_repo(tmp_path)
+    worktree = tmp_path / "worktree"
+    git(repo, "worktree", "add", str(worktree), "feat/example")
+    source = RepositorySource("repo", repo, "repo:repo")
+    old_task = "BUR-2026-001-T001"
+    bindings = [run_binding(old_task, worktree, eligible=ambiguous)]
+    if ambiguous:
+        bindings.append(run_binding("BUR-2026-001-T002", worktree))
+    inventory = inventory_existing_work(
+        [source], run_bindings={(str(worktree), "feat/example"): bindings}
+    )
+    result = merge_lanes(inventory)
+    only = result["lanes"][0]
+    assert only["state"] == "blocked"
+    assert "canonical_task_binding_conflict" in only["metadata"]
+    assert select_lanes_for_plan_with_evidence(result["lanes"])["selected_lanes"] == []
+
+
+def test_lost_current_binding_never_reuses_old_lane(tmp_path, monkeypatch) -> None:
+    _repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    state = tmp_path / "closure"
+    assert run_closure_cycle(state_root=state)["selected_lane_count"] == 1
+    monkeypatch.setattr(
+        "bureau.closure.load_canonical_task_projection", lambda: ({task_id: "ready"}, {})
+    )
+    assert run_closure_cycle(state_root=state)["selected_lane_count"] == 0
+    projection = (
+        {task_id: "ready"},
+        {(str(worktree), "feat/example"): [run_binding(task_id, worktree)]},
+    )
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: projection)
+    plan = run_closure_cycle(state_root=state)
+    assert plan["selected_lane_count"] == 1
+    assert "canonical_task_binding_unobserved" not in plan["selected_lanes"][0]["metadata"]
+
+
+def test_selection_deduplicates_task_across_candidates() -> None:
+    values = [
+        lane("branch", "merge_candidate", "BUR-2026-001-T001"),
+        lane("dirty", "active", "BUR-2026-001-T001"),
+    ]
+    assert len(select_lanes_for_plan_with_evidence(values)["selected_lanes"]) == 1
+
 
 def test_selection_rejects_grabowski_task_id_for_ci_failed_lane() -> None:
     values = [lane("lane-1", "ci_failed", "a4d2e0bc80f749ebb4482961")]

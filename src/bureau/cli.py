@@ -1860,6 +1860,24 @@ def main(argv: list[str] | None = None) -> int:
             if effect_scope == _COMMAND_EFFECT_READ_ONLY
             else StateStore(state_path, state_root)
         )
+        # A run-bound status read does not need the global operational TaskSpec
+        # projection, which may refer to resources absent from a historical registry.
+        if args.command == "claim-coordination-status":
+            value = coordinated_claim_status(
+                store,
+                args.run_id,
+                resource_db=DEFAULT_GRABOWSKI_RESOURCE_DB,
+            )
+            if args.activity_id is not None:
+                from .bound_activity import bound_activity_status
+
+                value["bound_activity"] = bound_activity_status(
+                    store,
+                    args.run_id,
+                    args.activity_id,
+                )
+            emit(value, args.json)
+            return 0
         adapter_registry = adapters(args)
         dispatcher = Dispatcher(
             registry,
@@ -2134,20 +2152,6 @@ def main(argv: list[str] | None = None) -> int:
                     intent,
                     lease_binding,
                     resource_db=DEFAULT_GRABOWSKI_RESOURCE_DB,
-                )
-        elif args.command == "claim-coordination-status":
-            value = coordinated_claim_status(
-                store,
-                args.run_id,
-                resource_db=DEFAULT_GRABOWSKI_RESOURCE_DB,
-            )
-            if args.activity_id is not None:
-                from .bound_activity import bound_activity_status
-
-                value["bound_activity"] = bound_activity_status(
-                    store,
-                    args.run_id,
-                    args.activity_id,
                 )
         elif args.command == "claim-next":
             try:

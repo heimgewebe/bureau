@@ -487,6 +487,40 @@ def test_selection_deduplicates_task_across_candidates() -> None:
     assert len(select_lanes_for_plan_with_evidence(values)["selected_lanes"]) == 1
 
 
+def test_rebinding_clears_derived_unbound_blocker(tmp_path, monkeypatch) -> None:
+    from bureau.review_steward import explicit_blockers
+
+    _repo, worktree, task_id = setup_bound_cycle(tmp_path, monkeypatch, "ready")
+    state = tmp_path / "closure"
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: ({}, {}))
+    first = run_closure_cycle(state_root=state)
+    assert first["selected_lane_count"] == 0
+    before = json.loads((state / "lanes.json").read_text())
+    assert explicit_blockers(before["lanes"][0]) == ["missing_canonical_bureau_task_id"]
+    projection = (
+        {task_id: "ready"},
+        {(str(worktree), "feat/example"): [run_binding(task_id, worktree)]},
+    )
+    monkeypatch.setattr("bureau.closure.load_canonical_task_projection", lambda: projection)
+    recovered = run_closure_cycle(state_root=state)
+    assert recovered["selected_lane_count"] == 1
+    selected = recovered["selected_lanes"][0]
+    assert selected["task_id"] == task_id
+    assert explicit_blockers(selected) == []
+
+
+def test_recomputed_unbound_diagnostic_preserves_other_blockers() -> None:
+    from bureau.review_steward import explicit_blockers
+
+    item = lane("bound", "reviewing", "BUR-2026-001-T999")
+    item["selection_blockers"] = ["missing_canonical_bureau_task_id", "manual_prerequisite"]
+    assert select_lanes_for_plan_with_evidence([item])["selected_lanes"] == [item]
+    assert explicit_blockers(item) == ["manual_prerequisite"]
+    item["task_id"] = None
+    assert select_lanes_for_plan_with_evidence([item])["selected_lanes"] == []
+    assert explicit_blockers(item) == ["manual_prerequisite", "missing_canonical_bureau_task_id"]
+
+
 def test_selection_rejects_grabowski_task_id_for_ci_failed_lane() -> None:
     values = [lane("lane-1", "ci_failed", "a4d2e0bc80f749ebb4482961")]
     selection = select_lanes_for_plan_with_evidence(values)

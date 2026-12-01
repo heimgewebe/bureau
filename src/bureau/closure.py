@@ -1353,12 +1353,20 @@ def select_lanes_for_plan_with_evidence(
     per_repo: dict[str, int] = {}
     selected_task_ids: set[str] = set()
     blocked_task_ids = github_observation_blocked_tasks(lanes)
-    # Recompute the task-wide blocker rather than carrying it across cycles.
+    # Derived diagnostics describe this cycle, not an earlier selection.
     blocker = "canonical_task_pr_observation_unavailable"
+    unbound_blocker = "missing_canonical_bureau_task_id"
     for lane in lanes:
-        blockers = [item for item in lane.get("selection_blockers", []) if item != blocker]
+        blockers = [
+            item for item in lane.get("selection_blockers", [])
+            if item not in {blocker, unbound_blocker}
+        ]
         if lane.get("task_id") in blocked_task_ids:
             blockers.append(blocker)
+        if lane_requires_canonical_task_id(lane) and not is_canonical_bureau_task_id(
+            lane.get("task_id")
+        ):
+            blockers.append(unbound_blocker)
         if blockers:
             lane["selection_blockers"] = blockers
         else:
@@ -1374,9 +1382,6 @@ def select_lanes_for_plan_with_evidence(
             lane.get("task_id")
         ):
             lane["next_action"] = UNBOUND_NEXT_ACTION
-            blockers = lane.setdefault("selection_blockers", [])
-            if "missing_canonical_bureau_task_id" not in blockers:
-                blockers.append("missing_canonical_bureau_task_id")
             rejected_unbound.append(rejected_unbound_lane(lane))
             continue
         task_id = lane.get("task_id")

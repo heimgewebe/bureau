@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "repo.familiengewebe",
+  "type": "git-repository",
+  "parent": "repo",
+  "path": "/home/alex/repos/familiengewebe",
+  "github_slug": "heimgewebe/familiengewebe",
+  "grabowski_key": "repo:/home/alex/repos/familiengewebe",
+  "metadata": {
+    "registered_at": "2026-12-02",
+    "purpose": "Canonical sovereign family platform sources, tests and documentation; production infrastructure remains separately authorized"
+  }
+}

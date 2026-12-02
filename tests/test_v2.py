@@ -220,6 +220,26 @@ def test_registry_reads_each_document_once_and_uses_validated_object(
         Registry.load(root)
 
 
+def test_registry_schema_errors_precede_semantic_loading_errors(registry_factory):
+    root = registry_factory(1)
+    resources = root / "registry/resources"
+    resource = next(resources.glob("*.json"))
+    (resources / "zz-duplicate.json").write_text(resource.read_text())
+    task_path = next((root / "registry/tasks").glob("*.json"))
+    original = task_path.read_text()
+    invalid = json.loads(original)
+    invalid["surprise"] = True
+    task_path.write_text(json.dumps(invalid))
+
+    # V2 has always schema-validated all documents before constructing
+    # objects. A later schema error must still outrank a duplicate ID.
+    with pytest.raises(ValidationError, match="surprise"):
+        Registry.load(root)
+    task_path.write_text(original)
+    with pytest.raises(ValidationError, match="duplicate id"):
+        Registry.load(root)
+
+
 @pytest.mark.parametrize("metadata", [None, {}, {"verification": {"proof": "x"}},
     {"verification": {"proof": "x"}, "nested": {"ä": [True, None, 1, 1.25]}}])
 def test_decoded_task_revision_digest_preserves_material(metadata):

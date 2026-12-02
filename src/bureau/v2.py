@@ -87,7 +87,9 @@ COORDINATED_CLAIM_IDEMPOTENCY_MAX_LENGTH = 512
 ORPHANED_STALE_WORKER_ERROR = "stale worker without external executor"
 
 
-def _task_from_authoritative_spec(spec: dict[str, Any], digest: str) -> legacy.Task:
+def _task_from_authoritative_spec(
+    spec: dict[str, Any], digest: str, *, decoded_json: bool = False,
+) -> legacy.Task:
     acceptance: list[dict[str, Any]] = []
     for index, criterion in enumerate(spec.get("acceptance", []), 1):
         if isinstance(criterion, str):
@@ -115,7 +117,9 @@ def _task_from_authoritative_spec(spec: dict[str, Any], digest: str) -> legacy.T
         # StateStore owns the full TaskSpec revision, including mutable lifecycle
         # state. Runs keep the existing revision-stable task digest so the
         # current closeout CAS remains compatible until T007 migrates it.
-        sha256=_decoded_task_revision_sha256(spec),
+        sha256=(
+            _decoded_task_revision_sha256(spec) if decoded_json else task_revision_sha256(spec)
+        ),
     )
 
 
@@ -238,7 +242,7 @@ def _authoritative_task_registry_from_connection(
         digest = str(item["spec_sha256"])
         if task_specs.task_spec_digest(spec) != digest:
             raise legacy.StateError(f"authoritative TaskSpec digest drift for {task_id}")
-        task = _task_from_authoritative_spec(spec, digest)
+        task = _task_from_authoritative_spec(spec, digest, decoded_json=True)
         if task.id != task_id:
             raise legacy.StateError(f"authoritative TaskSpec id drift for {task_id}")
         tasks[task_id] = task
@@ -3923,9 +3927,15 @@ class Registry(legacy.Registry):
         return _decoded_task_revision_sha256(raw)
 
     def _load(self) -> None:
-        super()._load()
-        for path in self._files(self.root / "registry/sources"):
-            self._read_registry_document("source", path)
+        # Keep the original all-schema-first error precedence, but construct
+        # objects from the same parsed documents rather than reopening files.
+        documents = {}
+        for kind in ("resource", "initiative", "task", "source", "queue"):
+            documents[kind] = [
+                (path, self._read_registry_document(kind, path))
+                for path in self._registry_document_paths(kind)
+            ]
+        super()._load(documents)
 
     def validate(self) -> None:
         super().validate()

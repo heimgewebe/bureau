@@ -2879,14 +2879,28 @@ def _own_pr_continuation_observation(
             return None
         fast_forward = None
         retained_patch = None
+        orphaned_checkout = None
         if orphaned:
-            # An automatically orphaned run may transfer its already-published
-            # exact clean checkout only. Never transport a dirty patch or
-            # authorize a new Git effect from that weaker terminal state.
-            if (task.raw.get("metadata") or {}).get("own_pr_retained_patch") is not None:
+            # A canonical stale orphan may transfer an exact published checkout.
+            # Dirty content additionally needs an explicit current TaskSpec patch
+            # approval bound to this prior run, exact HEAD and original file scope.
+            # No fast-forward or other Git mutation is authorized by this branch.
+            approved_patch = (task.raw.get("metadata") or {}).get("own_pr_retained_patch")
+            checkout = _own_pr_convergence_observation(
+                path, pr.branch, allow_scoped_dirty=approved_patch is not None,
+            )
+            if checkout["head"] != pr.head_oid:
                 return None
-            if _own_pr_convergence_observation(path, pr.branch)["head"] != pr.head_oid:
-                return None
+            if approved_patch is not None:
+                retained_patch = _own_pr_retained_patch(
+                    task, repo, path, scope, old_intent,
+                    previous_run_id=row["run_id"], head_oid=pr.head_oid,
+                )
+                if retained_patch is None or _own_pr_convergence_observation(
+                    path, pr.branch, allow_scoped_dirty=True,
+                ) != checkout:
+                    return None
+                orphaned_checkout = checkout
         elif _git(path, "rev-parse", "HEAD").stdout.strip() == pr.head_oid:
             retained_patch = _own_pr_retained_patch(
                 task, repo, path, scope, old_intent,
@@ -2921,6 +2935,7 @@ def _own_pr_continuation_observation(
         "previous_workspace_state": row["workspace_state"],
         **({"previous_run_state": "orphaned"} if orphaned else {}),
         **({"retained_patch": retained_patch} if retained_patch is not None else {}),
+        **({"orphaned_checkout": orphaned_checkout} if orphaned_checkout is not None else {}),
         **({"fast_forward": fast_forward} if fast_forward is not None else {}),
         "repository_identity_sha256": identity,
         "workspace": {

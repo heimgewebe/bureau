@@ -3581,6 +3581,12 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "orphaned-exact",
         "orphaned-exact-independent-git-writer",
         "orphaned-dirty",
+        "orphaned-dirty-approved",
+        "orphaned-dirty-digest-mismatch",
+        "orphaned-dirty-staged",
+        "orphaned-dirty-hidden",
+        "orphaned-dirty-content-drift",
+        "orphaned-dirty-foreign-lease",
         "orphaned-inflight",
         "orphaned-external",
         "orphaned-missing-event",
@@ -3815,7 +3821,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         pr = replace(pr, changed_paths=("src/feature.py", "src/foreign.py"))
     if case == "dirty":
         (workspace / "src/feature.py").write_text("unpublished foreign change")
-    dirty_approved = case.startswith("dirty-")
+    dirty_approved = case.startswith(("dirty-", "orphaned-dirty-"))
     if dirty_approved:
         (workspace / "src/feature.py").write_text("retained approved change")
         paths = ["src/feature.py"]
@@ -3837,7 +3843,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             "head_oid": head,
             "paths": paths,
             "patch_sha256": (
-                hashlib.sha256(patch).hexdigest() if case != "dirty-digest-mismatch" else "0" * 64
+                hashlib.sha256(patch).hexdigest()
+                if not case.endswith("-digest-mismatch") else "0" * 64
             ),
         }
         store.put_task_spec(
@@ -3850,8 +3857,10 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             registry, store,
             open_pr_reservations_provider=lambda _registry: list(current),
         )
-        if case == "dirty-staged":
+        if case.endswith("-staged"):
             git_output(workspace, "add", "src/feature.py")
+        if case == "orphaned-dirty-hidden":
+            git_output(workspace, "update-index", "--assume-unchanged", "src/feature.py")
         if case == "dirty-untracked":
             (workspace / "unexpected.txt").write_text("foreign")
         if case == "dirty-lost":
@@ -3875,6 +3884,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     if case in {
         "fork",
         "orphaned-dirty",
+        "orphaned-dirty-digest-mismatch",
+        "orphaned-dirty-staged",
+        "orphaned-dirty-hidden",
         "orphaned-inflight",
         "orphaned-external",
         "orphaned-missing-event",
@@ -3928,6 +3940,10 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         assert "retained_patch" not in proof
     if dirty_approved:
         assert proof["retained_patch"] == spec["metadata"]["own_pr_retained_patch"]
+    if case.startswith("orphaned-dirty-"):
+        assert proof["previous_run_state"] == "orphaned"
+        assert proof["orphaned_checkout"]["head"] == head
+        assert "fast_forward" not in proof
     assert intent["workspace"]["workspace_path"] == str(workspace)
     assert intent["workspace"]["workspace_branch"] == branch
     assert intent["workspace"]["baseline_commit"] == head
@@ -3944,10 +3960,11 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         "missing-canonical-branch-lease": canonical_branch_key,
         "missing-physical-branch-lease": physical_branch_key,
         "foreign-lease": workspace_key,
+        "orphaned-dirty-foreign-lease": workspace_key,
         "foreign-canonical-branch-lease": canonical_branch_key,
         "foreign-physical-branch-lease": physical_branch_key,
     }
-    if case == "dirty-content-drift":
+    if case in {"dirty-content-drift", "orphaned-dirty-content-drift"}:
         (workspace / "src/feature.py").write_text("different unpublished change")
     if case == "head-drift":
         current[:] = [replace(pr, head_oid="c" * 40)]
@@ -3967,7 +3984,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             else None
         ),
     )
-    if case.startswith("foreign-"):
+    if case.startswith("foreign-") or case == "orphaned-dirty-foreign-lease":
         import sqlite3
 
         with sqlite3.connect(db) as connection:
@@ -3977,6 +3994,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             )
     if case in {
         "head-drift", "base-drift", "cleanup-race", "scope-drift", "dirty-content-drift",
+        "orphaned-dirty-content-drift",
     } | lease_cases.keys():
         with pytest.raises(bureau_v2.legacy.StateError):
             dispatcher.commit_claim_intent(intent, binding, resource_db=db)
@@ -4188,7 +4206,9 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 result = validate(*args, **kwargs)
                 (workspace / "src/feature.py").write_text("concurrent change during validation")
                 return result
-            monkeypatch.setattr(bureau_v2.runtime_refresh, "validate_live_lease_binding", changing_preimage)
+            monkeypatch.setattr(
+                bureau_v2.runtime_refresh, "validate_live_lease_binding", changing_preimage
+            )
         def resume():
             return dispatcher.resume_orphaned_run(
                 run["run_id"],
@@ -4207,7 +4227,8 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             assert resumed["lease_binding"]["owner_id"] == intent["lease_owner_id"]
             with store.connect() as connection:
                 payload = json.loads(connection.execute(
-                    "SELECT payload_json FROM events WHERE run_id=? AND event_type='run-orphan-resumed'",
+                    "SELECT payload_json FROM events WHERE run_id=? "
+                    "AND event_type='run-orphan-resumed'",
                     (run["run_id"],),
                 ).fetchone()[0])
             assert payload["own_pr_recovery"]["checkout"]["head"] == head

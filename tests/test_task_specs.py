@@ -173,7 +173,8 @@ def test_current_projection_normalizes_noncanonical_revision(
         projected = task_specs.current_projection(connection)["tasks"][spec["id"]]
     assert projected["spec"] == spec
     assert projected["spec_sha256"] == stored["spec_sha256"]
-    assert json.dumps(projected["spec"], ensure_ascii=False, separators=(",", ":")) == canonical_text
+    rendered = json.dumps(projected["spec"], ensure_ascii=False, separators=(",", ":"))
+    assert rendered == canonical_text
 
 
 def test_current_projection_empty(tmp_path: Path) -> None:

@@ -305,9 +305,15 @@ class Registry:
     def _files(path: Path) -> list[Path]:
         return sorted(path.glob("*.json")) if path.exists() else []
 
+    def _read_registry_document(self, kind: str, path: Path) -> dict[str, Any]:
+        return read_json(path)
+
+    def _task_digest(self, raw: dict[str, Any]) -> str:
+        return sha256_json(raw)
+
     def _load(self) -> None:
         for path in self._files(self.root / "registry/resources"):
-            raw = read_json(path)
+            raw = self._read_registry_document("resource", path)
             metadata = raw.get("metadata")
             if metadata is not None and not isinstance(metadata, dict):
                 raise ValidationError(f"resource metadata in {path} must be an object")
@@ -324,7 +330,7 @@ class Registry:
             )
             self._unique(self.resources, item.id, item, path)
         for path in self._files(self.root / "registry/initiatives"):
-            raw = read_json(path)
+            raw = self._read_registry_document("initiative", path)
             item = Initiative(
                 id=str(raw.get("id", "")),
                 title=str(raw.get("title", "")),
@@ -335,7 +341,7 @@ class Registry:
             )
             self._unique(self.initiatives, item.id, item, path)
         for path in self._files(self.root / "registry/tasks"):
-            raw = read_json(path)
+            raw = self._read_registry_document("task", path)
             acceptance: list[dict[str, Any]] = []
             for index, criterion in enumerate(raw.get("acceptance", []), 1):
                 if isinstance(criterion, str):
@@ -358,12 +364,12 @@ class Registry:
                 claims=tuple(Claim.from_raw(value) for value in raw.get("claims", [])),
                 acceptance=tuple(acceptance),
                 raw=raw,
-                sha256=sha256_json(raw),
+                sha256=self._task_digest(raw),
             )
             self._unique(self.tasks, item.id, item, path)
         queue_path = self.root / "registry/queue.json"
         if queue_path.exists():
-            raw = read_json(queue_path)
+            raw = self._read_registry_document("queue", queue_path)
             self.queue_policy = str(raw.get("queue_policy", "skip-blocked"))
             lanes = raw.get("lanes", {})
             for lane in LANE_ORDER:

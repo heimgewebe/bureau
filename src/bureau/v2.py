@@ -115,7 +115,7 @@ def _task_from_authoritative_spec(spec: dict[str, Any], digest: str) -> legacy.T
         # StateStore owns the full TaskSpec revision, including mutable lifecycle
         # state. Runs keep the existing revision-stable task digest so the
         # current closeout CAS remains compatible until T007 migrates it.
-        sha256=task_revision_sha256(spec),
+        sha256=_decoded_task_revision_sha256(spec),
     )
 
 
@@ -3570,15 +3570,23 @@ def _requires_agent_brief(task: legacy.Task, worker_id: str, kind: str, *, dispa
     return dispatch or profile in set(policy.get("first_external_worker", "").split()) or True
 
 
-def task_revision_sha256(raw: dict[str, Any]) -> str:
-    payload = json.loads(json.dumps(raw))
+def _decoded_task_revision_sha256(raw: dict[str, Any]) -> str:
+    """Hash a JSON-decoded object without copying untouched nested material."""
+    payload = dict(raw)
     payload.pop("state", None)
     metadata = payload.get("metadata")
     if isinstance(metadata, dict):
+        metadata = dict(metadata)
         metadata.pop("verification", None)
-        if not metadata:
+        if metadata:
+            payload["metadata"] = metadata
+        else:
             payload.pop("metadata", None)
     return legacy.sha256_json(payload)
+
+
+def task_revision_sha256(raw: dict[str, Any]) -> str:
+    return _decoded_task_revision_sha256(json.loads(json.dumps(raw)))
 
 
 def plan_sha256(registry: legacy.Registry, initiative_id: str) -> str:
@@ -3899,7 +3907,7 @@ class Registry(legacy.Registry):
         except DocumentSchemaError as exc:
             raise legacy.ValidationError(str(exc)) from exc
 
-    def _schema_document(self, kind: str, path: Path) -> None:
+    def _read_registry_document(self, kind: str, path: Path) -> dict[str, Any]:
         raw = legacy.read_json(path)
         try:
             self.schemas.validate(kind, raw, path)
@@ -3909,24 +3917,15 @@ class Registry(legacy.Registry):
             from .commonthing_source import validate_source_document
 
             validate_source_document(raw)
+        return raw
+
+    def _task_digest(self, raw: dict[str, Any]) -> str:
+        return _decoded_task_revision_sha256(raw)
 
     def _load(self) -> None:
-        for path in self._files(self.root / "registry/resources"):
-            self._schema_document("resource", path)
-        for path in self._files(self.root / "registry/initiatives"):
-            self._schema_document("initiative", path)
-        for path in self._files(self.root / "registry/tasks"):
-            self._schema_document("task", path)
-        for path in self._files(self.root / "registry/sources"):
-            self._schema_document("source", path)
-        queue = self.root / "registry/queue.json"
-        if queue.exists():
-            self._schema_document("queue", queue)
         super()._load()
-        self.tasks = {
-            task_id: replace(task, sha256=task_revision_sha256(task.raw))
-            for task_id, task in self.tasks.items()
-        }
+        for path in self._files(self.root / "registry/sources"):
+            self._read_registry_document("source", path)
 
     def validate(self) -> None:
         super().validate()

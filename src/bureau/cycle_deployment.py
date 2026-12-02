@@ -234,6 +234,10 @@ def _contract(path: Path, *, stage: str, kind: str, name: str) -> dict[str, Any]
         # On first boot, ignore its absence so a degraded receipt is possible.
         if stage == "verifier":
             read_write_paths += ("-%h/.local/state/grabowski",)
+        elif stage == "closure":
+            # Canonical StateStore is queried via mode=ro/query_only. Its WAL
+            # sidecars may be absent; allow only this existing directory.
+            read_write_paths += ("-%h/.local/state/bureau",)
         expected_read_write = "ReadWritePaths=" + " ".join(read_write_paths)
         read_write_lines = [
             line for line in text.splitlines() if line.startswith("ReadWritePaths=")

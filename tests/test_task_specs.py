@@ -118,28 +118,63 @@ def test_current_projection_is_bound_and_has_constant_sql_count(tmp_path: Path) 
     assert len(statements) == 4  # three schema checks and one projection query
 
 
-def test_current_projection_normalizes_each_revision_once(
+def test_current_projection_encodes_each_canonical_revision_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _store(tmp_path)
-    spec = _spec(title="Unicode \u00e4 and nested values")
+    spec = _spec(title="Unicode ä and nested values")
     spec["metadata"]["nested"]["keep"].append({"z": True, "a": None})
     stored = store.put_task_spec(
         spec, idempotency_key="seed", expected_revision=None, source="test",
     )
-    original = task_specs._canonical_spec
-    calls = []
+    canonical_text = task_specs.legacy.canonical_json(spec)
+    original_encode = task_specs.legacy.canonical_json
+    original_decode = task_specs.json.loads
+    encodes = []
+    decodes = []
 
-    def counted(value):
-        calls.append(value["id"])
-        return original(value)
+    def counted_encode(value):
+        if isinstance(value, dict) and value.get("id") == spec["id"]:
+            encodes.append(value["id"])
+        return original_encode(value)
 
-    monkeypatch.setattr(task_specs, "_canonical_spec", counted)
+    def counted_decode(value, *args, **kwargs):
+        if value == canonical_text:
+            decodes.append(value)
+        return original_decode(value, *args, **kwargs)
+
+    monkeypatch.setattr(task_specs.legacy, "canonical_json", counted_encode)
+    monkeypatch.setattr(task_specs.json, "loads", counted_decode)
     with store.connect() as connection:
         projected = task_specs.current_projection(connection)["tasks"][spec["id"]]
     assert projected["spec"] == spec
     assert projected["spec_sha256"] == stored["spec_sha256"]
-    assert calls == [spec["id"]]
+    assert encodes == [spec["id"]]
+    assert decodes == [canonical_text]
+
+
+def test_current_projection_normalizes_noncanonical_revision(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    spec = _spec(title="Unicode ä and nested values")
+    spec["metadata"]["nested"]["keep"].append({"z": True, "a": None})
+    stored = store.put_task_spec(
+        spec, idempotency_key="seed", expected_revision=None, source="test",
+    )
+    raw = json.dumps(spec, ensure_ascii=True, indent=2)
+    canonical_text = task_specs.legacy.canonical_json(spec)
+    assert raw != canonical_text
+    with store.connect() as connection:
+        connection.execute(
+            "UPDATE task_spec_revisions SET spec_json=? WHERE task_id=?",
+            (raw, spec["id"]),
+        )
+        projected = task_specs.current_projection(connection)["tasks"][spec["id"]]
+    assert projected["spec"] == spec
+    assert projected["spec_sha256"] == stored["spec_sha256"]
+    rendered = json.dumps(projected["spec"], ensure_ascii=False, separators=(",", ":"))
+    assert rendered == canonical_text
 
 
 def test_current_projection_empty(tmp_path: Path) -> None:

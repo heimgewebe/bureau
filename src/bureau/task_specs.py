@@ -667,15 +667,23 @@ def _revision_row(connection: sqlite3.Connection, task_id: str, revision: int) -
 
 def _validated_row(row: Mapping[str, Any]) -> dict[str, Any]:
     try:
-        spec = json.loads(str(row["spec_json"]))
+        stored_json = str(row["spec_json"])
+        spec = json.loads(stored_json)
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
         raise TaskSpecError("TaskSpec revision JSON is invalid") from exc
-    canonical = _canonical_spec(spec)
+    if not isinstance(spec, dict):
+        raise TaskSpecError("TaskSpec must be an object")
+    # Rows written by Bureau already use canonical JSON. Encode once to verify
+    # their digest, and only decode again when legacy/noncanonical bytes need
+    # normalization (including canonical nested key order).
+    canonical_json = legacy.canonical_json(spec)
+    canonical = spec if stored_json == canonical_json else json.loads(canonical_json)
+    if not isinstance(canonical.get("id"), str) or not canonical["id"]:
+        raise TaskSpecError("TaskSpec id must be a non-empty string")
     task_id = str(row["task_id"])
     if canonical["id"] != task_id:
         raise TaskSpecError("TaskSpec revision id does not match row task_id")
-    # The canonical object is already normalized; hash it without a second round-trip.
-    digest = legacy.sha256_json(canonical)
+    digest = hashlib.sha256(canonical_json.encode()).hexdigest()
     if digest != row["spec_sha256"]:
         raise TaskSpecError("TaskSpec revision digest mismatch")
     revision = int(row["revision"])

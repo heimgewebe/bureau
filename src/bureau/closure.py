@@ -535,7 +535,9 @@ def worktrees(repo: Path) -> list[dict[str, Any]]:
             if current:
                 path = Path(str(current.get("path", ""))).expanduser()
                 if path.exists():
-                    current["dirty"] = bool(git_stdout(path, "status", "--porcelain"))
+                    status = git_stdout(path, "status", "--porcelain")
+                    if status is not None:
+                        current["dirty"] = bool(status)
                 items.append(current)
                 current = {}
             continue
@@ -611,11 +613,54 @@ def open_pull_request_can_match_local_branch(pr: dict[str, Any]) -> bool:
     return not (isinstance(observed, dict) and observed.get("is_cross_repository") is True)
 
 
+def bind_inventory_candidate(
+    candidate: dict[str, Any],
+    trees_by_branch: dict[str, list[dict[str, Any]]],
+    run_bindings: dict[tuple[str, str], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Project exact registered worktree/run provenance, never parse branch names.
+
+    Keep the pre-binding inventory fingerprint stable across observations. An old
+    checkout path alone, a cross-repository PR or a stale task/plan revision is
+    insufficient for a new nonterminal binding.
+    """
+    branch = candidate.get("branch")
+    if not isinstance(branch, str) or not open_pull_request_can_match_local_branch(candidate):
+        return candidate
+    matches = []
+    for tree in trees_by_branch.get(branch, []):
+        path = tree.get("path")
+        if candidate.get("worktree") and candidate["worktree"] != path:
+            continue
+        if not isinstance(path, str) or "dirty" not in tree:
+            continue
+        if candidate.get("head") and candidate["head"] != tree.get("head"):
+            continue
+        matches.extend(run_bindings.get((path, branch), []))
+    if not matches:
+        return candidate
+    task_ids = {match["task_id"] for match in matches}
+    if len(task_ids) != 1 or not any(match["eligible"] for match in matches):
+        candidate["canonical_task_binding_conflict"] = {
+            "reason": "ambiguous_or_noncurrent_run_binding",
+            "task_ids": sorted(task_ids),
+            "run_ids": sorted(match["run_id"] for match in matches),
+        }
+        return candidate
+    binding = next(match for match in matches if match["eligible"])
+    candidate["task_id"] = binding["task_id"]
+    candidate["canonical_task_binding"] = {
+        key: value for key, value in binding.items() if key != "eligible"
+    }
+    return candidate
+
+
 def inventory_existing_work(
     repositories: list[RepositorySource],
     *,
     task_db: Path | None = None,
     max_repositories: int | None = None,
+    run_bindings: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     selected = repositories[:max_repositories] if max_repositories else repositories
     candidates: list[dict[str, Any]] = []
@@ -653,6 +698,11 @@ def inventory_existing_work(
             if pr.get("branch") and open_pull_request_can_match_local_branch(pr)
         }
         matched_open_pr_numbers: set[int] = set()
+        trees = worktrees(source.root)
+        trees_by_branch: dict[str, list[dict[str, Any]]] = {}
+        for tree in trees:
+            if isinstance(tree.get("branch"), str):
+                trees_by_branch.setdefault(tree["branch"], []).append(tree)
         for branch in local_branches(source.root):
             open_pr = open_prs_by_branch.get(str(branch["branch"]))
             if open_pr is None and branch["merged"]:
@@ -683,12 +733,17 @@ def inventory_existing_work(
                 if isinstance(open_pr.get("pr"), int):
                     matched_open_pr_numbers.add(open_pr["pr"])
             candidate["fingerprint"] = candidate_fingerprint(candidate)
-            candidates.append(candidate)
+            candidates.append(
+                bind_inventory_candidate(candidate, trees_by_branch, run_bindings or {})
+            )
         for open_pr in open_pull_requests:
             if open_pr.get("pr") in matched_open_pr_numbers:
                 continue
-            candidates.append(open_pull_request_candidate(source, open_pr))
-        for tree in worktrees(source.root):
+            candidate = open_pull_request_candidate(source, open_pr)
+            candidates.append(
+                bind_inventory_candidate(candidate, trees_by_branch, run_bindings or {})
+            )
+        for tree in trees:
             branch = tree.get("branch")
             if not branch or branch in {"main", "master"}:
                 continue
@@ -710,7 +765,9 @@ def inventory_existing_work(
                 "risk": "medium",
             }
             candidate["fingerprint"] = candidate_fingerprint(candidate)
-            candidates.append(candidate)
+            candidates.append(
+                bind_inventory_candidate(candidate, trees_by_branch, run_bindings or {})
+            )
     repo_by_root = {str(source.root): source for source in selected}
     for task in recent_failed_tasks(
         task_db or Path.home() / ".local/state/grabowski/tasks.sqlite3"
@@ -741,6 +798,7 @@ def inventory_existing_work(
         "generated_at": utc_now(),
         "repository_count": len(selected),
         "candidate_count": len(candidates),
+        "canonical_task_projection": run_bindings is not None,
         "github_observation_count": len(github_observations),
         "github_observations": github_observations,
         "candidates": sorted(
@@ -824,22 +882,75 @@ def default_bureau_registry_root() -> Path | None:
     return None
 
 
-def load_canonical_task_states(registry_root: Path | None = None) -> dict[str, str]:
+def load_canonical_task_projection(
+    registry_root: Path | None = None,
+    *,
+    state_db: Path | None = None,
+) -> tuple[dict[str, str], dict[tuple[str, str], list[dict[str, Any]]]]:
+    # The installed Bureau launcher supplies the manifest-bound Registry root.
+    # Git is schema/contract input, never a fallback for operational TaskSpecs.
+    from . import legacy
+    from .read_only_state import ReadOnlyStateStore
+    from .v2 import Registry, _authoritative_task_registry_from_connection, plan_sha256
+
     root = registry_root or default_bureau_registry_root()
-    if root is None:
-        return {}
-    task_dir = root / "registry/tasks"
-    if not task_dir.is_dir():
-        return {}
-    states: dict[str, str] = {}
-    for path in sorted(task_dir.glob("*.json")):
-        raw = load_json(path, None)
-        if not isinstance(raw, dict):
-            continue
-        task_id = raw.get("id")
-        state = raw.get("state")
-        if isinstance(task_id, str) and isinstance(state, str):
-            states[task_id] = state
+    database = state_db or legacy.default_state_dir() / "bureau.sqlite3"
+    if root is None or not database.is_file():
+        raise legacy.StateError("Closure requires the canonical Bureau StateStore and Registry")
+    registry = Registry.load(root)
+    store = ReadOnlyStateStore(database)
+    bindings: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    plans: dict[str, str] = {}
+    with store.connect() as connection:
+        connection.execute("BEGIN")
+        registry, authority, _revisions = _authoritative_task_registry_from_connection(
+            registry, connection
+        )
+        if authority.get("kind") != "bureau-state-store-task-specs":
+            raise legacy.StateError("Closure requires authoritative StateStore TaskSpecs")
+        overlays = store.overlays(connection, registry)
+        states = {
+            task.id: overlays.get(task.id, task.state) for task in registry.tasks.values()
+        }
+        rows = connection.execute(
+            "SELECT run_id, task_id, task_sha256, plan_sha256, workspace_path, workspace_branch "
+            "FROM runs WHERE workspace_path IS NOT NULL AND workspace_branch IS NOT NULL "
+            "ORDER BY created_at DESC, run_id DESC"
+        )
+        for row in rows:
+            task = registry.tasks.get(row["task_id"])
+            if task is None or not is_canonical_bureau_task_id(task.id):
+                continue
+            path, branch = row["workspace_path"], row["workspace_branch"]
+            if not isinstance(path, str) or not Path(path).is_absolute() or not branch:
+                continue
+            state = states[task.id]
+            # Historical runs still identify a terminal task for suppression.
+            # Nonterminal continuation requires the exact current revision and plan.
+            eligible = state in {"verified", "cancelled", "superseded"}
+            if state in {"planned", "ready"} and row["task_sha256"] == task.sha256:
+                if task.initiative not in plans:
+                    plans[task.initiative] = plan_sha256(registry, task.initiative)
+                eligible = row["plan_sha256"] == plans[task.initiative]
+            bindings.setdefault((path, branch), []).append(
+                {
+                    "source": "bureau-state-store-run",
+                    "task_id": task.id,
+                    "run_id": row["run_id"],
+                    "task_sha256": row["task_sha256"],
+                    "plan_sha256": row["plan_sha256"],
+                    "workspace_path": path,
+                    "workspace_branch": branch,
+                    "eligible": eligible,
+                }
+            )
+    return states, bindings
+
+
+def load_canonical_task_states(
+    registry_root: Path | None = None, *, state_db: Path | None = None
+) -> dict[str, str]:
+    states, _bindings = load_canonical_task_projection(registry_root, state_db=state_db)
     return states
 
 
@@ -935,6 +1046,12 @@ def merge_lanes(
             and candidate.get("observed_github_state") is None
             and has_previous_pr_state
         )
+        github_blocked_for_previous_pr = (
+            blocked_github_observation is not None and has_previous_pr_state
+        )
+        github_blocked = (
+            github_blocked_for_previous_pr or incomplete_pr_observation_for_previous_pr
+        )
         candidate_state = initial_lane_state(candidate)
         old_state = old.get("state") if old.get("state") in LANE_STATES else None
         preserve_existing_workflow_state = (
@@ -947,9 +1064,7 @@ def merge_lanes(
                 )
             )
         )
-        if (
-            blocked_github_observation is not None and has_previous_pr_state
-        ) or incomplete_pr_observation_for_previous_pr:
+        if github_blocked:
             state = "blocked"
         elif preserve_existing_workflow_state:
             state = old_state
@@ -964,9 +1079,16 @@ def merge_lanes(
             alias_old.get("metadata") if isinstance(alias_old.get("metadata"), dict) else {}
         )
         metadata = {**alias_metadata, **old_metadata}
+        # These fields describe this cycle, not an earlier observation.
+        metadata.pop("github_observation_blocked", None)
+        metadata.pop("github_observation_incomplete", None)
+        metadata.pop("preserved_lane_state", None)
+        metadata.pop("github_observation_candidate_state", None)
         old_task_id = old.get("task_id")
         alias_task_id = alias_old.get("task_id")
         task_id = old_task_id or alias_task_id or candidate.get("task_id")
+        current_binding = candidate.get("canonical_task_binding")
+        current_conflict = candidate.get("canonical_task_binding_conflict")
         pr_value = candidate.get("pr")
         pr_title = candidate.get("pr_title")
         pr_url = candidate.get("pr_url")
@@ -978,7 +1100,7 @@ def merge_lanes(
             metadata["preserved_lane_state"] = old_state
             next_action = old.get("next_action") or next_action
             finishability = old.get("finishability", finishability)
-        if blocked_github_observation is not None and has_previous_pr_state:
+        if github_blocked_for_previous_pr:
             pr_value = old.get("pr") or alias_old.get("pr") if pr_value is None else pr_value
             pr_title = (
                 old.get("pr_title") or alias_old.get("pr_title")
@@ -1031,16 +1153,80 @@ def merge_lanes(
             and isinstance(binding_task_id, str)
             and binding_task_id != task_id
         )
-        if task_id_conflict or binding_conflict:
+        current_task_id = (
+            current_binding.get("task_id") if isinstance(current_binding, dict) else None
+        )
+        # Do not transfer a retained lane's workflow/receipts to a different
+        # task, even when its former task is terminal. A distinct task uses
+        # a freshly registered branch/worktree identity, not a lane-file edit.
+        current_binding_conflict = bool(current_task_id) and any(
+            is_canonical_bureau_task_id(value) and value != current_task_id
+            for value in (old_task_id, alias_task_id, binding_task_id)
+        )
+        binding_conflict_action = (
+            "resolve conflicting canonical task binding before closure decision"
+        )
+        binding_unobserved_action = (
+            "current canonical run binding not observed; inspect before continuing"
+        )
+        was_binding_blocked = old_state == "blocked" and old.get("next_action") in {
+            binding_conflict_action,
+            binding_unobserved_action,
+        }
+        # A binding diagnostic must not overwrite an unrelated blocker's provenance.
+        other_blocked = github_blocked or (state == "blocked" and not was_binding_blocked)
+        if other_blocked and not github_blocked and not candidate.get("observed_github_state"):
+            next_action = old.get("next_action") or next_action
+        has_binding_conflict = bool(
+            task_id_conflict or binding_conflict or current_binding_conflict or current_conflict
+        )
+        if has_binding_conflict:
             metadata["canonical_task_binding_conflict"] = {
                 "lane_task_id": task_id,
                 "old_task_id": old_task_id,
                 "alias_task_id": alias_task_id,
                 "binding_task_id": binding_task_id,
+                **({"current_task_id": current_task_id} if current_task_id else {}),
+                **({"current_observation": current_conflict} if current_conflict else {}),
             }
             metadata.pop("canonical_task_binding", None)
             state = "blocked"
-            next_action = "resolve conflicting canonical task binding before closure decision"
+            if not other_blocked:
+                next_action = binding_conflict_action
+        elif current_task_id:
+            task_id = current_task_id
+            metadata["canonical_task_binding"] = current_binding
+            metadata.pop("canonical_task_binding_conflict", None)
+            metadata.pop("canonical_task_binding_unobserved", None)
+            if was_binding_blocked and not github_blocked:
+                state = candidate_state
+                next_action = candidate.get("next_best_action")
+                finishability = candidate.get("finishability", 0.0)
+                metadata.pop("preserved_lane_state", None)
+                metadata.pop("github_observation_candidate_state", None)
+        elif (
+            inventory.get("canonical_task_projection") is True
+            and is_canonical_bureau_task_id(task_id)
+        ):
+            # Persisted lane metadata is not authority for this cycle. If the
+            # current run/worktree evidence disappears, block rather than replay it.
+            metadata.pop("canonical_task_binding", None)
+            metadata["canonical_task_binding_unobserved"] = True
+            state = "blocked"
+            if not other_blocked:
+                next_action = binding_unobserved_action
+        # An explicit operator hold is not a transient observation failure.
+        # Preserve its state and instruction even when binding or PR evidence
+        # is currently unavailable. Canonical terminal state still wins below.
+        held = next(
+            (item for item in (old, alias_old) if item.get("state") == "paused"),
+            None,
+        )
+        if held is not None:
+            state = "paused"
+            next_action = held.get("next_action") or next_action
+            finishability = held.get("finishability", finishability)
+            metadata["preserved_lane_state"] = "paused"
         lane = {
             **old,
             "schema_version": SCHEMA_VERSION,
@@ -1063,7 +1249,8 @@ def merge_lanes(
             "updated_at": utc_now(),
         }
         lane = apply_manual_priority(lane, intents)
-        lane = apply_canonical_task_state(lane, canonical_task_states or {})
+        if not has_binding_conflict:
+            lane = apply_canonical_task_state(lane, canonical_task_states or {})
         lanes.append(lane)
         seen.add(fingerprint)
         seen.add(matched_fingerprint)
@@ -1078,8 +1265,14 @@ def merge_lanes(
             metadata = dict(
                 retained.get("metadata") if isinstance(retained.get("metadata"), dict) else {}
             )
+            metadata.pop("github_observation_blocked", None)
+            metadata.pop("github_observation_incomplete", None)
+            retained["metadata"] = metadata
             if retained.get("state") not in {"closed", "merged", "verified", "obsolete"}:
-                retained["state"] = "blocked"
+                held = retained.get("state") == "paused"
+                held_action = retained.get("next_action")
+                if not held:
+                    retained["state"] = "blocked"
                 if blocked_github_observation is not None and (
                     retained.get("pr") is not None
                     or retained.get("observed_github_state") is not None
@@ -1100,6 +1293,8 @@ def merge_lanes(
                     retained["next_action"] = (
                         "source candidate disappeared; inspect before continuing"
                     )
+                if held:
+                    retained["next_action"] = held_action
                 retained["metadata"] = metadata
                 retained["updated_at"] = utc_now()
             retained = apply_manual_priority(retained, intents)
@@ -1142,6 +1337,45 @@ def rejected_unbound_lane(lane: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def github_observation_blocked_tasks(lanes: list[dict[str, Any]]) -> set[str]:
+    """A Task may have several candidates, but only one dispatch identity.
+
+    A current missing PR observation on any candidate must not be bypassed
+    by a branch/worktree alias. Historical, resolved observations are cleared
+    in merge_lanes; unrelated blocked lanes are not a task-wide PR gate.
+    """
+    blocked = [
+        item for item in lanes
+        if item.get("state") in {"blocked", "paused"}
+        and isinstance(item.get("metadata"), dict)
+        and (
+            item["metadata"].get("github_observation_blocked")
+            or item["metadata"].get("github_observation_incomplete")
+        )
+    ]
+    return canonical_task_ids_for_lane_scope(lanes, blocked)
+
+
+def canonical_task_ids_for_lane_scope(
+    lanes: list[dict[str, Any]], affected: list[dict[str, Any]]
+) -> set[str]:
+    blocked_ids = {
+        item["task_id"] for item in affected if is_canonical_bureau_task_id(item.get("task_id"))
+    }
+    blocked_branches = {
+        (item.get("repo"), item.get("branch")) for item in affected
+        if item.get("repo") and item.get("branch")
+        and open_pull_request_can_match_local_branch(item)
+    }
+    blocked_ids.update(
+        item["task_id"] for item in lanes
+        if is_canonical_bureau_task_id(item.get("task_id"))
+        and (item.get("repo"), item.get("branch")) in blocked_branches
+        and open_pull_request_can_match_local_branch(item)
+    )
+    return blocked_ids
+
+
 def select_lanes_for_plan_with_evidence(
     lanes: list[dict[str, Any]], limits: dict[str, int] | None = None
 ) -> dict[str, Any]:
@@ -1149,6 +1383,32 @@ def select_lanes_for_plan_with_evidence(
     rejected_unbound: list[dict[str, Any]] = []
     limits = {**DEFAULT_WIP_LIMITS, **(limits or {})}
     per_repo: dict[str, int] = {}
+    selected_task_ids: set[str] = set()
+    blocked_task_ids = github_observation_blocked_tasks(lanes)
+    paused_task_ids = canonical_task_ids_for_lane_scope(
+        lanes, [lane for lane in lanes if lane.get("state") == "paused"]
+    )
+    # Derived diagnostics describe this cycle, not an earlier selection.
+    blocker = "canonical_task_pr_observation_unavailable"
+    unbound_blocker = "missing_canonical_bureau_task_id"
+    pause_blocker = "canonical_task_operator_paused"
+    for lane in lanes:
+        blockers = [
+            item for item in lane.get("selection_blockers", [])
+            if item not in {blocker, unbound_blocker, pause_blocker}
+        ]
+        if lane.get("task_id") in blocked_task_ids:
+            blockers.append(blocker)
+        if lane.get("task_id") in paused_task_ids:
+            blockers.append(pause_blocker)
+        if lane_requires_canonical_task_id(lane) and not is_canonical_bureau_task_id(
+            lane.get("task_id")
+        ):
+            blockers.append(unbound_blocker)
+        if blockers:
+            lane["selection_blockers"] = blockers
+        else:
+            lane.pop("selection_blockers", None)
     coding = review = merge = 0
     for lane in sorted(lanes, key=lane_sort_key):
         if len(selected) >= limits["max_selected_lanes"]:
@@ -1160,10 +1420,14 @@ def select_lanes_for_plan_with_evidence(
             lane.get("task_id")
         ):
             lane["next_action"] = UNBOUND_NEXT_ACTION
-            blockers = lane.setdefault("selection_blockers", [])
-            if "missing_canonical_bureau_task_id" not in blockers:
-                blockers.append("missing_canonical_bureau_task_id")
             rejected_unbound.append(rejected_unbound_lane(lane))
+            continue
+        task_id = lane.get("task_id")
+        if is_canonical_bureau_task_id(task_id) and (
+            task_id in blocked_task_ids or task_id in paused_task_ids
+        ):
+            continue
+        if is_canonical_bureau_task_id(task_id) and task_id in selected_task_ids:
             continue
         repo = str(lane.get("repo"))
         if state in MUTATING_STATES:
@@ -1182,6 +1446,8 @@ def select_lanes_for_plan_with_evidence(
                 continue
             merge += 1
         selected.append(lane)
+        if is_canonical_bureau_task_id(task_id):
+            selected_task_ids.add(task_id)
         if len(selected) >= limits["max_selected_lanes"]:
             break
         if (
@@ -1308,11 +1574,13 @@ def _run_closure_cycle_unlocked(
     state = state_root or default_state_root()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     sources = load_repository_sources(source_registry)
-    inventory = inventory_existing_work(sources, max_repositories=max_repositories)
+    canonical_task_states, run_bindings = load_canonical_task_projection()
+    inventory = inventory_existing_work(
+        sources, max_repositories=max_repositories, run_bindings=run_bindings
+    )
     intents_path = state / "manual-intents.jsonl"
     intents = read_manual_intents(intents_path)
     existing = load_json(state / "lanes.json", {})
-    canonical_task_states = load_canonical_task_states()
     lanes = merge_lanes(inventory, existing, intents, canonical_task_states)
     selection = select_lanes_for_plan_with_evidence(lanes["lanes"])
     selected = selection["selected_lanes"]
@@ -1350,11 +1618,29 @@ def run_closure_cycle(
     state = state_root or default_state_root()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with reference_mutation_lock(state):
-        return _run_closure_cycle_unlocked(
-            state_root=state,
-            source_registry=source_registry,
-            max_repositories=max_repositories,
-        )
+        try:
+            return _run_closure_cycle_unlocked(
+                state_root=state,
+                source_registry=source_registry,
+                max_repositories=max_repositories,
+            )
+        except Exception:
+            # Do not let an earlier successful plan keep authorizing Closure
+            # bridge selection after the current authoritative read failed.
+            atomic_json(
+                state / "plan.json",
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": utc_now(),
+                    "degraded": True,
+                    "selected_lane_count": 0,
+                    "canonical_task_bound_count": 0,
+                    "unbound_selected_rejected_count": 0,
+                    "selected_lanes": [],
+                    "briefs": [],
+                },
+            )
+            raise
 
 
 

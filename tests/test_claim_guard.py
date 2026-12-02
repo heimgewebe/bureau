@@ -3656,6 +3656,10 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "same-run-conflict",
         "same-run-hardlink",
         "same-run-preimage-drift",
+        "same-run-lease-expiry-after-validation",
+        "same-run-foreign-owner-after-validation",
+        "same-run-independent-state-writer",
+        "same-run-lineage-drift-before-cas",
     ],
 )
 def test_own_pr_continuation_reuses_exact_terminal_workspace(
@@ -4200,15 +4204,71 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
         orphan = store.run(run["run_id"])
         before = (workspace / "src/feature.py").read_bytes()
         before_status = git_output(workspace, "status", "--porcelain")
-        if case == "same-run-preimage-drift":
+        if case in {
+            "same-run-preimage-drift",
+            "same-run-lease-expiry-after-validation",
+            "same-run-foreign-owner-after-validation",
+        }:
             validate = bureau_v2.runtime_refresh.validate_live_lease_binding
+            validations = 0
+
             def changing_preimage(*args, **kwargs):
+                nonlocal validations
                 result = validate(*args, **kwargs)
-                (workspace / "src/feature.py").write_text("concurrent change during validation")
+                validations += 1
+                if validations == 1:
+                    if case == "same-run-preimage-drift":
+                        (workspace / "src/feature.py").write_text(
+                            "concurrent change during validation"
+                        )
+                    else:
+                        with sqlite3.connect(db) as writer:
+                            if case == "same-run-lease-expiry-after-validation":
+                                writer.execute(
+                                    "UPDATE leases SET expires_at_unix=0 WHERE owner_id=?",
+                                    (intent["lease_owner_id"],),
+                                )
+                            else:
+                                writer.execute(
+                                    "UPDATE leases SET owner_id='foreign-live-owner' "
+                                    "WHERE resource_key=?",
+                                    (workspace_key,),
+                                )
                 return result
+
             monkeypatch.setattr(
                 bureau_v2.runtime_refresh, "validate_live_lease_binding", changing_preimage
             )
+        if case == "same-run-independent-state-writer":
+            original_git = bureau_v2._own_pr_convergence_git
+            with sqlite3.connect(store.path) as writer:
+                writer.execute("CREATE TABLE unrelated_resume_writer (value TEXT)")
+
+            def git_with_independent_resume_writer(*args):
+                with sqlite3.connect(store.path, timeout=0) as writer:
+                    writer.execute("INSERT INTO unrelated_resume_writer VALUES ('yes')")
+                return original_git(*args)
+
+            monkeypatch.setattr(
+                bureau_v2, "_own_pr_convergence_git", git_with_independent_resume_writer
+            )
+        if case == "same-run-lineage-drift-before-cas":
+            from contextlib import contextmanager
+
+            original_immediate = store.immediate
+
+            @contextmanager
+            def drift_before_resume_cas():
+                with original_immediate() as writer:
+                    writer.execute(
+                        "UPDATE workspaces SET state='preserved' WHERE run_id=?",
+                        (run["run_id"],),
+                    )
+                with original_immediate() as connection:
+                    yield connection
+
+            monkeypatch.setattr(store, "immediate", drift_before_resume_cas)
+
         def resume():
             return dispatcher.resume_orphaned_run(
                 run["run_id"],
@@ -4219,7 +4279,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 expected_envelope_sha256=orphan["envelope_sha256"],
                 resource_db=db,
             )
-        if case in {"same-run-clean", "same-run-dirty"}:
+        if case in {"same-run-clean", "same-run-dirty", "same-run-independent-state-writer"}:
             resumed = resume()
             assert resumed["status"] == "resumed"
             assert resumed["run"]["run_id"] == run["run_id"]
@@ -4232,7 +4292,12 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                     (run["run_id"],),
                 ).fetchone()[0])
             assert payload["own_pr_recovery"]["checkout"]["head"] == head
-            assert bool(payload["own_pr_recovery"]["retained_patch"]) == (case == "same-run-dirty")
+            assert bool(payload["own_pr_recovery"]["retained_patch"]) == (case != "same-run-clean")
+            if case == "same-run-independent-state-writer":
+                with sqlite3.connect(store.path) as reader:
+                    assert reader.execute(
+                        "SELECT COUNT(*) FROM unrelated_resume_writer"
+                    ).fetchone()[0] > 0
         else:
             with pytest.raises(bureau_v2.legacy.StateError):
                 resume()

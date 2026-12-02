@@ -2618,7 +2618,8 @@ def _own_pr_convergence_observation(
 ) -> dict[str, Any]:
     """Prove physical checkout identity and index integrity.
 
-    Only same-run recovery may defer the clean check to exact patch observation.
+    Same-run recovery and explicitly approved orphan transfers may defer the
+    clean check to exact patch observation.
     """
     def read(*args: str) -> bytes:
         return _own_pr_convergence_git(path, *args)
@@ -2948,14 +2949,17 @@ def _own_pr_continuation_observation(
     }
 
 
-def _same_run_own_pr_recovery(
+_SameRunOwnPrRecoveryState = tuple[dict[str, Any], _OwnPrContinuationState]
+
+
+def _same_run_own_pr_recovery_state(
     connection: sqlite3.Connection,
     task: legacy.Task,
     reservations: list[legacy.Reservation],
     registry: Registry,
     intent: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Revalidate only a continuation already authorized by this exact run."""
+) -> _SameRunOwnPrRecoveryState | None:
+    """Validate persisted same-run authority, without Git or provider I/O."""
     approval = intent.get("operator_approval")
     expected = approval.get("own_pr_continuation") if isinstance(approval, dict) else None
     if expected is None:
@@ -2986,6 +2990,17 @@ def _same_run_own_pr_recovery(
         or workspace["baseline_commit"] != pr.head_oid
     ):
         raise legacy.StateError("orphan resume exact own PR binding changed")
+    return expected, state
+
+
+def _same_run_own_pr_recovery_observation(
+    task: legacy.Task, recovery_state: _SameRunOwnPrRecoveryState | None,
+) -> dict[str, Any] | None:
+    """Read the retained checkout outside the StateStore write transaction."""
+    if recovery_state is None:
+        return None
+    expected, (pr, scope, row, intent) = recovery_state
+    workspace = intent["workspace"]
     repo = Path(scope["repository"])
     path = Path(workspace["workspace_path"])
     try:
@@ -7725,8 +7740,10 @@ class Dispatcher(legacy.Dispatcher):
             return runtime_stop
 
         fresh_open_pr_reservations = self._open_pr_reservations(strict=True)
-        normalized_lease: dict[str, Any] | None = None
-        with self.store.immediate() as connection:
+        def prepare(
+            connection: sqlite3.Connection, *, preflight: bool,
+            observed: dict[str, Any] | None = None,
+        ) -> dict[str, Any] | None:
             row = connection.execute(
                 "SELECT * FROM runs WHERE run_id=?", (run_id,)
             ).fetchone()
@@ -7794,6 +7811,12 @@ class Dispatcher(legacy.Dispatcher):
                 or intent.get("plan_sha256") != row["plan_sha256"]
             ):
                 raise legacy.StateError("orphan resume claim intent identity mismatch")
+            approval = intent.get("operator_approval")
+            own_pr = isinstance(approval, dict) and approval.get("own_pr_continuation") is not None
+            if preflight and not own_pr:
+                return None
+            if own_pr and not preflight and observed is None:
+                raise legacy.StateError("orphan resume own PR preflight missing")
 
             fresh_source_registry = Registry.load(self.source_registry.root)
             fresh_registry, _, _ = _authoritative_task_registry_from_connection(
@@ -7843,16 +7866,20 @@ class Dispatcher(legacy.Dispatcher):
                     workspace_path = Path(str(workspace["workspace_path"]))
                     if not workspace_path.is_dir():
                         raise legacy.StateError("orphan resume workspace is missing")
-                    observed_root = Path(
-                        _git(workspace_path, "rev-parse", "--show-toplevel").stdout.strip()
-                    ).resolve()
-                    if observed_root != workspace_path.resolve():
-                        raise legacy.StateError("orphan resume workspace root changed")
-                    observed_branch = _git(
-                        workspace_path, "branch", "--show-current"
-                    ).stdout.strip()
-                    if observed_branch != workspace.get("workspace_branch"):
-                        raise legacy.StateError("orphan resume workspace branch changed")
+                    # For the own-PR path the preflight proves this exact physical
+                    # checkout under its original leases. Do not repeat Git under
+                    # the write lock; the final pass compares persisted lineage.
+                    if preflight or not own_pr:
+                        observed_root = Path(
+                            _git(workspace_path, "rev-parse", "--show-toplevel").stdout.strip()
+                        ).resolve()
+                        if observed_root != workspace_path.resolve():
+                            raise legacy.StateError("orphan resume workspace root changed")
+                        observed_branch = _git(
+                            workspace_path, "branch", "--show-current"
+                        ).stdout.strip()
+                        if observed_branch != workspace.get("workspace_branch"):
+                            raise legacy.StateError("orphan resume workspace branch changed")
                 elif workspace_row is not None:
                     raise legacy.StateError("orphan resume has unexpected workspace record")
             elif row["workspace_path"] is not None or row["workspace_branch"] is not None:
@@ -7868,9 +7895,17 @@ class Dispatcher(legacy.Dispatcher):
                 isinstance(item, str) and item for item in capabilities
             ):
                 raise legacy.StateError("orphan resume claim capabilities are invalid")
-            recovery = _same_run_own_pr_recovery(
+            recovery_state = _same_run_own_pr_recovery_state(
                 connection, task, fresh_open_pr_reservations, fresh_registry, intent,
             )
+            if preflight:
+                recovery = _same_run_own_pr_recovery_observation(task, recovery_state)
+            elif observed is not None:
+                if recovery_state != observed["recovery_state"]:
+                    raise legacy.StateError("orphan resume own PR lineage changed before CAS")
+                recovery = observed["recovery"]
+            else:
+                recovery = None
             continuation = recovery["continuation"] if recovery is not None else None
             eligibility_reservations = [
                 reservation for reservation in reservations
@@ -7904,6 +7939,7 @@ class Dispatcher(legacy.Dispatcher):
             )
             if required_keys != intent.get("required_resource_keys"):
                 raise legacy.StateError("orphan resume resource scope changed")
+            normalized_lease: dict[str, Any] | None = None
             if required_keys:
                 try:
                     normalized_lease = runtime_refresh.validate_live_lease_binding(
@@ -7922,11 +7958,29 @@ class Dispatcher(legacy.Dispatcher):
                         f"orphan resume lease validation failed: {exc.code}"
                     ) from exc
 
-            if recovery is not None and _same_run_own_pr_recovery(
-                connection, task, fresh_open_pr_reservations, fresh_registry, intent,
+            if preflight and recovery is not None and _same_run_own_pr_recovery_observation(
+                task, recovery_state,
             ) != recovery:
                 raise legacy.StateError("orphan resume own PR recovery preimage changed")
+            return {
+                "row": row, "task": task,
+                "recovery_state": recovery_state, "recovery": recovery,
+                "normalized_lease": normalized_lease,
+            }
 
+        # Capture exact persisted lineage and read Git twice without a global
+        # StateStore write lock. The initial lease check separates the two
+        # observations; the final pass revalidates current lineage, eligibility
+        # and lease authority immediately before the short StateStore CAS.
+        with self.store.connect() as connection:
+            observed = prepare(connection, preflight=True)
+        with self.store.immediate() as connection:
+            prepared = prepare(connection, preflight=False, observed=observed)
+            assert prepared is not None
+            row = prepared["row"]
+            task = prepared["task"]
+            recovery = prepared["recovery"]
+            normalized_lease = prepared["normalized_lease"]
             now = legacy.utc_now()
             updated = connection.execute(
                 "UPDATE runs SET state='assigned',error=NULL,heartbeat_at=?,updated_at=? "

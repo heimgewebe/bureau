@@ -2759,6 +2759,8 @@ def _own_pr_continuation_state(
     task: legacy.Task,
     reservations: list[legacy.Reservation],
     registry: Registry,
+    *,
+    same_run_recovery: bool = False,
 ) -> _OwnPrContinuationState | None:
     """Check persisted prior-run/workspace lineage and scope, without Git or provider I/O."""
     if (
@@ -2823,7 +2825,9 @@ def _own_pr_continuation_state(
     orphaned = row["state"] == "orphaned"
     # Reuse the native stale-orphan lifecycle predicate, without closing or
     # rewriting the historical run. A missing heartbeat alone is insufficient.
-    if orphaned and _historical_orphaned_closeout_precondition_reason(connection, row) is not None:
+    if orphaned and _historical_orphaned_closeout_precondition_reason(
+        connection, row, allow_resumed_lifecycle=same_run_recovery,
+    ) is not None:
         return None
     if (
         connection.execute(
@@ -2966,7 +2970,9 @@ def _same_run_own_pr_recovery_state(
         return None
     if not isinstance(expected, dict):
         raise legacy.StateError("orphan resume own PR continuation is invalid")
-    state = _own_pr_continuation_state(connection, task, reservations, registry)
+    state = _own_pr_continuation_state(
+        connection, task, reservations, registry, same_run_recovery=True,
+    )
     if state is None:
         raise legacy.StateError("orphan resume own PR lineage changed")
     pr, scope, row, old_intent = state
@@ -9804,9 +9810,10 @@ def _close_revision_task_matches_claim_baseline(
 
 
 def _historical_orphaned_closeout_precondition_reason(
-    connection: sqlite3.Connection, run_row: sqlite3.Row
+    connection: sqlite3.Connection, run_row: sqlite3.Row, *,
+    allow_resumed_lifecycle: bool = False,
 ) -> str | None:
-    """Return why an automatically orphaned historical run is unsafe to close."""
+    """Check a canonical orphan; only same-run resume may accept prior resumes."""
     if run_row["state"] != "orphaned":
         return "run is not orphaned"
     if run_row["error"] != ORPHANED_STALE_WORKER_ERROR:
@@ -9835,7 +9842,12 @@ def _historical_orphaned_closeout_precondition_reason(
             (run_row["run_id"],),
         ).fetchall()
     ]
-    if lifecycle != ["run-orphaned"]:
+    expected_lifecycle = (
+        ["run-orphaned", "run-orphan-resumed"] * (len(lifecycle) // 2)
+        + ["run-orphaned"]
+        if allow_resumed_lifecycle else ["run-orphaned"]
+    )
+    if lifecycle != expected_lifecycle:
         return "historical orphan lifecycle is missing, duplicated, resumed, or completed"
     worker_id = run_row["worker_id"]
     if not isinstance(worker_id, str) or not worker_id:

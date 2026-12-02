@@ -3645,6 +3645,9 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "repeat-transfer",
         "same-run-clean",
         "same-run-dirty",
+        "same-run-repeated",
+        "same-run-repeated-duplicate",
+        "same-run-repeated-completed",
         "same-run-unscoped",
         "same-run-staged",
         "same-run-untracked",
@@ -4279,7 +4282,10 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 expected_envelope_sha256=orphan["envelope_sha256"],
                 resource_db=db,
             )
-        if case in {"same-run-clean", "same-run-dirty", "same-run-independent-state-writer"}:
+        if case in {
+            "same-run-clean", "same-run-dirty", "same-run-repeated",
+            "same-run-independent-state-writer",
+        } or case.startswith("same-run-repeated-"):
             resumed = resume()
             assert resumed["status"] == "resumed"
             assert resumed["run"]["run_id"] == run["run_id"]
@@ -4293,6 +4299,37 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
                 ).fetchone()[0])
             assert payload["own_pr_recovery"]["checkout"]["head"] == head
             assert bool(payload["own_pr_recovery"]["retained_patch"]) == (case != "same-run-clean")
+            if case.startswith("same-run-repeated"):
+                assert run["run_id"] in dispatcher.reconcile(stale_after=-1)["orphaned"]
+                orphan = store.run(run["run_id"])
+                if case != "same-run-repeated":
+                    invalid_event = (
+                        "run-orphaned" if case.endswith("-duplicate") else "run-completed"
+                    )
+                    with store.immediate() as connection:
+                        store.event(connection, invalid_event, {}, run["run_id"])
+                    with pytest.raises(bureau_v2.legacy.StateError):
+                        resume()
+                    assert store.run(run["run_id"])["state"] == "orphaned"
+                    assert (workspace / "src/feature.py").read_bytes() == before
+                    assert git_output(workspace, "rev-parse", "HEAD") == head
+                    return
+                repeated = resume()
+                assert repeated["status"] == "resumed"
+                assert repeated["run"]["run_id"] == run["run_id"]
+                assert repeated["run"]["state"] == "assigned"
+                assert repeated["lease_binding"]["owner_id"] == intent["lease_owner_id"]
+                with store.connect() as connection:
+                    lifecycle = [
+                        row["event_type"]
+                        for row in connection.execute(
+                            "SELECT event_type FROM events WHERE run_id=? "
+                            "AND event_type IN ('run-orphaned','run-orphan-resumed') "
+                            "ORDER BY event_id",
+                            (run["run_id"],),
+                        )
+                    ]
+                assert lifecycle == ["run-orphaned", "run-orphan-resumed"] * 2
             if case == "same-run-independent-state-writer":
                 with sqlite3.connect(store.path) as reader:
                     assert reader.execute(

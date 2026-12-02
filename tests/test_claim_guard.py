@@ -3637,6 +3637,19 @@ def test_open_pr_head_origin_revalidated_with_existing_readback(monkeypatch, cas
         "ambiguous-second",
         "revised-intake",
         "repeat-transfer",
+        "same-run-clean",
+        "same-run-dirty",
+        "same-run-unscoped",
+        "same-run-staged",
+        "same-run-untracked",
+        "same-run-hidden",
+        "same-run-head-drift",
+        "same-run-pr-scope-drift",
+        "same-run-missing-lease",
+        "same-run-foreign-lease",
+        "same-run-conflict",
+        "same-run-hardlink",
+        "same-run-preimage-drift",
     ],
 )
 def test_own_pr_continuation_reuses_exact_terminal_workspace(
@@ -3653,7 +3666,7 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
     scope_path = root / "src/feature.py"
     other_path = root / "src/other.py"
     prior_scope = [f"path:{scope_path}"]
-    if case in {"dirty-prior-scope", "dirty-current-scope"}:
+    if case in {"dirty-prior-scope", "dirty-current-scope", "same-run-unscoped"}:
         other_path.parent.mkdir(exist_ok=True)
         other_path.write_text("original tracked file")
     if case == "dirty-current-scope":
@@ -4135,6 +4148,81 @@ def test_own_pr_continuation_reuses_exact_terminal_workspace(
             ).fetchone() == ("yes",)
     assert bureau_v2.workspace_status(store, prior["run_id"])["state"] == "transferred"
     assert bureau_v2.workspace_status(store, run["run_id"])["state"] == "active"
+    if case.startswith("same-run-"):
+        import sqlite3
+
+        if case != "same-run-clean":
+            (workspace / "src/feature.py").write_text("exact retained same-run change")
+        if case == "same-run-unscoped":
+            (workspace / "src/other.py").write_text("outside original claim scope")
+        if case == "same-run-staged":
+            git_output(workspace, "add", "src/feature.py")
+        if case == "same-run-untracked":
+            (workspace / "untracked.txt").write_text("unknown local content")
+        if case == "same-run-hidden":
+            git_output(workspace, "update-index", "--assume-unchanged", "src/feature.py")
+        if case == "same-run-hardlink":
+            (tmp_path / "outside-worktree").hardlink_to(workspace / "src/feature.py")
+        if case == "same-run-head-drift":
+            current[:] = [replace(pr, head_oid=baseline)]
+        if case == "same-run-pr-scope-drift":
+            current[:] = [replace(pr, file_scope_sha256="e" * 64)]
+        if case == "same-run-conflict":
+            current.append(_t068_reservation(number=100, paths=("src/feature.py",)))
+        if case in {"same-run-missing-lease", "same-run-foreign-lease"}:
+            with sqlite3.connect(db) as connection:
+                if case == "same-run-missing-lease":
+                    connection.execute("DELETE FROM leases WHERE resource_key=?", (workspace_key,))
+                else:
+                    connection.execute(
+                        "UPDATE leases SET owner_id='foreign-live-owner' WHERE resource_key=?",
+                        (workspace_key,),
+                    )
+        assert run["run_id"] in dispatcher.reconcile(stale_after=-1)["orphaned"]
+        orphan = store.run(run["run_id"])
+        before = (workspace / "src/feature.py").read_bytes()
+        before_status = git_output(workspace, "status", "--porcelain")
+        if case == "same-run-preimage-drift":
+            validate = bureau_v2.runtime_refresh.validate_live_lease_binding
+            def changing_preimage(*args, **kwargs):
+                result = validate(*args, **kwargs)
+                (workspace / "src/feature.py").write_text("concurrent change during validation")
+                return result
+            monkeypatch.setattr(bureau_v2.runtime_refresh, "validate_live_lease_binding", changing_preimage)
+        def resume():
+            return dispatcher.resume_orphaned_run(
+                run["run_id"],
+                worker_id=orphan["worker_id"],
+                expected_updated_at=orphan["updated_at"],
+                expected_task_sha256=orphan["task_sha256"],
+                expected_plan_sha256=orphan["plan_sha256"],
+                expected_envelope_sha256=orphan["envelope_sha256"],
+                resource_db=db,
+            )
+        if case in {"same-run-clean", "same-run-dirty"}:
+            resumed = resume()
+            assert resumed["status"] == "resumed"
+            assert resumed["run"]["run_id"] == run["run_id"]
+            assert resumed["run"]["state"] == "assigned"
+            assert resumed["lease_binding"]["owner_id"] == intent["lease_owner_id"]
+            with store.connect() as connection:
+                payload = json.loads(connection.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND event_type='run-orphan-resumed'",
+                    (run["run_id"],),
+                ).fetchone()[0])
+            assert payload["own_pr_recovery"]["checkout"]["head"] == head
+            assert bool(payload["own_pr_recovery"]["retained_patch"]) == (case == "same-run-dirty")
+        else:
+            with pytest.raises(bureau_v2.legacy.StateError):
+                resume()
+            assert store.run(run["run_id"])["state"] == "orphaned"
+        assert (workspace / "src/feature.py").read_bytes() == (
+            b"concurrent change during validation" if case == "same-run-preimage-drift" else before
+        )
+        assert git_output(workspace, "status", "--porcelain") == before_status
+        assert git_output(workspace, "rev-parse", "HEAD") == head
+        assert len(store.list_runs()) == 2
+        return
     if case.endswith("-independent-git-writer"):
         import sqlite3
 

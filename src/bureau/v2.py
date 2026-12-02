@@ -2505,8 +2505,13 @@ def _own_pr_retained_patch(
     *,
     previous_run_id: str,
     head_oid: str,
+    same_run_recovery: bool = False,
 ) -> dict[str, Any] | None:
-    """Bind a specifically approved, tracked-only retained patch, never adopt unknown edits.
+    """Bind a tracked-only retained patch; transfers always require exact approval.
+
+    Same-run recovery is internal to orphan-resume: no owner or workspace is
+    transferred, and the original live claim leases must be validated before
+    the resume effect.
 
     The TaskSpec revision is already bound to the operator-approved claim. Its
     optional exact patch binding does not grant authority: the original claim
@@ -2532,15 +2537,17 @@ def _own_pr_retained_patch(
     status = read_git(*status_args)
     metadata = task.raw.get("metadata") or {}
     approved = metadata.get("own_pr_retained_patch")
+    if same_run_recovery and old_intent.get("run_id") != previous_run_id:
+        raise legacy.StateError("retained patch recovery must preserve run identity")
     if not status:
-        if (isinstance(approved, dict)
+        if (not same_run_recovery and isinstance(approved, dict)
                 and approved.get("previous_run_id") == previous_run_id
                 and approved.get("head_oid") == head_oid):
             raise legacy.StateError("approved retained patch missing")
         return None
-    if not isinstance(approved, dict):
+    if not same_run_recovery and not isinstance(approved, dict):
         raise legacy.StateError("unapproved dirty own PR continuation")
-    if (approved.get("schema_version") != 1
+    if not same_run_recovery and (approved.get("schema_version") != 1
             or approved.get("previous_run_id") != previous_run_id
             or approved.get("head_oid") != head_oid
             or not isinstance(approved.get("patch_sha256"), str)
@@ -2554,7 +2561,7 @@ def _own_pr_retained_patch(
     except UnicodeError as exc:
         raise legacy.StateError("retained patch path is not UTF-8") from exc
     if (not paths or len(set(paths)) != len(paths)
-            or approved.get("paths") != paths):
+            or (not same_run_recovery and approved.get("paths") != paths)):
         raise legacy.StateError("retained patch path set differs from approval")
     prior_keys = old_intent.get("required_resource_keys")
     if not isinstance(prior_keys, list):
@@ -2566,7 +2573,8 @@ def _own_pr_retained_patch(
                 or parsed.as_posix() != relative or relative not in scope["paths"]
                 or "path:" + str(repo / relative) not in prior_keys
                 or target.resolve() != target
-                or not stat.S_ISREG(target.lstat().st_mode)):
+                or not stat.S_ISREG(target.lstat().st_mode)
+                or target.lstat().st_nlink != 1):
             raise legacy.StateError("retained patch outside exact original and current file scope")
     patch = read_git("diff", "--binary", "--no-ext-diff", "--no-textconv",
                      "--no-renames", "--no-color", "HEAD", "--")
@@ -2577,8 +2585,11 @@ def _own_pr_retained_patch(
         "paths": paths,
         "patch_sha256": hashlib.sha256(patch).hexdigest(),
     }
-    if (not patch or len(patch) > 8 * 1024 * 1024 or observed != approved
+    if (not patch or len(patch) > 8 * 1024 * 1024
+            or (not same_run_recovery and observed != approved)
             or read_git(*status_args) != status
+            or read_git("diff", "--binary", "--no-ext-diff", "--no-textconv",
+                        "--no-renames", "--no-color", "HEAD", "--") != patch
             or read_git("rev-parse", "HEAD").decode("ascii").strip() != head_oid):
         raise legacy.StateError("retained patch preimage differs from approval")
     return observed
@@ -2602,8 +2613,13 @@ def _own_pr_convergence_git(path: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def _own_pr_convergence_observation(path: Path, branch: str) -> dict[str, Any]:
-    """Prove clean physical checkout, without trusting hidden index flags."""
+def _own_pr_convergence_observation(
+    path: Path, branch: str, *, allow_scoped_dirty: bool = False,
+) -> dict[str, Any]:
+    """Prove physical checkout identity and index integrity.
+
+    Only same-run recovery may defer the clean check to exact patch observation.
+    """
     def read(*args: str) -> bytes:
         return _own_pr_convergence_git(path, *args)
 
@@ -2612,8 +2628,9 @@ def _own_pr_convergence_observation(path: Path, branch: str) -> dict[str, Any]:
             Path(os.fsdecode(read("rev-parse", "--show-toplevel").strip())) != path
             or read("symbolic-ref", "--short", "HEAD").decode("utf-8").strip() != branch
             or read("rev-parse", "--is-shallow-repository").strip() != b"false"
-            or read("status", "--porcelain=v1", "-z", "--untracked-files=all",
-                    "--ignore-submodules=none")
+            or (not allow_scoped_dirty and read(
+                "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                "--ignore-submodules=none"))
         ):
             raise legacy.StateError("own PR convergence requires a clean attached full checkout")
         git_dir = Path(os.fsdecode(read("rev-parse", "--absolute-git-dir").strip()))
@@ -2914,6 +2931,69 @@ def _own_pr_continuation_observation(
             "source_head_at_intent": source_head,
         },
     }
+
+
+def _same_run_own_pr_recovery(
+    connection: sqlite3.Connection,
+    task: legacy.Task,
+    reservations: list[legacy.Reservation],
+    registry: Registry,
+    intent: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Revalidate only a continuation already authorized by this exact run."""
+    approval = intent.get("operator_approval")
+    expected = approval.get("own_pr_continuation") if isinstance(approval, dict) else None
+    if expected is None:
+        return None
+    if not isinstance(expected, dict):
+        raise legacy.StateError("orphan resume own PR continuation is invalid")
+    state = _own_pr_continuation_state(connection, task, reservations, registry)
+    if state is None:
+        raise legacy.StateError("orphan resume own PR lineage changed")
+    pr, scope, row, old_intent = state
+    workspace = intent["workspace"]
+    identity = {
+        "reservation_id": pr.run_id,
+        "repository": pr.repository,
+        "pull_request": pr.number,
+        "base_oid": pr.base_oid,
+        "head_oid": pr.head_oid,
+        "file_scope_sha256": pr.file_scope_sha256,
+        "scope_sha256": scope["scope_sha256"],
+    }
+    if (
+        old_intent != intent
+        or row["run_id"] != intent["run_id"]
+        or row["state"] != "orphaned"
+        or expected.get("workspace") != workspace
+        or intent.get("lease_owner_id") != f"bureau-run:{row['run_id']}"
+        or any(expected.get(key) != value for key, value in identity.items())
+        or workspace["baseline_commit"] != pr.head_oid
+    ):
+        raise legacy.StateError("orphan resume exact own PR binding changed")
+    repo = Path(scope["repository"])
+    path = Path(workspace["workspace_path"])
+    try:
+        if (
+            path.resolve() != path or path == repo
+            or path not in _worktree_paths(repo)
+            or (_github_repository_for_path(repo) or "").casefold() != pr.repository.casefold()
+            or _current_followup_identity(repo) != expected["repository_identity_sha256"]
+            or _current_followup_identity(path) != expected["repository_identity_sha256"]
+        ):
+            raise legacy.StateError("orphan resume own PR repository identity changed")
+        checkout = _own_pr_convergence_observation(path, pr.branch, allow_scoped_dirty=True)
+        if checkout["head"] != pr.head_oid:
+            raise legacy.StateError("orphan resume own PR checkout head changed")
+        patch = _own_pr_retained_patch(
+            task, repo, path, scope, intent,
+            previous_run_id=row["run_id"], head_oid=pr.head_oid, same_run_recovery=True,
+        )
+        if _own_pr_convergence_observation(path, pr.branch, allow_scoped_dirty=True) != checkout:
+            raise legacy.StateError("orphan resume checkout identity changed during observation")
+    except (OSError, KeyError, TypeError, ValueError, OpenPullRequestObservationError) as exc:
+        raise legacy.StateError("orphan resume own PR checkout observation unavailable") from exc
+    return {"continuation": expected, "checkout": checkout, "retained_patch": patch}
 
 
 def _own_pr_continuation(
@@ -7773,11 +7853,20 @@ class Dispatcher(legacy.Dispatcher):
                 isinstance(item, str) and item for item in capabilities
             ):
                 raise legacy.StateError("orphan resume claim capabilities are invalid")
+            recovery = _same_run_own_pr_recovery(
+                connection, task, fresh_open_pr_reservations, fresh_registry, intent,
+            )
+            continuation = recovery["continuation"] if recovery is not None else None
+            eligibility_reservations = [
+                reservation for reservation in reservations
+                if continuation is None or not isinstance(reservation, OpenPullRequestReservation)
+                or reservation.run_id != continuation["reservation_id"]
+            ]
             reasons = self.reasons(
                 task,
                 set(capabilities),
                 runs,
-                reservations,
+                eligibility_reservations,
                 overlays,
                 initiative_registry=fresh_initiative_registry,
             )
@@ -7790,12 +7879,13 @@ class Dispatcher(legacy.Dispatcher):
                 )
 
             open_pr_scope = _task_open_pr_scope_assessment(
-                task, fresh_open_pr_reservations, self.registry, overlays
+                task, fresh_open_pr_reservations, self.registry, overlays,
+                continuation=continuation,
             )
             required_keys = sorted(
                 _coordinated_grabowski_resource_keys(
                     self.registry.resources, task, open_pr_scope
-                )
+                ) | _own_pr_continuation_resource_keys(continuation)
             )
             if required_keys != intent.get("required_resource_keys"):
                 raise legacy.StateError("orphan resume resource scope changed")
@@ -7816,6 +7906,11 @@ class Dispatcher(legacy.Dispatcher):
                     raise legacy.StateError(
                         f"orphan resume lease validation failed: {exc.code}"
                     ) from exc
+
+            if recovery is not None and _same_run_own_pr_recovery(
+                connection, task, fresh_open_pr_reservations, fresh_registry, intent,
+            ) != recovery:
+                raise legacy.StateError("orphan resume own PR recovery preimage changed")
 
             now = legacy.utc_now()
             updated = connection.execute(
@@ -7847,6 +7942,7 @@ class Dispatcher(legacy.Dispatcher):
                         if isinstance(normalized_lease, dict)
                         else None
                     ),
+                    **({"own_pr_recovery": recovery} if recovery is not None else {}),
                 },
                 run_id,
             )

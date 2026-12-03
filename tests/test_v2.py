@@ -49,6 +49,62 @@ from bureau.v2 import (
 )
 
 
+@pytest.mark.parametrize(
+    ("state", "initiative_state", "commitment", "mode", "policy"),
+    [
+        ("verified", "completed", "completed", "interactive-agent", "review-before-effect"),
+        ("cancelled", "completed", "completed", "interactive-agent", "review-before-effect"),
+        ("superseded", "completed", "completed", "interactive-agent", "review-before-effect"),
+        ("ready", "completed", "completed", "interactive-agent", "review-before-effect"),
+        ("stale", "completed", "completed", "interactive-agent", "review-before-effect"),
+        ("planned", "active", "completed", "interactive-agent", "review-before-effect"),
+        ("planned", "completed", "now", "interactive-agent", "review-before-effect"),
+        ("planned", "completed", "completed", "manual", "review-before-effect"),
+        ("planned", "completed", "completed", "interactive-agent", "autonomous"),
+    ],
+)
+def test_ineligible_closure_bridge_does_not_read_plan(
+    monkeypatch, state, initiative_state, commitment, mode, policy
+):
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(id="TEST-T001", mode=mode, policy=policy)
+    initiative = SimpleNamespace(state=initiative_state, commitment=commitment)
+
+    def unexpected_plan_read():
+        pytest.fail("ineligible closure bridge must not read the plan")
+
+    monkeypatch.setattr(bureau_v2, "closure_bridge_task_ids", unexpected_plan_read)
+    assert not bureau_v2._closure_bridge_contract_applies(task, state, initiative)
+
+
+@pytest.mark.parametrize("initiative_state", ["completion-ready", "completed"])
+@pytest.mark.parametrize("selected", [True, False])
+def test_eligible_closure_bridge_preserves_plan_membership(
+    monkeypatch, initiative_state, selected
+):
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        id="TEST-T001", mode="interactive-agent", policy="review-before-effect"
+    )
+    initiative = SimpleNamespace(state=initiative_state, commitment="completed")
+    task_ids = {task.id} if selected else set()
+    reads = []
+
+    def read_plan():
+        reads.append(True)
+        return task_ids
+
+    monkeypatch.setattr(bureau_v2, "closure_bridge_task_ids", read_plan)
+    assert bureau_v2._closure_bridge_contract_applies(task, "planned", initiative) is selected
+    assert reads == [True]
+    assert bureau_v2._closure_bridge_contract_applies(
+        task, "planned", initiative, task_ids=task_ids
+    ) is selected
+    assert reads == [True]
+
+
 class FakeAdapter:
     system = "grabowski-task"
 

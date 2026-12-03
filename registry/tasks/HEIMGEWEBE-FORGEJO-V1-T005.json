@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "data-integrity",
-      "assertion": "Git objects/refs and required issues, PRs, comments, releases and assets compared with the source; differences explicitly recorded."
+      "assertion": "Git objects/refs and required issues, PRs, comments, releases and assets compared with the source; differences explicitly recorded.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t005-data-integrity"
+      }
     },
     {
       "id": "workflow-parity",
-      "assertion": "Comparable CI, review, deployment and restore workflows exercised and measured."
+      "assertion": "Comparable CI, review, deployment and restore workflows exercised and measured.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t005-workflow-parity"
+      }
     },
     {
       "id": "return-path",
-      "assertion": "Single writer, tested return path, no final production cutover or bidirectional writes."
+      "assertion": "Single writer, tested return path, no final production cutover or bidirectional writes.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t005-return-path"
+      }
     }
   ],
   "depends_on": [

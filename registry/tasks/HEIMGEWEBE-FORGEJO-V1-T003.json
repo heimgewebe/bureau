@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "participant-flow",
-      "assertion": "Synthetic participant creates, edits, previews, restores, exports and deletes a project using browser and tablet; no unnecessary account friction."
+      "assertion": "Synthetic participant creates, edits, previews, restores, exports and deletes a project using browser and tablet; no unnecessary account friction.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-participant-flow"
+      }
     },
     {
       "id": "boundaries",
-      "assertion": "Access and execution tests exclude other projects, privileged runners, host Docker socket and production credentials."
+      "assertion": "Access and execution tests exclude other projects, privileged runners, host Docker socket and production credentials.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-boundaries"
+      }
     },
     {
       "id": "prerequisites",
-      "assertion": "Age conditions of all services, lawful data processing, required consent, retention/deletion and export documented before real participant data."
+      "assertion": "Age conditions of all services, lawful data processing, required consent, retention/deletion and export documented before real participant data.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-prerequisites"
+      }
     }
   ],
   "depends_on": [

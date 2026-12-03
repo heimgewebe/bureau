@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "comparison",
-      "assertion": "At least three comparable work tasks measured for time, success, intervention, observable cost and failures; update/restore included; sample limits stated."
+      "assertion": "At least three comparable work tasks measured for time, success, intervention, observable cost and failures; update/restore included; sample limits stated.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-comparison"
+      }
     },
     {
       "id": "decision",
-      "assertion": "Noncompensable integrity, access and recovery gates and weighted criteria assessed; remaining integration, maintenance, migration and rollback costs identified."
+      "assertion": "Noncompensable integrity, access and recovery gates and weighted criteria assessed; remaining integration, maintenance, migration and rollback costs identified.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-decision"
+      }
     },
     {
       "id": "scope",
-      "assertion": "Recommend course-only, partial or full migration; no additional production cutover without a subsequent decision."
+      "assertion": "Recommend course-only, partial or full migration; no additional production cutover without a subsequent decision.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-scope"
+      }
     }
   ],
   "depends_on": [

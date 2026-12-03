@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "agent-flow",
-      "assertion": "Task to branch, change, test, PR, review, merge and usable result verified on Forgejo."
+      "assertion": "Task to branch, change, test, PR, review, merge and usable result verified on Forgejo.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t004-agent-flow"
+      }
     },
     {
       "id": "recovery",
-      "assertion": "A controlled failed execution and resumption are evidenced without manual relay or broader privilege."
+      "assertion": "A controlled failed execution and resumption are evidenced without manual relay or broader privilege.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t004-recovery"
+      }
     },
     {
       "id": "minimal-integration",
-      "assertion": "Existing paths reused; concrete compatibility gaps and effort measured, no speculative generic forge layer."
+      "assertion": "Existing paths reused; concrete compatibility gaps and effort measured, no speculative generic forge layer.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t004-minimal-integration"
+      }
     }
   ],
   "depends_on": [

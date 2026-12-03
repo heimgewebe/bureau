@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "active-version",
-      "assertion": "Pinned upstream stable version is actually reachable via intended HTTPS, closed registration, test account clone/push/pull, restart and existing service availability."
+      "assertion": "Pinned upstream stable version is actually reachable via intended HTTPS, closed registration, test account clone/push/pull, restart and existing service availability.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-active-version"
+      }
     },
     {
       "id": "restore",
-      "assertion": "A consistent backup restores repositories, metadata and required attachments to a separate test target with end-to-end verification."
+      "assertion": "A consistent backup restores repositories, metadata and required attachments to a separate test target with end-to-end verification.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-restore"
+      }
     },
     {
       "id": "upgrade",
-      "assertion": "Reproducible update and rollback path verified without unrelated service changes."
+      "assertion": "Reproducible update and rollback path verified without unrelated service changes.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-upgrade"
+      }
     }
   ],
   "depends_on": [

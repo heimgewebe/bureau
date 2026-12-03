@@ -35,15 +35,30 @@
   "acceptance": [
     {
       "id": "baseline",
-      "assertion": "Fresh commonserver capacity, service, proxy, DNS and backup observations are source-attributed; unknowns distinguished from absent facilities."
+      "assertion": "Fresh commonserver capacity, service, proxy, DNS and backup observations are source-attributed; unknowns distinguished from absent facilities.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-baseline"
+      }
     },
     {
       "id": "course-and-access",
-      "assertion": "Existing course workflow is verified; concrete access, isolation and privacy/provider prerequisites including under-13 Git access and synthetic test identities are documented."
+      "assertion": "Existing course workflow is verified; concrete access, isolation and privacy/provider prerequisites including under-13 Git access and synthetic test identities are documented.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-course-and-access"
+      }
     },
     {
       "id": "minimal-design",
-      "assertion": "Exact current stable candidate, install/update/restore path, existing infrastructure reuse, dependency gaps, rollback and P0 noncollision are documented; no production mutation."
+      "assertion": "Exact current stable candidate, install/update/restore path, existing infrastructure reuse, dependency gaps, rollback and P0 noncollision are documented; no production mutation.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-minimal-design"
+      }
     }
   ],
   "metadata": {

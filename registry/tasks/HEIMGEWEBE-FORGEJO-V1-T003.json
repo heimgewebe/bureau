@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T003",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Prove course workflow with synthetic participants",
+  "state": "planned",
+  "priority": {
+    "lane": "later",
+    "rank": 1020
+  },
+  "goal": "Reuse the actual course surface if appropriate; verify browser and tablet workflow and isolated preview with synthetic data. No real child data before legal and provider prerequisites.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/schauwerk",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "Promote only after predecessor verification and fresh resource checks; runtime effects require their actual authority and exact claims."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.schauwerk",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "participant-flow",
+      "assertion": "Synthetic participant creates, edits, previews, restores, exports and deletes a project using browser and tablet; no unnecessary account friction.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-participant-flow"
+      }
+    },
+    {
+      "id": "boundaries",
+      "assertion": "Access and execution tests exclude other projects, privileged runners, host Docker socket and production credentials.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-boundaries"
+      }
+    },
+    {
+      "id": "prerequisites",
+      "assertion": "Age conditions of all services, lawful data processing, required consent, retention/deletion and export documented before real participant data.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t003-prerequisites"
+      }
+    }
+  ],
+  "depends_on": [
+    "HEIMGEWEBE-FORGEJO-V1-T002"
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

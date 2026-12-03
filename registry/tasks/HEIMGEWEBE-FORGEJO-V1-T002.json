@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T002",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Deploy current stable Forgejo and prove independent recovery",
+  "state": "planned",
+  "priority": {
+    "lane": "later",
+    "rank": 1010
+  },
+  "goal": "After T001 and fresh resource admission, deploy minimal Forgejo on commonserver using existing infrastructure; respect P0 precedence; no real participant data.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/infra",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "Promote only after predecessor verification and fresh resource checks; runtime effects require their actual authority and exact claims."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.infra",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "active-version",
+      "assertion": "Pinned upstream stable version is actually reachable via intended HTTPS, closed registration, test account clone/push/pull, restart and existing service availability.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-active-version"
+      }
+    },
+    {
+      "id": "restore",
+      "assertion": "A consistent backup restores repositories, metadata and required attachments to a separate test target with end-to-end verification.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-restore"
+      }
+    },
+    {
+      "id": "upgrade",
+      "assertion": "Reproducible update and rollback path verified without unrelated service changes.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t002-upgrade"
+      }
+    }
+  ],
+  "depends_on": [
+    "HEIMGEWEBE-FORGEJO-V1-T001"
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

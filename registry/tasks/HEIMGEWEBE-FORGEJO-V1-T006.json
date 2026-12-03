@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T006",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Decide GitHub migration based on measured course and pilot outcomes",
+  "state": "planned",
+  "priority": {
+    "lane": "later",
+    "rank": 1050
+  },
+  "goal": "Produce an evidence-based recommendation, not automatic migration, with course value and open-source governance explicitly weighted.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/infra",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "Promote only after predecessor verification and fresh resource checks; runtime effects require their actual authority and exact claims."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.infra",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "comparison",
+      "assertion": "At least three comparable work tasks measured for time, success, intervention, observable cost and failures; update/restore included; sample limits stated.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-comparison"
+      }
+    },
+    {
+      "id": "decision",
+      "assertion": "Noncompensable integrity, access and recovery gates and weighted criteria assessed; remaining integration, maintenance, migration and rollback costs identified.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-decision"
+      }
+    },
+    {
+      "id": "scope",
+      "assertion": "Recommend course-only, partial or full migration; no additional production cutover without a subsequent decision.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t006-scope"
+      }
+    }
+  ],
+  "depends_on": [
+    "HEIMGEWEBE-FORGEJO-V1-T005"
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

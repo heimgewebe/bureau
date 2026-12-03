@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Forgejo course platform and evidence-based GitHub migration study",
+  "state": "committed",
+  "commitment": "next",
+  "goal": "Operate Forgejo as a useful, age-appropriate open-source course platform on commonserver and evaluate, without precommitting, whether a full Heimgewebe GitHub migration is worthwhile.",
+  "current_plan": {
+    "repository": "bureau",
+    "path": "docs/plans/heimgewebe-forgejo-v1.md"
+  },
+  "completion": [
+    "Course workflow is end-to-end usable on the active Forgejo version, with synthetic user tests and applicable privacy/provider prerequisites resolved before real child data.",
+    "Upgrade, isolated recovery and host resource evidence establish sustainable operation without disruption of existing production.",
+    "A comparable real Grabowski workflow and bounded noncritical repository pilot support a measured recommendation: course-only, partial or full migration; no wholesale cutover is implied."
+  ],
+  "parallelism": {
+    "max_active_tasks": 1
+  },
+  "metadata": {
+    "source": "user-authorized Forgejo course and migration study 2026-12-03",
+    "bureau_candidate_id": "candidate-33afc29fe35ecab4ac48a21a",
+    "bureau_candidate_event": 23348,
+    "chronik_event": "sha256:6cba02f72bfcb92284f6b6b98d1cc46d9934b8fdaced15b952e34831bf2fa00a",
+    "priority_note": "Current Commonthing P0 and Day2 work retain resource precedence; only bounded non-conflicting preparation now."
+  }
+}

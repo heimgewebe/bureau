@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T001",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Establish Forgejo course deployment baseline and minimal architecture",
+  "state": "ready",
+  "priority": {
+    "lane": "next",
+    "rank": 1000
+  },
+  "goal": "Read-only live baseline and source-bound design decision. Write only a bounded infrastructure report; do not install or change production. Verify current stable release and existing course architecture, access, recovery, isolation, operational capacity and GitHub dependencies.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/infra",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "User authorized autonomous planning; no production mutation, preserve P0 precedence."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.infra",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "baseline",
+      "assertion": "Fresh commonserver capacity, service, proxy, DNS and backup observations are source-attributed; unknowns distinguished from absent facilities.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-baseline"
+      }
+    },
+    {
+      "id": "course-and-access",
+      "assertion": "Existing course workflow is verified; concrete access, isolation and privacy/provider prerequisites including under-13 Git access and synthetic test identities are documented.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-course-and-access"
+      }
+    },
+    {
+      "id": "minimal-design",
+      "assertion": "Exact current stable candidate, install/update/restore path, existing infrastructure reuse, dependency gaps, rollback and P0 noncollision are documented; no production mutation.",
+      "evidence_type": "object",
+      "verifier": "manual_observation",
+      "verifier_config": {
+        "observation_scope": "heimgewebe-forgejo-v1-t001-minimal-design"
+      }
+    }
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

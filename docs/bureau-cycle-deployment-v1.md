@@ -53,6 +53,11 @@ least-privilege boundary and are checked against the declarative directories by
 | verifier | `bureau-verifier`, `bureau-cycle` |
 | closure | `bureau-closure` |
 
+The verifier and closure readers also need the exact existing external SQLite state directory
+for WAL sidecar creation/mapping, even when the database connection uses `mode=ro` and
+`query_only=ON`. The closure service allows only the existing Bureau StateStore directory,
+optionally if present, without creating it through `StateDirectory`. This is filesystem
+access for SQLite coordination, not a change to the read-only application contract.
 No service receives write access to `%h`, `%h/.local`, or `%h/.local/state` as a whole. Existing
 state is not rewritten, and private user-unit file modes remain valid.
 

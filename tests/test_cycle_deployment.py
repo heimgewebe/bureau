@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -15,6 +20,7 @@ from bureau.cycle_deployment import (
     CycleDeploymentError,
     audit_cycle_deployment,
 )
+from bureau.read_only_state import ReadOnlyStateStore
 from bureau.runtime_identity import SCHEDULER_NAMES, _package_tree_sha256
 
 REPO_ROOT = Path(__file__).parents[1]
@@ -153,6 +159,8 @@ def test_fresh_profile_state_contract_is_private_and_exact(tmp_path: Path) -> No
         read_write_paths = [f"%h/.local/state/{item}" for item in directories]
         if stage == "verifier":
             read_write_paths.append("-%h/.local/state/grabowski")
+        elif stage == "closure":
+            read_write_paths.append("-%h/.local/state/bureau")
         assert stage_result["state_contract"] == {
             "directories": list(directories),
             "mode": "0700",
@@ -202,6 +210,74 @@ def test_verifier_missing_grabowski_directory_must_be_optional(tmp_path: Path) -
     with pytest.raises(CycleDeploymentError) as caught:
         _audit(fixture)
     assert caught.value.code == "canonical-unit-state-paths"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    ["", " %h/.local/state", " %h/.local/state/bureau"],
+)
+def test_closure_wal_directory_must_be_exact_and_optional(
+    tmp_path: Path, replacement: str
+) -> None:
+    fixture = _fixture(tmp_path)
+    service = fixture["release"] / "ops" / "systemd" / "bureau-closure-planner.service"
+    text = service.read_text(encoding="utf-8")
+    assert " -%h/.local/state/bureau\n" in text
+    service.write_text(
+        text.replace(" -%h/.local/state/bureau\n", replacement + "\n"),
+        encoding="utf-8",
+    )
+    with pytest.raises(CycleDeploymentError) as caught:
+        _audit(fixture)
+    assert caught.value.code == "canonical-unit-state-paths"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="requires ordinary POSIX directory permissions",
+)
+def test_closure_readonly_wal_reader_requires_sidecar_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "state"
+    directory.mkdir()
+    database = directory / "bureau.sqlite3"
+    # An interrupted writer leaves committed data in the WAL, without a
+    # clean-close checkpoint. No production StateStore is involved.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sqlite3, sys; "
+                "c=sqlite3.connect(sys.argv[1]); "
+                "c.execute('PRAGMA journal_mode=WAL'); "
+                "c.execute('PRAGMA wal_autocheckpoint=0'); "
+                "c.execute('CREATE TABLE proof (value INTEGER)'); "
+                "c.execute('INSERT INTO proof VALUES (42)'); "
+                "c.commit(); os._exit(0)"
+            ),
+            str(database),
+        ],
+        check=True,
+    )
+    wal = database.with_name(database.name + "-wal")
+    shm = database.with_name(database.name + "-shm")
+    assert wal.stat().st_size > 0
+    shm.unlink(missing_ok=True)
+    database.chmod(0o400)
+    wal.chmod(0o400)
+    directory.chmod(0o500)
+    store = ReadOnlyStateStore(database)
+    try:
+        with closing(store.connect()) as conn, pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT value FROM proof").fetchall()
+    finally:
+        directory.chmod(0o700)
+
+    with closing(store.connect()) as conn:
+        assert conn.execute("SELECT value FROM proof").fetchone()[0] == 42
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("INSERT INTO proof VALUES (43)")
 
 
 def test_missing_state_directory_contract_fails_closed(tmp_path: Path) -> None:

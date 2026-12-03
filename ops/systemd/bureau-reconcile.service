@@ -1,14 +1,14 @@
 [Unit]
-Description=Bureau bounded runtime reconcile loop (no dispatch, no merge, no cleanup)
+Description=Bureau bounded periodic reconciliation of expired coordinated assignments
 Documentation=https://github.com/heimgewebe/bureau/blob/main/docs/bureau-runtime-observation-v1.md
-ConditionPathIsDirectory=%h/repos/bureau
+ConditionPathExists=%h/.local/share/bureau/deployment-manifest.json
 ConditionFileIsExecutable=%h/.local/bin/bureau
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/bureau --root %h/repos/bureau --json reconcile --stale-after 900
+ExecStart=%h/.local/bin/bureau --state-root %h/.local/state/bureau --json reconcile --periodic-runs-only --stale-after 900
 Environment=PYTHONUNBUFFERED=1
 Environment=BUREAU_STATE_DIR=%h/.local/state/bureau
 TimeoutStartSec=5min
@@ -19,7 +19,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/bureau
+# SQLite must be able to open/create WAL sidecars in the lease-store directory
+# to acquire its writer barrier. The reconciliation connection is query-only
+# after BEGIN IMMEDIATE; it never changes Grabowski lease rows.
+ReadWritePaths=%h/.local/state/bureau %h/.local/state/grabowski
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=true
 MemoryDenyWriteExecute=true

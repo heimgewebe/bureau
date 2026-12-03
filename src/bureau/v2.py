@@ -5847,6 +5847,119 @@ class StateStore:
             self.event(connection, "dispatch-uncertain", {"error": error}, run_id)
         return self.run(run_id)
 
+    def reconcile_periodic_runs(
+        self,
+        stale_after: int = 900,
+        *,
+        resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
+    ) -> dict[str, Any]:
+        """Retire only provably expired, unbound coordinated assignments.
+
+        This maintenance path does not dispatch, observe external executors,
+        repair workspaces, publish TaskSpecs, or release Grabowski leases.
+        The resource writer barrier precedes the StateStore CAS, so renewal
+        and heartbeat cannot race the terminal reservation release.
+        """
+        if type(stale_after) is not int or stale_after < 1:
+            raise legacy.StateError("periodic reconciliation requires a positive stale interval")
+        now = datetime.now(timezone.utc)
+        result: dict[str, Any] = {"orphaned": [], "preserved": []}
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM runs WHERE state='assigned' ORDER BY heartbeat_at,run_id"
+            ).fetchall()
+
+        def eligible(row: sqlite3.Row) -> bool:
+            return (
+                row["state"] == "assigned"
+                and bool(row["worker_id"])
+                and all(row[name] is None for name in (
+                    "external_system", "external_id", "external_state",
+                    "external_observed_at", "error",
+                ))
+                and (now - legacy.parse_time(row["heartbeat_at"])).total_seconds()
+                > stale_after
+            )
+
+        from .bound_activity import _heartbeat_projection_from_row
+
+        for previous in rows:
+            run_id = previous["run_id"]
+            try:
+                if not eligible(previous):
+                    continue
+                with _runtime_closeout_resource_write_barrier(
+                    resource_db, run_id=run_id
+                ) as resource_connection:
+                    with self.immediate() as connection:
+                        row = connection.execute(
+                            "SELECT * FROM runs WHERE run_id=?", (run_id,)
+                        ).fetchone()
+                        if row is None or dict(row) != dict(previous) or not eligible(row):
+                            result["preserved"].append(
+                                {"run_id": run_id, "reason": "run-changed"}
+                            )
+                            continue
+                        heartbeat = _heartbeat_projection_from_row(connection, row)
+                        if heartbeat.get("status") != "normal":
+                            result["preserved"].append(
+                                {"run_id": run_id, "reason": "bound-or-unclear-activity"}
+                            )
+                            continue
+                        envelope = json.loads(row["envelope_json"])
+                        if (not isinstance(envelope, dict)
+                                or legacy.sha256_json(envelope) != row["envelope_sha256"]):
+                            raise legacy.StateError(
+                                "periodic reconciliation envelope digest mismatch"
+                            )
+                        intent = envelope.get("claim_intent")
+                        binding = envelope.get("lease_binding")
+                        if not isinstance(intent, dict) or not isinstance(binding, dict):
+                            result["preserved"].append(
+                                {"run_id": run_id, "reason": "no-coordinated-lease-binding"}
+                            )
+                            continue
+                        _validate_coordinated_claim_intent(intent)
+                        if (
+                            any(intent.get(key) != row[key] for key in (
+                                "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256",
+                            ))
+                            or intent["lease_owner_id"] != f"bureau-run:{run_id}"
+                        ):
+                            raise legacy.StateError(
+                                "periodic reconciliation claim identity mismatch"
+                            )
+                        if not _periodic_pickup_expiry_proven(
+                            intent, binding, resource_connection,
+                            resource_db=resource_db, now=now,
+                        ):
+                            result["preserved"].append(
+                                {"run_id": run_id, "reason": "lease-expiry-not-proven"}
+                            )
+                            continue
+                        updated = connection.execute(
+                            """UPDATE runs SET state='orphaned',error=?,updated_at=?
+                               WHERE run_id=? AND state='assigned' AND heartbeat_at=?""",
+                            (ORPHANED_STALE_WORKER_ERROR, legacy.utc_now(), run_id,
+                             row["heartbeat_at"]),
+                        )
+                        if updated.rowcount != 1:
+                            raise legacy.StateError("periodic reconciliation run CAS failed")
+                        connection.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
+                        self.event(connection, "run-orphaned", {
+                            "source": "periodic-coordinated-reconciliation",
+                            "lease_binding_sha256": binding["lease_binding_sha256"],
+                            "observed_at": now.isoformat(),
+                        }, run_id)
+                    result["orphaned"].append(run_id)
+            except (legacy.StateError, runtime_refresh.RuntimeRefreshError,
+                    sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                result["preserved"].append(
+                    {"run_id": run_id, "reason": "observation-unavailable",
+                     "error": type(exc).__name__}
+                )
+        return result
+
     def heartbeat(self, run_id: str, worker_id: str | None = None) -> dict[str, Any]:
         now = legacy.utc_now()
         active_placeholders = ",".join("?" for _ in legacy.ACTIVE_STATES)
@@ -9017,6 +9130,69 @@ def _historical_pickup_lease_status(
     }
 
 
+def _periodic_pickup_expiry_proven(
+    intent: dict[str, Any],
+    binding: dict[str, Any],
+    resource_connection: sqlite3.Connection,
+    *,
+    resource_db: Path,
+    now: datetime,
+) -> bool:
+    """Check original lease expiry and unchanged lineage under the writer barrier."""
+    keys = intent["required_resource_keys"]
+    owner = intent["lease_owner_id"]
+    material = {key: value for key, value in binding.items() if key != "lease_binding_sha256"}
+    if (
+        not keys
+        or binding.get("resource_keys") != keys
+        or binding.get("resource_db") != str(resource_db.resolve())
+        or binding.get("owner_id") != owner
+        or binding.get("task_id") != intent["task_id"]
+        or binding.get("lease_binding_sha256") != runtime_refresh.sha256_bytes(
+            runtime_refresh.canonical_bytes(material)
+        )
+    ):
+        return False
+    snapshots = binding.get("lease_snapshots")
+    if not isinstance(snapshots, list) or not all(isinstance(item, dict) for item in snapshots):
+        return False
+    if [item.get("resource_key") for item in snapshots] != keys:
+        return False
+    expiry = int(now.timestamp())
+    for item in snapshots:
+        if (
+            item.get("owner_id") != owner
+            or type(item.get("expires_at_unix")) is not int
+            or item["expires_at_unix"] > expiry
+        ):
+            return False
+        row = resource_connection.execute(
+            """SELECT resource_key,owner_id,acquired_at_unix,updated_at_unix,
+                      expires_at_unix,metadata_sha256,metadata_json
+               FROM leases WHERE resource_key=?""",
+            (item["resource_key"],),
+        ).fetchone()
+        if row is None:
+            continue
+        observed = dict(row)
+        metadata_json = observed.pop("metadata_json")
+        if observed != item or legacy.sha256_json(
+            json.loads(metadata_json)
+        ) != item["metadata_sha256"]:
+            return False
+    # Reuse established contract validation after exact original snapshots
+    # have been checked. Missing keys alone are never evidence of expiry.
+    status = _historical_pickup_lease_status(intent, resource_db=resource_db)
+    if status.get("status") != "terminal-released-or-expired":
+        return False
+    # A changed coordination scope is not an expired original assignment.
+    return not any(
+        row["resource_key"] not in keys for row in resource_connection.execute(
+            "SELECT resource_key FROM leases WHERE owner_id=?", (owner,)
+        ).fetchall()
+    )
+
+
 def _existing_coordinated_claim_result(
     row: sqlite3.Row,
     intent: dict[str, Any],
@@ -10486,7 +10662,7 @@ def _runtime_closeout_validate_lease(
 @contextmanager
 def _runtime_closeout_resource_write_barrier(
     resource_db: Path, *, run_id: str
-) -> Iterator[None]:
+) -> Iterator[sqlite3.Connection]:
     """Serialize lease writers across the final historical closeout CAS."""
     try:
         database = runtime_refresh._validate_resource_database_path(resource_db)
@@ -10501,7 +10677,9 @@ def _runtime_closeout_resource_write_barrier(
     connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(database, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
+        connection.execute("PRAGMA query_only=ON")
     except sqlite3.Error as exc:
         if connection is not None:
             connection.close()
@@ -10513,7 +10691,7 @@ def _runtime_closeout_resource_write_barrier(
         ) from exc
 
     try:
-        yield
+        yield connection
     finally:
         with suppress(sqlite3.Error):
             connection.rollback()

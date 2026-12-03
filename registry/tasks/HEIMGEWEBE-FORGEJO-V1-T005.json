@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T005",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Evaluate a bounded existing repository migration rehearsal",
+  "state": "planned",
+  "priority": {
+    "lane": "later",
+    "rank": 1040
+  },
+  "goal": "Choose a noncritical repository after prior evidence; document and exercise reversible migration in isolated target. Acquire exact repository claims before any additional repo mutation; existing GitHub remains canonical until separate decision.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/infra",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "Promote only after predecessor verification and fresh resource checks; runtime effects require their actual authority and exact claims."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.infra",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "data-integrity",
+      "assertion": "Git objects/refs and required issues, PRs, comments, releases and assets compared with the source; differences explicitly recorded."
+    },
+    {
+      "id": "workflow-parity",
+      "assertion": "Comparable CI, review, deployment and restore workflows exercised and measured."
+    },
+    {
+      "id": "return-path",
+      "assertion": "Single writer, tested return path, no final production cutover or bidirectional writes."
+    }
+  ],
+  "depends_on": [
+    "HEIMGEWEBE-FORGEJO-V1-T003",
+    "HEIMGEWEBE-FORGEJO-V1-T004"
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

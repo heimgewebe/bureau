@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "id": "HEIMGEWEBE-FORGEJO-V1-T004",
+  "initiative": "HEIMGEWEBE-FORGEJO-V1",
+  "title": "Prove autonomous Grabowski Forgejo workflow",
+  "state": "planned",
+  "priority": {
+    "lane": "later",
+    "rank": 1030
+  },
+  "goal": "Run a real isolated end-to-end development task using existing Git capabilities and add only proven necessary Forgejo-specific support.",
+  "execution": {
+    "mode": "interactive-agent",
+    "policy": "review-before-effect",
+    "working_repository": "/home/alex/repos/grabowski",
+    "approval": {
+      "action_class": "repository_mutation",
+      "required_level": "operator",
+      "note": "Promote only after predecessor verification and fresh resource checks; runtime effects require their actual authority and exact claims."
+    }
+  },
+  "claims": [
+    {
+      "resource": "repo.grabowski",
+      "mode": "write",
+      "isolation": "worktree"
+    }
+  ],
+  "required_capabilities": [
+    "git",
+    "github",
+    "grabowski",
+    "bureau"
+  ],
+  "acceptance": [
+    {
+      "id": "agent-flow",
+      "assertion": "Task to branch, change, test, PR, review, merge and usable result verified on Forgejo."
+    },
+    {
+      "id": "recovery",
+      "assertion": "A controlled failed execution and resumption are evidenced without manual relay or broader privilege."
+    },
+    {
+      "id": "minimal-integration",
+      "assertion": "Existing paths reused; concrete compatibility gaps and effort measured, no speculative generic forge layer."
+    }
+  ],
+  "depends_on": [
+    "HEIMGEWEBE-FORGEJO-V1-T002"
+  ],
+  "metadata": {
+    "source": "HEIMGEWEBE-FORGEJO-V1 plan and user decision 2026-12-03",
+    "priority_note": "Do not displace Commonthing P0 or Day2. Expand claims only after evidence; no blanket host or migration authority."
+  }
+}

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "HEIMGEWEBE-FORGEJO-V1",
   "title": "Forgejo course platform and evidence-based GitHub migration study",
-  "state": "committed",
+  "state": "active",
   "commitment": "next",
   "goal": "Operate Forgejo as a useful, age-appropriate open-source course platform on commonserver and evaluate, without precommitting, whether a full Heimgewebe GitHub migration is worthwhile.",
   "current_plan": {

@@ -305,9 +305,29 @@ class Registry:
     def _files(path: Path) -> list[Path]:
         return sorted(path.glob("*.json")) if path.exists() else []
 
-    def _load(self) -> None:
-        for path in self._files(self.root / "registry/resources"):
-            raw = read_json(path)
+    def _read_registry_document(self, kind: str, path: Path) -> dict[str, Any]:
+        return read_json(path)
+
+    def _task_digest(self, raw: dict[str, Any]) -> str:
+        return sha256_json(raw)
+
+    def _registry_document_paths(self, kind: str) -> list[Path]:
+        if kind == "queue":
+            path = self.root / "registry/queue.json"
+            return [path] if path.exists() else []
+        return self._files(self.root / "registry" / f"{kind}s")
+
+    def _load(
+        self, documents: Mapping[str, list[tuple[Path, dict[str, Any]]]] | None = None,
+    ) -> None:
+        def entries(kind: str) -> Iterator[tuple[Path, dict[str, Any]]]:
+            if documents is not None:
+                yield from documents[kind]
+            else:
+                for path in self._registry_document_paths(kind):
+                    yield path, self._read_registry_document(kind, path)
+
+        for path, raw in entries("resource"):
             metadata = raw.get("metadata")
             if metadata is not None and not isinstance(metadata, dict):
                 raise ValidationError(f"resource metadata in {path} must be an object")
@@ -323,8 +343,7 @@ class Registry:
                 metadata=dict(metadata) if isinstance(metadata, dict) else None,
             )
             self._unique(self.resources, item.id, item, path)
-        for path in self._files(self.root / "registry/initiatives"):
-            raw = read_json(path)
+        for path, raw in entries("initiative"):
             item = Initiative(
                 id=str(raw.get("id", "")),
                 title=str(raw.get("title", "")),
@@ -334,8 +353,7 @@ class Registry:
                 current_plan=raw.get("current_plan"),
             )
             self._unique(self.initiatives, item.id, item, path)
-        for path in self._files(self.root / "registry/tasks"):
-            raw = read_json(path)
+        for path, raw in entries("task"):
             acceptance: list[dict[str, Any]] = []
             for index, criterion in enumerate(raw.get("acceptance", []), 1):
                 if isinstance(criterion, str):
@@ -358,12 +376,10 @@ class Registry:
                 claims=tuple(Claim.from_raw(value) for value in raw.get("claims", [])),
                 acceptance=tuple(acceptance),
                 raw=raw,
-                sha256=sha256_json(raw),
+                sha256=self._task_digest(raw),
             )
             self._unique(self.tasks, item.id, item, path)
-        queue_path = self.root / "registry/queue.json"
-        if queue_path.exists():
-            raw = read_json(queue_path)
+        for _, raw in entries("queue"):
             self.queue_policy = str(raw.get("queue_policy", "skip-blocked"))
             lanes = raw.get("lanes", {})
             for lane in LANE_ORDER:

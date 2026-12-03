@@ -186,6 +186,78 @@ def test_claim_coordination_status_ignores_unrelated_newer_task_spec(
     assert "repo.newer" not in json.dumps(output)
 
 
+def test_registry_reads_each_document_once_and_uses_validated_object(
+    registry_factory, monkeypatch
+):
+    root = registry_factory(1)
+    task_path = next((root / "registry/tasks").glob("*.json"))
+    original_read = legacy.read_json
+    seen = []
+
+    def counted_read(path):
+        seen.append(path)
+        return original_read(path)
+
+    original_validate = bureau_v2.SchemaSet.validate
+
+    def change_file_after_validation(schemas, kind, value, source):
+        original_validate(schemas, kind, value, source)
+        if source == task_path:
+            changed = dict(value)
+            changed["title"] = "Unvalidated replacement"
+            changed["surprise"] = True
+            task_path.write_text(json.dumps(changed))
+
+    expected = original_read(task_path)
+    monkeypatch.setattr(legacy, "read_json", counted_read)
+    monkeypatch.setattr(bureau_v2.SchemaSet, "validate", change_file_after_validation)
+    registry = Registry.load(root)
+    assert registry.tasks[expected["id"]].raw == expected
+    assert registry.tasks[expected["id"]].sha256 == task_revision_sha256(expected)
+    assert seen.count(task_path) == 1
+    assert len(seen) == len(set(seen))
+    with pytest.raises(ValidationError, match="surprise"):
+        Registry.load(root)
+
+
+def test_registry_schema_errors_precede_semantic_loading_errors(registry_factory):
+    root = registry_factory(1)
+    resources = root / "registry/resources"
+    resource = next(resources.glob("*.json"))
+    (resources / "zz-duplicate.json").write_text(resource.read_text())
+    task_path = next((root / "registry/tasks").glob("*.json"))
+    original = task_path.read_text()
+    invalid = json.loads(original)
+    invalid["surprise"] = True
+    task_path.write_text(json.dumps(invalid))
+
+    # V2 has always schema-validated all documents before constructing
+    # objects. A later schema error must still outrank a duplicate ID.
+    with pytest.raises(ValidationError, match="surprise"):
+        Registry.load(root)
+    task_path.write_text(original)
+    with pytest.raises(ValidationError, match="duplicate id"):
+        Registry.load(root)
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"verification": {"proof": "x"}},
+    {"verification": {"proof": "x"}, "nested": {"ä": [True, None, 1, 1.25]}}])
+def test_decoded_task_revision_digest_preserves_material(metadata):
+    raw = {"id": "T-TEST", "state": "ready", "title": "Ü", "nested": [1, {"b": 2}]}
+    if metadata is not None:
+        raw["metadata"] = metadata
+    before = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    reference = json.loads(before)
+    reference.pop("state")
+    if isinstance(reference.get("metadata"), dict):
+        reference["metadata"].pop("verification", None)
+        if not reference["metadata"]:
+            reference.pop("metadata")
+    assert bureau_v2._decoded_task_revision_sha256(raw) == legacy.sha256_json(reference)
+    assert task_revision_sha256(raw) == legacy.sha256_json(reference)
+    assert json.dumps(raw, ensure_ascii=False, sort_keys=True) == before
+
+
 def test_schema_contract_rejects_missing_goal(registry_factory):
     root = registry_factory(1)
     initiative = root / "registry/initiatives/main.json"

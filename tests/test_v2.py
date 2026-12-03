@@ -5488,6 +5488,62 @@ def test_what_now_compact_projection_reports_blocker_truncation(
     assert result["blocker_summary"]["blocked_truncated"] is True
 
 
+def test_what_now_compact_excludes_only_inactive_terminal_history(
+    registry_factory, tmp_path, monkeypatch
+):
+    root = registry_factory(6, mode="read")
+    _registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    assert run["task_id"] == "BUR-TEST-001-T001"
+    # Model terminal effective states, including one inconsistent active run.
+    # The actual active run must remain visible for diagnosis, not be repaired here.
+    states = {
+        "BUR-TEST-001-T001": "verified",
+        "BUR-TEST-001-T002": "cancelled",
+        "BUR-TEST-001-T003": "superseded",
+        "BUR-TEST-001-T004": "verified",
+        "BUR-TEST-001-T005": "stale",
+        "BUR-TEST-001-T006": "ready",
+    }
+    monkeypatch.setattr(store, "overlays", lambda connection, registry: states)
+    full = dispatcher.what_now(set(), limit=10)
+    frontier = dispatcher.frontier(set())
+    assert len(frontier) == 6
+    assert full["blocker_summary"]["total_blocked"] == 6
+
+    observed = []
+    original_reasons = dispatcher.reasons
+
+    def track_reasons(task, *args, **kwargs):
+        observed.append(task.id)
+        return original_reasons(task, *args, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "reasons", track_reasons)
+    compact = dispatcher.what_now(set(), limit=10, compact=True)
+    operational_ids = {
+        "BUR-TEST-001-T001",
+        "BUR-TEST-001-T005",
+        "BUR-TEST-001-T006",
+    }
+    assert {item["task_id"] for item in compact["blocked"]} == operational_ids
+    assert set(observed) == operational_ids
+    assert compact["blocker_summary"]["total_blocked"] == 3
+    assert compact["blocker_summary"]["scope"] == "operational"
+    assert "state is cancelled" not in compact["blocker_summary"]["reason_counts"]
+    assert any(
+        reason.startswith("active run for task ")
+        for reason in compact["blocker_summary"]["reason_counts"]
+    )
+    assert compact["runtime_truth"] == bureau_v2._compact_what_now_runtime_truth(
+        full["runtime_truth"]
+    )
+    assert compact["selected"] is None
+    scoped = dispatcher.what_now(set(), resource="repo.beta", limit=10, compact=True)
+    assert [item["task_id"] for item in scoped["blocked"]] == ["BUR-TEST-001-T006"]
+    assert scoped["blocker_summary"]["total_blocked"] == 1
+    assert store.run(run["run_id"])["state"] == "assigned"
+
+
 def test_what_now_treats_planned_review_before_effect_as_operator_eligible(
     registry_factory, tmp_path, monkeypatch
 ):

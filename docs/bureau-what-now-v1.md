@@ -51,7 +51,7 @@ The JSON response contains:
 
 Open pull-request safety remains fresh and fail-closed, but distinct repositories are queried concurrently with a bounded worker pool. `BUREAU_OPEN_PR_CLAIM_GUARD_WORKERS` may tune the pool from 1 to 32; invalid values fall back to 8. No cache or stale snapshot is used for claim safety.
 
-Use `bureau what-now --compact` when an operator or machine consumer needs the decision rather than the complete evidence envelope. The compact projection keeps selected tasks, bounded blockers, top blocker counts, lifecycle inconsistencies and live-register counts while omitting full task claims, approval envelopes, lifecycle task maps and candidate history. The default output remains backward-compatible and complete.
+Use `bureau what-now --compact` when an operator or machine consumer needs the decision rather than the complete evidence envelope. The compact projection keeps selected tasks, bounded blockers, top blocker counts, lifecycle inconsistencies and live-register counts while omitting full task claims, approval envelopes, lifecycle task maps and candidate history. Its blocker summary has scope `operational`: tasks with terminal effective states (verified, cancelled, superseded) are excluded before blocker evaluation unless they still have an active run. Stale and other nonterminal states remain visible. The default output and `bureau frontier` remain backward-compatible and complete; no claim or reservation decision changes.
 
 ## Boundary
 

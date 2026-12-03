@@ -3778,15 +3778,17 @@ def _closure_bridge_contract_applies(
     *,
     task_ids: set[str] | None = None,
 ) -> bool:
-    selected_task_ids = closure_bridge_task_ids() if task_ids is None else task_ids
-    return (
-        task.id in selected_task_ids
-        and state == "planned"
+    # Reject impossible candidates before reading and decoding the closure plan.
+    if not (
+        state == "planned"
         and initiative.state in {"completion-ready", "completed"}
         and initiative.commitment == "completed"
         and task.mode == "interactive-agent"
         and task.policy == "review-before-effect"
-    )
+    ):
+        return False
+    selected_task_ids = closure_bridge_task_ids() if task_ids is None else task_ids
+    return task.id in selected_task_ids
 
 
 TERMINAL_TASK_STATES = legacy.TERMINAL_TASK_STATES

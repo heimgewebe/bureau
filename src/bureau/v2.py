@@ -6101,6 +6101,7 @@ def _compact_what_now_result(
     blocked_returned = min(len(blocked), blocked_limit)
     total_blocked = result["blocker_summary"]["total_blocked"]
     compact["blocker_summary"] = {
+        "scope": "operational",
         "total_blocked": total_blocked,
         "blocked_returned": blocked_returned,
         "blocked_truncated": total_blocked > blocked_returned,
@@ -6528,12 +6529,22 @@ class Dispatcher(legacy.Dispatcher):
         overlays: dict[str, str],
         claim_reasons_by_task: dict[str, list[str]] | None = None,
         advisory: bool = False,
+        operational_only: bool = False,
     ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
+        active_task_ids = {row["task_id"] for row in runs} if operational_only else set()
         for task in self._ordered_tasks():
             if not self._task_matches_resource(task, resource):
                 continue
             state = overlays.get(task.id, task.state)
+            # Compact advice is about current work. Keep inconsistent terminal
+            # tasks with active runs visible, and do not suppress stale tasks.
+            if (
+                operational_only
+                and state in TERMINAL_TASK_STATES
+                and task.id not in active_task_ids
+            ):
+                continue
             initiative = self.registry.initiatives[task.initiative]
             closure_bridge = self._closure_bridge_applies(task, state, initiative)
             claim_reasons = (
@@ -6588,7 +6599,7 @@ class Dispatcher(legacy.Dispatcher):
 
     def frontier(
         self, capabilities: set[str], resource: str | None = None,
-        *, advisory: bool = False,
+        *, advisory: bool = False, operational_only: bool = False,
     ) -> list[dict[str, Any]]:
         self._validate_resource_filter(resource)
         open_pr_reservations = self._open_pr_reservations(
@@ -6605,6 +6616,7 @@ class Dispatcher(legacy.Dispatcher):
                 reservations=reservations,
                 overlays=overlays,
                 advisory=advisory,
+                operational_only=operational_only,
             )
 
     def _coordinated_claim_approval_extensions(
@@ -8476,6 +8488,7 @@ class Dispatcher(legacy.Dispatcher):
         bounded_advisory = compact and open_pr_unobserved
         frontier = self.frontier(
             capabilities, resource=resource, advisory=open_pr_unobserved,
+            operational_only=compact,
         )
         # Advisory never authorizes a claim, so expensive live lifecycle and
         # runtime drift checks can remain UNKNOWN. Claim paths still check them.

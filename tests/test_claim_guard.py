@@ -157,14 +157,23 @@ def test_what_now_provisional_candidates_exclude_terminal_state(
     store = StateStore(tmp_path / "state" / "bureau.sqlite3")
     monkeypatch.setenv("BUREAU_OPEN_PR_CLAIM_GUARD", "1")
 
-    result = Dispatcher(registry, store).what_now(
-        {"repository"}, compact=True
-    )
+    dispatcher = Dispatcher(registry, store)
+    result = dispatcher.what_now({"repository"}, compact=True)
     assert result["open_pr_observation"]["status"] == "unobserved"
     assert result["advisory_candidate_count"] == 0
     assert result["selected_advisory"] is None
     assert result["advisory_candidates"] == []
-    assert result["blocked"][0]["effective_state"] == "cancelled"
+    assert result["blocked"] == []
+    assert result["blocker_summary"]["scope"] == "operational"
+    assert result["blocker_summary"]["total_blocked"] == 0
+
+    # Only compact advice drops inactive terminal history. The full view
+    # retains the cancelled task and still cannot select it for execution.
+    full = dispatcher.what_now({"repository"})
+    assert full["selected"] is None
+    assert full["selected_advisory"] is None
+    assert full["blocked"][0]["effective_state"] == "cancelled"
+    assert full["blocker_summary"]["total_blocked"] == 1
 
 
 def test_open_pull_request_reservation_blocks_repo_write_claim(registry_factory, tmp_path):

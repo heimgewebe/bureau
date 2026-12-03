@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 OPS = Path(__file__).parents[1] / "ops/systemd"
 
 SERVICES = (
@@ -100,6 +102,10 @@ def test_reconcile_service_is_bounded_to_the_state_root() -> None:
     assert " reconcile" in text
     assert "ReadWritePaths=%h/.local/state/bureau" in text
     assert "--stale-after" in text
+    assert "--periodic-runs-only" in text
+    assert "--state-root %h/.local/state/bureau" in text
+    assert "--root %h/repos/bureau" not in text
+    assert "ReadWritePaths=%h/.local/state/bureau %h/.local/state/grabowski" in text
 
 
 def test_status_capsule_service_uses_managed_launcher_and_bounded_network() -> None:
@@ -134,3 +140,140 @@ def test_timers_reference_their_services_and_persist() -> None:
         assert "Persistent=true" in text
         assert "WantedBy=timers.target" in text
         assert f"Unit={timer.stem}.service" in text
+
+
+
+@pytest.mark.parametrize(
+    ("case", "terminal"),
+    [
+        ("expired", True),
+        ("expired_removed", True),
+        ("fresh_heartbeat", False),
+        ("still_live", False),
+        ("foreign", False),
+        ("renewed", False),
+        ("renewed_expired", False),
+        ("lease_writer_blocked", True),
+        ("uncertain_dispatch", False),
+        ("external", False),
+        ("running", False),
+        ("heartbeat_race", False),
+        ("metadata_drift", False),
+        ("unavailable_db", False),
+    ],
+)
+def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
+    registry_factory, tmp_path, monkeypatch, case, terminal,
+):
+    import sqlite3
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+
+    from test_v2 import coordinated_lease_database, prepare_coordinated_registry, setup
+
+    from bureau import v2
+
+    root = registry_factory(1, mode="write")
+    task_id = prepare_coordinated_registry(root)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    intent = dispatcher.claim_intent(
+        "operator", ("repository",), task_id=task_id,
+        approved=True, approval_source="periodic reconciliation test",
+    )["intent"]
+    binding, database = coordinated_lease_database(tmp_path / "lease-db", intent)
+    claimed = dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    run_id = claimed["run"]["run_id"]
+    v2.create_workspace(
+        registry, store, run_id, Path(intent["workspace"]["workspace_path"]).parent
+    )
+    workspace = Path(intent["workspace"]["workspace_path"])
+    marker = workspace / "preserve-test.txt"
+    marker.write_text("unchanged")
+    actual_now = datetime.now(timezone.utc)
+    future = actual_now if case == "still_live" else actual_now + timedelta(hours=2)
+
+    class TestClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return future.astimezone(tz) if tz else future.replace(tzinfo=None)
+
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
+            ((future if case == "fresh_heartbeat" else actual_now - timedelta(hours=1))
+             .isoformat(), run_id),
+        )
+        if case == "uncertain_dispatch":
+            connection.execute(
+                "UPDATE runs SET external_state='dispatch-uncertain' WHERE run_id=?", (run_id,)
+            )
+        elif case == "external":
+            connection.execute(
+                "UPDATE runs SET external_system='codex',external_id='external-1' WHERE run_id=?",
+                (run_id,),
+            )
+        elif case == "running":
+            connection.execute("UPDATE runs SET state='running' WHERE run_id=?", (run_id,))
+    with sqlite3.connect(database) as connection:
+        if case == "expired_removed":
+            connection.execute("DELETE FROM leases")
+        elif case == "foreign":
+            connection.execute("UPDATE leases SET owner_id='foreign-owner'")
+        elif case == "renewed":
+            connection.execute(
+                "UPDATE leases SET updated_at_unix=updated_at_unix+1,"
+                "expires_at_unix=expires_at_unix+10800"
+            )
+        elif case == "renewed_expired":
+            connection.execute(
+                "UPDATE leases SET updated_at_unix=updated_at_unix+1,"
+                "expires_at_unix=expires_at_unix+1"
+            )
+        elif case == "metadata_drift":
+            connection.execute("UPDATE leases SET metadata_json='{}'")
+        before_leases = connection.execute("SELECT * FROM leases ORDER BY resource_key").fetchall()
+
+    if case == "heartbeat_race":
+        barrier = v2._runtime_closeout_resource_write_barrier
+
+        @contextmanager
+        def racing_barrier(*args, **kwargs):
+            store.heartbeat(run_id, worker_id="operator")
+            with barrier(*args, **kwargs) as connection:
+                yield connection
+
+        monkeypatch.setattr(v2, "_runtime_closeout_resource_write_barrier", racing_barrier)
+    if case == "lease_writer_blocked":
+        proof = v2._periodic_pickup_expiry_proven
+
+        def racing_lease_writer(*args, **kwargs):
+            with (
+                sqlite3.connect(database, timeout=0) as writer,
+                pytest.raises(sqlite3.OperationalError, match="locked"),
+            ):
+                writer.execute("BEGIN IMMEDIATE")
+            return proof(*args, **kwargs)
+
+        monkeypatch.setattr(v2, "_periodic_pickup_expiry_proven", racing_lease_writer)
+    monkeypatch.setattr(v2, "datetime", TestClock)
+    selected_db = database.with_name("absent.sqlite3") if case == "unavailable_db" else database
+    before = store.run(run_id)
+    before_task = store.task_spec(task_id)
+    result = store.reconcile_periodic_runs(resource_db=selected_db)
+    after = store.run(run_id)
+    assert result["orphaned"] == ([run_id] if terminal else []), result
+    if terminal:
+        assert after["state"] == "orphaned"
+        assert after["reservations"] == []
+        assert after["error"] == v2.ORPHANED_STALE_WORKER_ERROR
+        assert store.reconcile_periodic_runs(resource_db=database)["orphaned"] == []
+    else:
+        assert after["state"] == before["state"]
+        assert after["reservations"] == before["reservations"]
+    assert store.task_spec(task_id) == before_task
+    assert after["envelope_sha256"] == before["envelope_sha256"]
+    assert marker.read_text() == "unchanged"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT * FROM leases ORDER BY resource_key"
+        ).fetchall() == before_leases

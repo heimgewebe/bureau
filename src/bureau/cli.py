@@ -503,6 +503,8 @@ def parser() -> argparse.ArgumentParser:
     expand.add_argument("--reason", required=True)
     reconcile = sub.add_parser("reconcile")
     reconcile.add_argument("--stale-after", type=int, default=900)
+    reconcile.add_argument("--periodic-runs-only", action="store_true",
+                           help="Only retire expired unbound coordinated assignments")
     acceptance_authenticate = sub.add_parser("acceptance-authenticate")
     acceptance_authenticate.add_argument("run_id")
     acceptance_authenticate.add_argument("criterion_id")
@@ -1877,6 +1879,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.activity_id,
                 )
             emit(value, args.json)
+            return 0
+        if args.command == "reconcile" and args.periodic_runs_only:
+            emit(store.reconcile_periodic_runs(args.stale_after), args.json)
             return 0
         adapter_registry = adapters(args)
         dispatcher = Dispatcher(

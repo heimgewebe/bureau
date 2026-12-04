@@ -291,7 +291,7 @@ def _terminal_failed_history(
         run_id = row["run_id"]
         orphaned = row["state"] == "orphaned" and allow_orphaned
         if (
-            not (row["state"] == "failed" and allow_failed or orphaned)
+            not ((row["state"] == "failed" and allow_failed) or orphaned)
             or not isinstance(row["error"], str)
             or not row["error"].strip()
         ):

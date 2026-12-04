@@ -844,6 +844,138 @@ def test_failed_run_history_rejects_live_pickup_lease(
         unavailable.rename(database)
 
 
+@pytest.mark.parametrize("condition", [
+    "released", "live", "expired", "missing_event", "no_opt_in",
+    "concurrent_pickup", "replay_without_db", "projection_repair", "mixed",
+])
+def test_canonical_released_orphan_history_closeout(
+    registry_factory, tmp_path, monkeypatch, condition,
+):
+    from test_v2 import coordinated_lease_database, prepare_coordinated_registry, setup
+
+    root = registry_factory(1, mode="write")
+    task_id = prepare_coordinated_registry(root)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    with store.immediate() as connection:
+        task_specs.put(
+            connection, registry.tasks[task_id].raw,
+            idempotency_key="seed-orphan-history-coordinated",
+            expected_revision=None, source="test-seed",
+        )
+    dispatcher = Dispatcher(registry, store)
+    intent = dispatcher.claim_intent(
+        "operator", ("repository",), task_id=task_id,
+        base_dir=tmp_path / "worktrees", approved=True,
+    )["intent"]
+    binding, database = coordinated_lease_database(tmp_path / "leases", intent)
+    dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    run_id = intent["run_id"]
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE runs SET heartbeat_at='2000-01-01T00:00:00Z' WHERE run_id=?",
+            (run_id,),
+        )
+    assert dispatcher.reconcile(stale_after=1)["orphaned"] == [run_id]
+    assert store.run(run_id)["state"] == "orphaned"
+    evidence = _evidence_path(tmp_path, registry, store, task_id)
+    _bind_failed_history(evidence, store, task_id)
+    bundle = json.loads(evidence.read_text())
+    if condition != "no_opt_in":
+        bundle["allow_terminal_orphaned_runs"] = True
+    evidence.write_text(json.dumps(bundle))
+    if condition == "missing_event":
+        with store.immediate() as connection:
+            connection.execute(
+                "DELETE FROM events WHERE run_id=? AND event_type='run-orphaned'", (run_id,)
+            )
+    if condition != "live":
+        with sqlite3.connect(database) as connection:
+            if condition == "expired":
+                connection.execute(
+                    "UPDATE leases SET acquired_at_unix=1, updated_at_unix=1, expires_at_unix=2"
+                )
+            else:
+                connection.execute("DELETE FROM leases")
+    if condition in {"live", "expired", "missing_event", "no_opt_in"}:
+        with pytest.raises(StateError):
+            preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
+        assert _current_spec(store, task_id)["spec"]["state"] == "ready"
+        return
+    def claim_other():
+        other_intent = dispatcher.claim_intent(
+            "other", ("repository",), task_id=task_id,
+            base_dir=tmp_path / "worktrees", approved=True,
+        )["intent"]
+        other_binding, other_db = coordinated_lease_database(
+            tmp_path / "other-leases", other_intent,
+        )
+        other = dispatcher.commit_claim_intent(
+            other_intent, other_binding, resource_db=other_db,
+        )
+        return other["run"]["run_id"], other_db
+
+    if condition == "mixed":
+        other_id, other_db = claim_other()
+        fail_run(store, other_id, "historical execution failed")
+        with sqlite3.connect(other_db) as connection:
+            connection.execute("DELETE FROM leases")
+        _bind_failed_history(evidence, store, task_id)
+    before = _failed_run_rows(store, task_id)
+    preview = preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
+    assert preview["no_run_proven"] is False
+    if condition == "mixed":
+        failed = next(row for row in before if row["run_id"] == other_id)
+        assert preview["terminal_failed_runs"] == [{
+            "run_id": other_id, "run_sha256": legacy.sha256_json(failed),
+            "run_hash_schema_version": 1,
+        }]
+    else:
+        assert "terminal_failed_runs" not in preview
+    assert preview["terminal_orphaned_runs"] == [{
+        "run_id": run_id, "run_sha256": legacy.sha256_json(
+            next(row for row in before if row["run_id"] == run_id)
+        ),
+        "run_hash_schema_version": 1, "run_state": "orphaned",
+    }]
+    if condition == "concurrent_pickup":
+        other_id, _ = claim_other()
+        assert other_id != run_id
+        with pytest.raises(StateError):
+            apply_task_no_run_closeout(
+                registry, store, task_id, evidence, reviewer=REVIEWER,
+                expected_preview_sha256=preview["preview_sha256"],
+            )
+        return
+    real_append = store.append_task_projection_delta
+    if condition == "projection_repair":
+        monkeypatch.setattr(store, "append_task_projection_delta", lambda *_a, **_kw: None)
+    result = apply_task_no_run_closeout(
+        registry, store, task_id, evidence, reviewer=REVIEWER,
+        expected_preview_sha256=preview["preview_sha256"],
+    )
+    assert result["status"] == "verified"
+    assert result["terminal_orphaned_runs"] == preview["terminal_orphaned_runs"]
+    assert _failed_run_rows(store, task_id) == before
+    assert _current_spec(store, task_id)["spec"]["state"] == "verified"
+    monkeypatch.setattr(store, "append_task_projection_delta", real_append)
+    unavailable = database.with_suffix(".unavailable")
+    if condition == "replay_without_db":
+        database.rename(unavailable)
+    try:
+        again = apply_task_no_run_closeout(
+            registry, store, task_id, evidence, reviewer=REVIEWER,
+            expected_preview_sha256=preview["preview_sha256"],
+        )
+        assert again["idempotent"] is True
+        assert again["receipt_sha256"] == result["receipt_sha256"]
+        assert again["terminal_orphaned_runs"] == result["terminal_orphaned_runs"]
+        assert _failed_run_rows(store, task_id) == before
+        assert store.replay_projection()["matches_current"] is True
+    finally:
+        if condition == "replay_without_db":
+            unavailable.rename(database)
+
+
 def test_failed_run_history_schema_extension_preserves_receipt(registry_factory, tmp_path):
     _, registry, store, task_id = _setup(registry_factory, tmp_path)
     run_id = Dispatcher(registry, store).claim_next("worker", ("repository",))["run"]["run_id"]

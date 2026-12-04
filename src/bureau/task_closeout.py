@@ -1,7 +1,8 @@
 """Typed task closeout for completed direct work, not Bureau run completion.
 
 The default path proves that no run exists. An evidence bundle may opt in
-with ``allow_terminal_failed_runs: true``. Preview and receipt then bind every
+with ``allow_terminal_failed_runs: true`` or ``allow_terminal_orphaned_runs: true``.
+Only canonical, fully released coordinated orphans are eligible. Preview and receipt bind every
 authoritative run row by run id and SHA-256, in run-id order. Those failures
 are not successes: only fresh direct manual acceptance can verify a ready
 TaskSpec. No historical
@@ -31,6 +32,7 @@ from .acceptance import (
 from .v2 import (
     StateStore,
     _authoritative_task_registry_from_connection,
+    _historical_orphaned_closeout_precondition_reason,
     _historical_pickup_lease_status,
     _validate_coordinated_claim_intent,
     authoritative_task_registry,
@@ -254,9 +256,10 @@ _FAILED_RUN_COLUMNS_V1 = (
 
 
 def _terminal_failed_history(
-    connection: Any, task_id: str, *, allow_failed: bool = False, check_live_leases: bool = True
+    connection: Any, task_id: str, *, allow_failed: bool = False,
+    allow_orphaned: bool = False, check_live_leases: bool = True,
 ) -> tuple[list[dict[str, Any]], datetime | None]:
-    """Bind failed rows; live lease checks authorize new closeout only.
+    """Bind terminal rows; live lease checks authorize new closeout only.
 
     Historical receipt replay must depend on its committed StateStore facts,
     not on the continued availability of the external resource database.
@@ -265,7 +268,7 @@ def _terminal_failed_history(
         f"SELECT {_FAILED_RUN_COLUMNS_V1} FROM runs WHERE task_id=? ORDER BY run_id",
         (task_id,),
     ).fetchall()
-    if not allow_failed:
+    if not (allow_failed or allow_orphaned):
         if rows:
             raise legacy.StateError(
                 f"task no-run closeout refuses task {task_id} because "
@@ -273,24 +276,32 @@ def _terminal_failed_history(
             )
         return [], None
     if not rows:
-        raise legacy.StateError("terminal failed history requires at least one failed run")
+        raise legacy.StateError("terminal history requires at least one eligible run")
     observed = [
         {
             "run_id": row["run_id"],
             "run_sha256": legacy.sha256_json(dict(row)),
             "run_hash_schema_version": 1,
+            **({"run_state": "orphaned"} if row["state"] == "orphaned" else {}),
         }
         for row in rows
     ]
     latest = None
     for row in rows:
         run_id = row["run_id"]
+        orphaned = row["state"] == "orphaned" and allow_orphaned
         if (
-            row["state"] != "failed"
+            not ((row["state"] == "failed" and allow_failed) or orphaned)
             or not isinstance(row["error"], str)
             or not row["error"].strip()
         ):
             raise legacy.StateError(f"terminal failed run required: {run_id}")
+        if orphaned:
+            reason = _historical_orphaned_closeout_precondition_reason(
+                connection, row, check_active_owners=check_live_leases,
+            )
+            if reason is not None:
+                raise legacy.StateError(f"terminal orphan history ineligible: {run_id}: {reason}")
         if any(
             row[key] is not None
             for key in ("external_system", "external_id", "external_state", "external_observed_at")
@@ -313,6 +324,8 @@ def _terminal_failed_history(
             raise legacy.StateError(f"terminal failed run envelope binding mismatch: {run_id}")
         intent = envelope.get("claim_intent")
         binding = envelope.get("lease_binding")
+        if orphaned and (not isinstance(intent, dict) or not intent.get("required_resource_keys")):
+            raise legacy.StateError(f"terminal orphan requires coordinated lease history: {run_id}")
         if intent is not None:
             try:
                 _validate_coordinated_claim_intent(intent)
@@ -349,6 +362,18 @@ def _terminal_failed_history(
                         raise legacy.StateError(
                             f"terminal failed run retains live or ambiguous pickup leases: {run_id}"
                         )
+                    if orphaned:
+                        released = lease.get("resources", [])
+                        if (
+                            sorted(item.get("resource_key") for item in released) != required_keys
+                            or any(
+                                item.get("status") != "released-or-reassigned"
+                                for item in released
+                            )
+                        ):
+                            raise legacy.StateError(
+                                f"terminal orphan pickup leases not fully released: {run_id}"
+                            )
             elif binding is not None:
                 raise legacy.StateError(
                     f"terminal failed run has unexpected pickup leases: {run_id}"
@@ -357,6 +382,17 @@ def _terminal_failed_history(
             raise legacy.StateError(f"terminal failed run has unbound pickup leases: {run_id}")
         latest = updated if latest is None else max(latest, updated)
     return observed, latest
+
+
+def _history_fields(history: list[dict[str, Any]]) -> dict[str, Any]:
+    failed = [item for item in history if item.get("run_state") != "orphaned"]
+    orphaned = [item for item in history if item.get("run_state") == "orphaned"]
+    result = {}
+    if failed:
+        result["terminal_failed_runs"] = failed
+    if orphaned:
+        result["terminal_orphaned_runs"] = orphaned
+    return result
 
 
 def _preview_from_connection(
@@ -393,8 +429,12 @@ def _preview_from_connection(
     allow_failed = bundle.get("allow_terminal_failed_runs", False)
     if type(allow_failed) is not bool:
         raise legacy.StateError("terminal failed history opt-in must be a boolean")
+    allow_orphaned = bundle.get("allow_terminal_orphaned_runs", False)
+    if type(allow_orphaned) is not bool:
+        raise legacy.StateError("terminal orphan history opt-in must be a boolean")
     history, latest_failure = _terminal_failed_history(
-        connection, task_id, allow_failed=allow_failed, check_live_leases=not replaying
+        connection, task_id, allow_failed=allow_failed,
+        allow_orphaned=allow_orphaned, check_live_leases=not replaying,
     )
     status_row = connection.execute(
         "SELECT task_sha256,plan_sha256,state,receipt_sha256 FROM task_status WHERE task_id=?",
@@ -503,8 +543,7 @@ def _preview_from_connection(
         "authority_kind": authority.get("kind"),
         "does_not_establish": list(_DOES_NOT_ESTABLISH),
     }
-    if history:
-        preview_basis["terminal_failed_runs"] = history
+    preview_basis.update(_history_fields(history))
     preview_sha256 = legacy.sha256_json(preview_basis)
     return {
         **preview_basis,
@@ -568,9 +607,10 @@ def _receipt(
         "authentications": authentications,
         "does_not_establish": list(_DOES_NOT_ESTABLISH),
     }
-    if "terminal_failed_runs" in preview:
-        receipt["no_run_proven"] = False
-        receipt["terminal_failed_runs"] = copy.deepcopy(preview["terminal_failed_runs"])
+    for key in ("terminal_failed_runs", "terminal_orphaned_runs"):
+        if key in preview:
+            receipt["no_run_proven"] = False
+            receipt[key] = copy.deepcopy(preview[key])
     receipt_sha256 = legacy.sha256_json(receipt)
     verification = {
         "schema_version": SCHEMA_VERSION,
@@ -616,8 +656,11 @@ def _validated_replay(
         "receipt_sha256": stored_sha256,
         "verification": dict(existing),
         **(
-            {"no_run_proven": False, "terminal_failed_runs": receipt["terminal_failed_runs"]}
-            if "terminal_failed_runs" in receipt
+            {"no_run_proven": False, **{
+                key: receipt[key] for key in ("terminal_failed_runs", "terminal_orphaned_runs")
+                if key in receipt
+            }}
+            if "terminal_failed_runs" in receipt or "terminal_orphaned_runs" in receipt
             else {}
         ),
         "preview_sha256": expected_preview_sha256,
@@ -714,13 +757,17 @@ def _historical_no_run_task_projections(
                 connection,
                 changed_task_id,
                 allow_failed="terminal_failed_runs" in receipt,
+                allow_orphaned="terminal_orphaned_runs" in receipt,
                 check_live_leases=False,
             )
-            if history and (
-                receipt.get("no_run_proven") is not False
-                or receipt.get("terminal_failed_runs") != history
+            receipt_history = {
+                key: receipt[key] for key in ("terminal_failed_runs", "terminal_orphaned_runs")
+                if key in receipt
+            }
+            if receipt_history != _history_fields(history) or (
+                history and receipt.get("no_run_proven") is not False
             ):
-                raise legacy.StateError("terminal failed history receipt binding mismatch")
+                raise legacy.StateError("terminal history receipt binding mismatch")
         except legacy.StateError as exc:
             raise legacy.StateError(
                 "task no-run closeout replay refuses unrelated StateStore drift"

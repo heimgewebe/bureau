@@ -10012,8 +10012,12 @@ def _close_revision_task_matches_claim_baseline(
 def _historical_orphaned_closeout_precondition_reason(
     connection: sqlite3.Connection, run_row: sqlite3.Row, *,
     allow_resumed_lifecycle: bool = False,
+    check_active_owners: bool = True,
 ) -> str | None:
-    """Check a canonical orphan; only same-run resume may accept prior resumes."""
+    """Check a canonical orphan; only same-run resume may accept prior resumes.
+
+    Receipt replay validates the historical rows, not unrelated later worker activity.
+    """
     if run_row["state"] != "orphaned":
         return "run is not orphaned"
     if run_row["error"] != ORPHANED_STALE_WORKER_ERROR:
@@ -10052,6 +10056,8 @@ def _historical_orphaned_closeout_precondition_reason(
     worker_id = run_row["worker_id"]
     if not isinstance(worker_id, str) or not worker_id:
         return "historical orphan has no worker identity"
+    if not check_active_owners:
+        return None
     active_states = tuple(sorted(legacy.ACTIVE_STATES))
     placeholders = ",".join("?" for _ in active_states)
     active_owner = connection.execute(

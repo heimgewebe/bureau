@@ -6271,7 +6271,117 @@ def test_state_store_task_ready_preview_apply_readback_and_replay(registry_facto
         mode="apply",
     )
     assert replay["idempotent_replay"] is True
+    committed = store.task_spec(published["task_id"])
+    original_bytes = promotion_receipt.read_bytes()
+    promotion_receipt.unlink()
+    recovered = operator_intake_module.promote_task_ready(
+        registry,
+        store,
+        publication_receipt_path=receipt_path,
+        promotion_receipt_path=promotion_receipt,
+        mode="apply",
+    )
+    assert recovered["idempotent_replay"] is True
+    assert promotion_receipt.read_bytes() == original_bytes
+    assert store.task_spec(published["task_id"]) == committed
 
+
+def test_state_store_ready_recovers_missing_receipt_after_cas(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, receipt_path, published = _state_store_publication_fixture(
+        registry_factory, tmp_path
+    )
+    promotion_receipt = tmp_path / "promotion-receipt.json"
+    args = {
+        "publication_receipt_path": receipt_path,
+        "promotion_receipt_path": promotion_receipt,
+        "mode": "apply",
+    }
+    write = operator_intake_module._write_create_only
+
+    def fail_receipt(path, data):
+        if path == promotion_receipt:
+            raise OSError("injected post-CAS receipt failure")
+        return write(path, data)
+
+    monkeypatch.setattr(operator_intake_module, "_write_create_only", fail_receipt)
+    with pytest.raises(operator_intake_module.OperatorIntakeError) as exc:
+        operator_intake_module.promote_task_ready(registry, store, **args)
+    assert exc.value.code == "promotion-receipt-write-ambiguous"
+    assert not promotion_receipt.exists()
+    committed = store.task_spec(published["task_id"])
+    assert committed["spec"]["state"] == "ready"
+    monkeypatch.setattr(operator_intake_module, "_write_create_only", write)
+
+    with pytest.raises(operator_intake_module.OperatorIntakeError) as exc:
+        operator_intake_module.promote_task_ready(
+            registry, store, publication_receipt_path=receipt_path, mode="preview"
+        )
+    assert exc.value.code == "promotion-state-preimage-mismatch"
+    with pytest.raises(operator_intake_module.OperatorIntakeError) as exc:
+        operator_intake_module.promote_task_ready(
+            registry, store, **{**args, "mode": "readback"}
+        )
+    assert exc.value.code == "promotion-receipt-missing"
+    assert not promotion_receipt.exists()
+
+    result = operator_intake_module.promote_task_ready(registry, store, **args)
+    assert result["status"] == "promoted"
+    assert result["idempotent_replay"] is True
+    assert result["readback_verified"] is True
+    assert result["created_at"] == committed["created_at"]
+    assert store.task_spec(published["task_id"]) == committed
+    assert promotion_receipt.is_file()
+    replay = operator_intake_module.promote_task_ready(registry, store, **args)
+    assert replay["receipt_sha256"] == result["receipt_sha256"]
+    assert store.task_spec(published["task_id"]) == committed
+
+
+@pytest.mark.parametrize("condition", ["unrelated-key", "wrong-source", "later-revision"])
+def test_state_store_ready_recovery_rejects_unbound_transition(
+    registry_factory, tmp_path, condition
+):
+    registry, store, receipt_path, published = _state_store_publication_fixture(
+        registry_factory, tmp_path
+    )
+    promotion_receipt = tmp_path / "promotion-receipt.json"
+    planned = store.task_spec(published["task_id"])
+    ready = {**planned["spec"], "state": "ready"}
+    publication = operator_intake_module._read_task_promotion_publication_receipt(receipt_path)
+    key = f"operator-intake-ready:{publication['receipt_sha256']}"
+    if condition == "unrelated-key":
+        key = "unrelated-ready-mutation"
+    source = (
+        "unrelated-source"
+        if condition == "wrong-source"
+        else "operator-intake-postmerge-readiness"
+    )
+    written = store.put_task_spec(
+        ready,
+        idempotency_key=key,
+        expected_revision=planned["revision"],
+        source=source,
+    )
+    if condition == "later-revision":
+        store.put_task_spec(
+            {**ready, "title": ready["title"] + " updated"},
+            idempotency_key="later-ready-revision",
+            expected_revision=written["revision"],
+            source="test-drift",
+        )
+    before = store.task_spec(published["task_id"])
+    with pytest.raises(operator_intake_module.OperatorIntakeError) as exc:
+        operator_intake_module.promote_task_ready(
+            registry,
+            store,
+            publication_receipt_path=receipt_path,
+            promotion_receipt_path=promotion_receipt,
+            mode="apply",
+        )
+    assert exc.value.code == "promotion-state-preimage-mismatch"
+    assert not promotion_receipt.exists()
+    assert store.task_spec(published["task_id"]) == before
 
 def test_operator_publication_commands_are_coordination_state_mutations():
     from bureau.effect_scope import classify_command_effect_scope

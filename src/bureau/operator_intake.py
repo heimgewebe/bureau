@@ -5818,6 +5818,8 @@ def _task_promotion_preflight(
     registry: Registry,
     store: StateStore,
     publication_receipt: dict[str, Any],
+    *,
+    recover_committed: bool = False,
 ) -> dict[str, Any]:
     binding = _task_promotion_binding(registry, store, publication_receipt)
     current = store.task_spec(binding["task_id"])
@@ -5829,6 +5831,31 @@ def _task_promotion_preflight(
         or current.get("spec") != binding["planned_spec"]
         or current.get("spec", {}).get("state") != "planned"
     ):
+        # A committed CAS is the primary fact. Only apply may reconstruct a
+        # lost receipt, and only for the exact still-current transition.
+        after = binding["after"]
+        if (
+            recover_committed
+            and current is not None
+            and current.get("revision") == after["revision"]
+            and current.get("parent_revision") == before["revision"]
+            and current.get("spec_sha256") == after["spec_sha256"]
+            and current.get("spec") == binding["ready_spec"]
+            and current.get("source") == "operator-intake-postmerge-readiness"
+        ):
+            key = f"operator-intake-ready:{binding['publication_receipt_sha256']}"
+            mutation = store.task_spec_mutation_receipt(key)
+            if (
+                mutation is not None
+                and mutation.get("task_id") == binding["task_id"]
+                and mutation.get("expected_revision") == before["revision"]
+                and mutation.get("resulting_revision") == after["revision"]
+                and mutation.get("requested_sha256") == after["spec_sha256"]
+                and mutation.get("created_at") == current["created_at"]
+                and mutation.get("resulting_task_spec")
+                == {k: v for k, v in current.items() if k != "updated_at"}
+            ):
+                return {**binding, "recovered_committed": True}
         raise OperatorIntakeError(
             "promotion-state-preimage-mismatch",
             "authoritative StateStore no longer matches the exact published planned revision",
@@ -5973,38 +6000,42 @@ def promote_task_ready(
             details={"path": str(receipt_path)},
         )
 
-    binding = _task_promotion_preflight(registry, store, publication_receipt)
-    try:
-        written = store.put_task_spec(
-            binding["ready_spec"],
-            idempotency_key=f"operator-intake-ready:{binding['publication_receipt_sha256']}",
-            expected_revision=binding["before"]["revision"],
-            source="operator-intake-postmerge-readiness",
-        )
-    except StateError as exc:
-        raise OperatorIntakeError(
-            "promotion-state-cas-conflict",
-            f"planned-to-ready CAS was rejected: {exc}",
-            required_readback=[f"StateStore TaskSpec {binding['task_id']}"],
-        ) from exc
+    binding = _task_promotion_preflight(
+        registry, store, publication_receipt, recover_committed=True
+    )
+    recovered = binding.get("recovered_committed", False)
     after = binding["after"]
-    if (
-        written.get("revision") != after["revision"]
-        or written.get("parent_revision") != binding["before"]["revision"]
-        or written.get("spec_sha256") != after["spec_sha256"]
-        or written.get("spec") != binding["ready_spec"]
-        or written.get("changed") is not True
-        or written.get("idempotent_replay") is not False
-    ):
-        raise OperatorIntakeError(
-            "promotion-state-write-ambiguous",
-            "StateStore write returned an unexpected promoted revision",
-            effect_started=True,
-            ambiguity=True,
-            retryable=False,
-            required_readback=[f"StateStore TaskSpec {binding['task_id']}"],
-            details={"write_result": written},
-        )
+    if not recovered:
+        try:
+            written = store.put_task_spec(
+                binding["ready_spec"],
+                idempotency_key=f"operator-intake-ready:{binding['publication_receipt_sha256']}",
+                expected_revision=binding["before"]["revision"],
+                source="operator-intake-postmerge-readiness",
+            )
+        except StateError as exc:
+            raise OperatorIntakeError(
+                "promotion-state-cas-conflict",
+                f"planned-to-ready CAS was rejected: {exc}",
+                required_readback=[f"StateStore TaskSpec {binding['task_id']}"],
+            ) from exc
+        if (
+            written.get("revision") != after["revision"]
+            or written.get("parent_revision") != binding["before"]["revision"]
+            or written.get("spec_sha256") != after["spec_sha256"]
+            or written.get("spec") != binding["ready_spec"]
+            or written.get("changed") is not True
+            or written.get("idempotent_replay") is not False
+        ):
+            raise OperatorIntakeError(
+                "promotion-state-write-ambiguous",
+                "StateStore write returned an unexpected promoted revision",
+                effect_started=True,
+                ambiguity=True,
+                retryable=False,
+                required_readback=[f"StateStore TaskSpec {binding['task_id']}"],
+                details={"write_result": written},
+            )
     current = store.task_spec(binding["task_id"])
     if (
         current is None
@@ -6033,7 +6064,7 @@ def promote_task_ready(
         "after": binding["after"],
         "queue_mutated": False,
         "effect_started": True,
-        "created_at": legacy.utc_now(),
+        "created_at": current["created_at"],
         "does_not_establish": ["queue_membership", "claim", "dispatch", "task_completion"],
     }
     unsigned = {key: item for key, item in value.items() if key != "receipt_sha256"}
@@ -6057,7 +6088,7 @@ def promote_task_ready(
         ) from exc
     return {
         **value,
-        "idempotent_replay": False,
+        "idempotent_replay": recovered,
         "readback_verified": True,
         "receipt_path": str(receipt_path),
     }

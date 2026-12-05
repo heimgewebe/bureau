@@ -5843,7 +5843,166 @@ def test_prepare_intent_is_hash_bound_without_manual_approval(tmp_path: Path) ->
             remote_url="file:///tmp/bureau.git",
             now=NOW,
         )
-    assert missing_authority.value.code == "runtime-authority-binding-missing"
+    assert missing_authority.value.code == "runtime-reserved-executor-scope-invalid"
+
+
+def prepare_routine_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], Path, dict[str, Any], Path]:
+    observed, manifest = candidate(tmp_path)
+    root = tmp_path.resolve()
+
+    def paths(commit: str) -> dict[str, Path]:
+        return {
+            "state_root": root / "state",
+            "prefix": root / "prefix",
+            "bin_dir": root / "bin",
+            "libexec_dir": root / "libexec",
+            "user_unit_dir": root / "systemd/user",
+            "runtime_user_unit_dir": refresh.default_runtime_user_unit_dir(),
+            "workspace": root / "state/workspaces" / commit,
+        }
+
+    monkeypatch.setattr(refresh, "_reserved_executor_paths", paths)
+    monkeypatch.setattr(
+        refresh, "_default_read_only_authority_store",
+        lambda: pytest.fail("routine refresh must not read the Bureau StateStore"),
+    )
+    monkeypatch.setattr(
+        refresh, "_bound_authority_store",
+        lambda *_: pytest.fail("routine refresh must not bind the Bureau StateStore"),
+    )
+    kwargs = paths(observed["main_commit"])
+    kwargs.pop("workspace")
+    intent, path = refresh.prepare_intent(
+        candidate=observed, remote_url=refresh.DEFAULT_REMOTE_URL, now=NOW,
+        manifest_path=manifest, **kwargs,
+    )
+    return observed, manifest, intent, path
+
+
+def test_routine_intent_requires_canonical_scope_and_no_task_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, intent, path = prepare_routine_intent(tmp_path, monkeypatch)
+    assert intent["authority_mode"] == "reserved_executor"
+    assert not {"approval_task_id", "authority_task_spec", "authority_state_store"} & intent.keys()
+    assert refresh.validate_runtime_refresh_intent(path, now=NOW) == intent
+    for changes in (
+        {"required_checks": []},
+        {"required_resource_keys": intent["required_resource_keys"][:-1]},
+        {"repository": "other/repo"},
+        {"remote_url": "file:///tmp/other"},
+        {"prefix": str(tmp_path / "other")},
+        {"approval_task_id": "untrusted"},
+        {"authority_mode": "unknown"},
+    ):
+        changed = refresh.bind_digest({**intent, **changes}, "intent_sha256")
+        changed_path = tmp_path / "changed.json"
+        changed_path.write_bytes(refresh.canonical_bytes(changed))
+        with pytest.raises(refresh.RuntimeRefreshError):
+            refresh.validate_runtime_refresh_intent(changed_path, now=NOW)
+
+
+def test_routine_validate_intent_cli_checks_manifest_scope_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    _, manifest, intent, path = prepare_routine_intent(tmp_path, monkeypatch)
+    monkeypatch.setattr(refresh, "utc_now", lambda: NOW)
+    args = ["--manifest", str(manifest), "validate-intent", "--intent", str(path)]
+    assert refresh.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == intent
+    changed = refresh.bind_digest({**intent, "required_checks": []}, "intent_sha256")
+    changed_path = tmp_path / "noncanonical.json"
+    changed_path.write_bytes(refresh.canonical_bytes(changed))
+    assert refresh.main([*args[:-1], str(changed_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == (
+        "runtime-reserved-executor-scope-invalid"
+    )
+    assert refresh.main(["--manifest", str(tmp_path / "foreign"), *args[2:]]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == (
+        "runtime-reserved-executor-scope-invalid"
+    )
+
+
+@pytest.mark.parametrize(
+    "mismatch", [None, "intent", "owner", "task", "unit", "no_executor", "generic_task"]
+)
+def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str | None,
+) -> None:
+    observed, manifest, intent, path = prepare_routine_intent(tmp_path, monkeypatch)
+    task_id = "a" * 24
+    unit = f"grabowski-task-{task_id}-a1.service"
+    owner = f"runtime-refresh:{intent['intent_sha256'][:16]}"
+    monkeypatch.setattr(
+        refresh, "_current_systemd_execution_identity",
+        lambda: (None, None) if mismatch == "no_executor" else (unit, "d" * 32),
+    )
+    metadata = {
+        "executor_unit": unit if mismatch != "unit" else "grabowski-task-other-a1.service",
+        "intent_sha256": intent["intent_sha256"] if mismatch != "intent" else "b" * 64,
+    }
+    if mismatch == "generic_task":
+        # A generic task cannot mint the reserved server-owned executor_unit.
+        metadata.pop("executor_unit")
+    binding, resource_db = lease_for(
+        tmp_path / "leases", intent, owner_id=owner, metadata=metadata,
+    )
+    monkeypatch.setattr(refresh, "DEFAULT_GRABOWSKI_RESOURCE_DB", resource_db)
+    binding["task_id"] = task_id if mismatch != "task" else "b" * 24
+    if mismatch == "owner":
+        binding["owner_id"] = "foreign"
+    effects = []
+
+    def source_preparer(**kwargs: Any) -> dict[str, Any]:
+        kwargs["workspace"].mkdir(parents=True)
+        return {"head": MAIN}
+
+    def installer(**kwargs: Any) -> dict[str, Any]:
+        effects.append(kwargs["source"])
+        assert refresh.validate_runtime_install_authority(
+            path,
+            expected_source_commit=intent["main_commit"],
+            prefix=Path(intent["prefix"]), bin_dir=Path(intent["bin_dir"]),
+            user_unit_dir=Path(intent["user_unit_dir"]), libexec_dir=Path(intent["libexec_dir"]),
+            runtime_user_unit_dir=Path(intent["runtime_user_unit_dir"]), now=NOW,
+        ) == intent
+        return {"manifest_sha256": "a" * 64}
+
+    arguments = dict(
+        intent_path=path, lease_binding=binding, manifest_path=manifest,
+        state_root=Path(intent["state_root"]), resource_db=resource_db, now=NOW,
+        observer=lambda **_: observed, source_preparer=source_preparer, installer=installer,
+        readback=lambda **_: {"source_commit": MAIN, "check_valid": True},
+    )
+    if mismatch:
+        with pytest.raises(refresh.RuntimeRefreshError):
+            refresh.apply_runtime_refresh(**arguments)
+        assert not effects
+        assert not (Path(intent["state_root"]) / "attempts" / intent["target_sha256"]).exists()
+        return
+    result = refresh.apply_runtime_refresh(**arguments)
+    assert result["status"] == "deployed"
+    assert "authority_task_spec" not in result
+    assert len(effects) == 1
+    assert refresh.apply_runtime_refresh(**arguments)["reused"] is True
+    assert len(effects) == 1
+    started_path = (
+        Path(intent["state_root"]) / "attempts" / intent["target_sha256"] / "started.json"
+    )
+    started = refresh.read_json(started_path)
+    started.pop("execution_context_preflight")
+    started_path.write_bytes(refresh.canonical_bytes(refresh.bind_digest(started, "start_sha256")))
+    with pytest.raises(refresh.RuntimeRefreshError) as missing:
+        refresh.validate_runtime_install_authority(
+            path, expected_source_commit=intent["main_commit"],
+            prefix=Path(intent["prefix"]), bin_dir=Path(intent["bin_dir"]),
+            user_unit_dir=Path(intent["user_unit_dir"]), libexec_dir=Path(intent["libexec_dir"]),
+            runtime_user_unit_dir=Path(intent["runtime_user_unit_dir"]), now=NOW,
+        )
+    assert missing.value.code == "runtime-install-executor-binding-missing"
+
 
 def test_scheduler_resource_keys_lease_exact_persistent_and_runtime_wants_links() -> None:
     user_unit_dir = Path("/test/home/.config/systemd/user")

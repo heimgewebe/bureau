@@ -415,13 +415,19 @@ def test_policy_requires_real_floor_and_hysteresis() -> None:
         SupplyPolicy(floor=0, refill_target=20)
 
 
-def test_default_supply_never_manufactures_tasks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mutation_authority", [False, True])
+def test_default_supply_never_manufactures_tasks(
+    tmp_path: Path, mutation_authority: bool,
+) -> None:
     result = report(
-        tmp_path, [], policy=DEFAULT_SUPPLY_POLICY, mutation_authority=True
+        tmp_path, [], policy=DEFAULT_SUPPLY_POLICY, mutation_authority=mutation_authority,
+        feasibility_required=True,
     )
     assert result["metrics"]["floor"] == 0
     assert result["metrics"]["shortage_to_target"] == 0
     assert result["status"] == "satisfied"
+    assert result["blockers"] == []
+    assert result["feasibility"]["catalog_capability_blockers"] == {}
     assert result["proposals"] == []
     assert result["publication_plan"]["status"] == "preview-only"
     assert result["publication_plan"]["actions"] == []

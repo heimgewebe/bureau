@@ -175,6 +175,36 @@ def test_frontier_cycle_writes_report_and_terminal_receipt(tmp_path: Path) -> No
     assert (state_root / "latest-report.json").is_file()
 
 
+@pytest.mark.parametrize("write_state", [False, True])
+def test_frontier_cli_without_supply_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    write_state: bool,
+) -> None:
+    monkeypatch.delenv("BUREAU_TASK_SUPPLY_REPORT", raising=False)
+    source_path = tmp_path / "source-state.json"
+    source_path.write_text(json.dumps(source_state()), encoding="utf-8")
+    args = [
+        "--source-state", str(source_path),
+        "--registry-root", str(make_registry(tmp_path / "registry-root")),
+        "--scanner-latest", str(tmp_path / "scanner.json"),
+        "--closure-plan", str(tmp_path / "closure.json"),
+        "--closure-lanes", str(tmp_path / "lanes.json"),
+        "--state-root", str(tmp_path / "frontier"),
+        "--json",
+    ]
+    if write_state:
+        args.append("--write-state")
+    assert agent_frontier.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    if write_state:
+        assert payload["receipt"]["degraded"] is False
+        payload = json.loads(Path(payload["report_path"]).read_text())
+    assert "task_supply" not in payload["scanner_summary"]
+    assert not any(
+        item["kind"].startswith("claimable_task_supply") for item in payload["bottlenecks"]
+    )
+
+
 def test_frontier_selects_unbound_closure_lanes(tmp_path: Path) -> None:
     lanes_path = tmp_path / "lanes.json"
     lanes_path.write_text(

@@ -7,7 +7,12 @@ maintain a numerical task inventory. An empty frontier is a valid result. The le
 positive-floor preview and publication contract is retained only for explicit historical
 compatibility and bounded analysis; it is not a routine scheduling instruction. The
 installed timer is not needed for operation and its compatibility service has no mutation
-authority. Agent frontier consumes a supply report only when explicitly configured.
+authority. Runtime refresh preserves already enabled timers, including links created by
+older refreshes: historical automatic enablement and subsequent intentional enablement
+cannot reliably be distinguished from the current unit state. This is compatibility, not
+an instruction to enable the timer. Operators can disable it with native user-systemd;
+refresh preserves disabled intent and does not enable an absent timer. Agent frontier
+consumes a supply report only when explicitly configured.
 Do not enable a positive floor merely because existing work is blocked or complete.
 Existing valid tasks and reservations are unaffected by this policy change.
 

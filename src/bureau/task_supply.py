@@ -850,7 +850,10 @@ def build_supply_report(
     fallback_count = len(classification["fallback_claimable"])
     total_claimable = normal_count + fallback_count
     resources = dict(resource_definitions or {})
-    catalog = FALLBACK_CATALOG if feasibility_required else _BASE_FALLBACK_CATALOG
+    catalog = (
+        (FALLBACK_CATALOG if feasibility_required else _BASE_FALLBACK_CATALOG)
+        if policy.floor > 0 else ()
+    )
     if feasibility_required and resources:
         joint_task_ids, joint_claim_sets, joint_excluded = _jointly_packable_claimable(
             classification, documents, resources
@@ -888,9 +891,11 @@ def build_supply_report(
     if not runtime_healthy:
         global_blockers.append("required-runtime-unhealthy")
     if feasibility_required:
-        if not isinstance(worker_profile, Mapping) or worker_profile.get("bound") is not True:
+        if policy.floor > 0 and (
+            not isinstance(worker_profile, Mapping) or worker_profile.get("bound") is not True
+        ):
             global_blockers.append("worker-capability-profile-unbound")
-        if not resources:
+        if not resources and (policy.floor > 0 or total_claimable > 0):
             global_blockers.append("resource-conflict-model-unbound")
     category_blocks = catalog_blockers or {}
     fallback_repositories = {

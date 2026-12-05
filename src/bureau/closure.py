@@ -1396,8 +1396,7 @@ def select_lanes_for_plan_with_evidence(
         # Clean historical advice even beyond this cycle's WIP window.
         if lane.get("next_action") == LEGACY_UNBOUND_NEXT_ACTION:
             lane["next_action"] = (
-                lane.get("source_candidate", {}).get("next_best_action")
-                or "resume existing technical lane; coordinate in Bureau only if needed"
+                "resume existing technical lane; coordinate in Bureau only if needed"
             )
         blockers = [
             item for item in lane.get("selection_blockers", [])

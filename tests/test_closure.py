@@ -717,6 +717,7 @@ def test_legacy_binding_advice_cleared_even_outside_selection_window() -> None:
     selected = lane("first", "merge_candidate", "BUR-2026-001-T999")
     unbound = lane("later", "planned", None)
     unbound["next_action"] = "bind to canonical Bureau task before dispatch"
+    unbound["source_candidate"] = {"next_best_action": "bind branch to canonical task or create planned closure task"}
     unbound["selection_blockers"] = ["missing_canonical_bureau_task_id", "manual_prerequisite"]
     result = select_lanes_for_plan_with_evidence([selected, unbound], {"max_selected_lanes": 1})
     assert result["selected_lanes"] == [selected]

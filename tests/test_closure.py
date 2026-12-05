@@ -20,8 +20,6 @@ from bureau.closure import (
     validate_brief,
 )
 
-UNBOUND_ACTION = "bind to canonical Bureau task before dispatch"
-
 
 def git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, text=True, capture_output=True)
@@ -108,7 +106,8 @@ def test_run_rejects_unbound_lane_and_records_evidence(tmp_path: Path, monkeypat
     assert rejected["state"] == "planned"
     assert rejected["reason"] == "missing_canonical_bureau_task_id"
     lanes = json.loads((tmp_path / "closure/lanes.json").read_text(encoding="utf-8"))
-    assert lanes["lanes"][0]["next_action"] == UNBOUND_ACTION
+    assert "existing technical lane" in lanes["lanes"][0]["next_action"]
+    assert not lanes["lanes"][0].get("selection_blockers")
 
 
 def run_binding(task_id: str, worktree: Path, *, eligible: bool = True) -> dict[str, object]:
@@ -680,7 +679,7 @@ def test_rebinding_clears_derived_unbound_blocker(tmp_path, monkeypatch) -> None
     first = run_closure_cycle(state_root=state)
     assert first["selected_lane_count"] == 0
     before = json.loads((state / "lanes.json").read_text())
-    assert explicit_blockers(before["lanes"][0]) == ["missing_canonical_bureau_task_id"]
+    assert explicit_blockers(before["lanes"][0]) == []
     projection = (
         {task_id: "ready"},
         {(str(worktree), "feat/example"): [run_binding(task_id, worktree)]},
@@ -702,7 +701,7 @@ def test_recomputed_unbound_diagnostic_preserves_other_blockers() -> None:
     assert explicit_blockers(item) == ["manual_prerequisite"]
     item["task_id"] = None
     assert select_lanes_for_plan_with_evidence([item])["selected_lanes"] == []
-    assert explicit_blockers(item) == ["manual_prerequisite", "missing_canonical_bureau_task_id"]
+    assert explicit_blockers(item) == ["manual_prerequisite"]
 
 
 def test_selection_rejects_grabowski_task_id_for_ci_failed_lane() -> None:
@@ -711,7 +710,22 @@ def test_selection_rejects_grabowski_task_id_for_ci_failed_lane() -> None:
     assert selection["selected_lanes"] == []
     assert selection["unbound_selected_rejected_count"] == 1
     assert selection["rejected_unbound_lanes"][0]["task_id"] == "a4d2e0bc80f749ebb4482961"
-    assert values[0]["next_action"] == UNBOUND_ACTION
+    assert not values[0].get("selection_blockers")
+    assert "next_action" not in values[0]
+
+
+def test_legacy_binding_advice_cleared_even_outside_selection_window() -> None:
+    selected = lane("first", "merge_candidate", "BUR-2026-001-T999")
+    unbound = lane("later", "planned", None)
+    unbound["next_action"] = "bind to canonical Bureau task before dispatch"
+    unbound["source_candidate"] = {
+        "next_best_action": "bind branch to canonical task or create planned closure task"
+    }
+    unbound["selection_blockers"] = ["missing_canonical_bureau_task_id", "manual_prerequisite"]
+    result = select_lanes_for_plan_with_evidence([selected, unbound], {"max_selected_lanes": 1})
+    assert result["selected_lanes"] == [selected]
+    assert unbound["selection_blockers"] == ["manual_prerequisite"]
+    assert "existing technical lane" in unbound["next_action"]
 
 
 def test_selection_selects_bound_planned_lane() -> None:

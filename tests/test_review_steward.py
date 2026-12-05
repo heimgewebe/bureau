@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from bureau.closure import atomic_json, brief_for_lane
-from bureau.review_steward import classify_lane, receipt_summary
+from bureau.review_steward import classify_lane, receipt_summary, selected_lane_ids
 
 
 def lane(**overrides: Any) -> dict[str, Any]:
@@ -90,6 +90,13 @@ def test_blocks_unbound_lane_without_grabowski_brief() -> None:
     assert result["state"] == "blocked"
     assert "missing_canonical_bureau_task_id" in result["blockers"]
     assert "missing_grabowski_brief" in result["blockers"]
+
+
+def test_empty_plan_does_not_dispatch_observed_lanes() -> None:
+    observed = [lane(task_id=None), lane(lane_id="bound")]
+    assert selected_lane_ids({"selected_lanes": []}, observed) == []
+    assert selected_lane_ids({}, observed) == []
+    assert selected_lane_ids({"selected_lanes": [{"lane_id": "bound"}]}, observed) == ["bound"]
 
 
 def test_check_failure_state() -> None:

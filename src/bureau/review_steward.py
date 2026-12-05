@@ -202,16 +202,9 @@ def selected_lane_ids(plan: dict[str, Any], lanes: list[dict[str, Any]]) -> list
     selected = plan.get("selected_lanes") if isinstance(plan, dict) else None
     ids = [lane.get("lane_id") for lane in selected or [] if isinstance(lane, dict)]
     ids = [item for item in ids if isinstance(item, str)]
-    if ids:
-        return ids
-    fallback = []
-    for lane in lanes:
-        state = str(lane.get("state"))
-        if state not in TERMINAL_STATES and state != "paused":
-            lane_id = lane.get("lane_id")
-            if isinstance(lane_id, str):
-                fallback.append(lane_id)
-    return fallback
+    # An empty selection is intentional; never turn observed technical lanes
+    # into Bureau-managed review work merely because the plan is empty.
+    return ids
 
 
 

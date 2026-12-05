@@ -6277,7 +6277,7 @@ def test_scheduler_readback_distinguishes_replaceable_and_unsafe_fragments(
     assert unsafe.value.code == "scheduler-readback-fragment-unsafe"
 
 
-def test_release_task_supply_absent_live_is_converged_enabled_and_waiting(
+def test_release_task_supply_absent_live_stays_disabled_and_inactive(
     tmp_path: Path,
 ) -> None:
     release, release_id, source_commit = scheduler_release(tmp_path)
@@ -6306,16 +6306,15 @@ def test_release_task_supply_absent_live_is_converged_enabled_and_waiting(
     )
 
     assert ("daemon-reload",) in systemd.commands
-    assert (
-        "start",
-        "bureau-task-supply.timer",
-    ) in systemd.commands
+    assert ("start", "bureau-task-supply.timer") not in systemd.commands
+    assert not (unit_root / "timers.target.wants/bureau-task-supply.timer").is_symlink()
+    assert result["prior_timer_intent"]["bureau-task-supply"] == "absent"
     task_timer = result["timers"]["bureau-task-supply"]
     assert task_timer == {
         "LoadState": "loaded",
-        "UnitFileState": "enabled",
-        "ActiveState": "active",
-        "SubState": "waiting",
+        "UnitFileState": "disabled",
+        "ActiveState": "inactive",
+        "SubState": "dead",
         "FragmentPath": str(unit_root / "bureau-task-supply.timer"),
     }
     assert result["services"]["bureau-task-supply"]["Result"] == "success"
@@ -6348,6 +6347,55 @@ def test_release_task_supply_absent_live_is_converged_enabled_and_waiting(
             command_runner=systemd,
         )
     assert drift.value.code == "scheduler-readback-fragment-mismatch"
+
+
+@pytest.mark.parametrize("intent", ["enabled", "enabled-runtime"])
+def test_explicit_supply_enablement_is_preserved(
+    tmp_path: Path, intent: str,
+) -> None:
+    release, release_id, source_commit = scheduler_release(tmp_path)
+    unit_root = tmp_path / "systemd/user"
+    unit_root.mkdir(parents=True)
+    libexec_root = tmp_path / "libexec"
+    libexec_root.mkdir()
+    (unit_root / "bureau-task-supply.timer").write_text("[Timer]\n", encoding="utf-8")
+    systemd = FakeUserSystemd(
+        unit_root, timer_states={"bureau-task-supply": (intent, "inactive")}
+    )
+    result = refresh.converge_user_scheduler(
+        source_commit=source_commit,
+        release_id=release_id,
+        release=release,
+        user_unit_dir=unit_root,
+        libexec_dir=libexec_root,
+        runtime_user_unit_dir=systemd.runtime_unit_root,
+        rollback_directory=tmp_path / "rollback",
+        manifest_path=tmp_path / "candidate-manifest.json",
+        command_runner=systemd,
+        validation_runner=successful_systemd_analyze,
+        cycle_validator=successful_cycle_validation,
+    )
+    assert result["timers"]["bureau-task-supply"]["UnitFileState"] == intent
+    assert result["timers"]["bureau-task-supply"]["ActiveState"] == "active"
+    assert (unit_root / "timers.target.wants/bureau-task-supply.timer").is_symlink() == (
+        intent == "enabled"
+    )
+    assert refresh.readback_user_scheduler(
+        result, expected_commit=source_commit, command_runner=systemd
+    )["timers"] == result["timers"]
+
+    # Historical receipts explicitly recorded the previous persistent promotion.
+    if intent == "enabled":
+        historical = {
+            **result,
+            "prior_timer_intent": {
+                **result["prior_timer_intent"],
+                "bureau-task-supply": "absent",
+            },
+        }
+        assert refresh.readback_user_scheduler(
+            historical, expected_commit=source_commit, command_runner=systemd
+        )["timers"] == result["timers"]
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,5 @@
 [Unit]
-Description=Bureau bounded StateStore task-supply refill
+Description=Bureau optional claimability observation (no task creation)
 Documentation=https://github.com/heimgewebe/bureau
 ConditionPathExists=%h/.local/share/bureau/deployment-manifest.json
 After=bureau-closure-planner.service
@@ -7,7 +7,7 @@ After=bureau-closure-planner.service
 [Service]
 Type=oneshot
 SuccessExitStatus=3
-ExecStart=%h/.local/bin/bureau task-supply-run --capability bureau --capability grabowski --capability python --capability repository --capability testing --controller-capability operator-approval --mutation-authority --publish
+ExecStart=%h/.local/bin/bureau task-supply-run --capability bureau --capability grabowski --capability python --capability repository --capability testing --floor 0 --refill-target 0
 TimeoutStartSec=3min
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
@@ -17,7 +17,7 @@ ProtectSystem=strict
 ProtectHome=read-only
 StateDirectory=bureau-task-supply
 StateDirectoryMode=0700
-ReadWritePaths=%h/.local/state/bureau-task-supply %h/.local/state/bureau
+ReadWritePaths=%h/.local/state/bureau-task-supply
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

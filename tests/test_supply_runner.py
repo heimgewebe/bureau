@@ -31,6 +31,7 @@ from bureau.task_supply import (
 )
 from bureau.v2 import Registry, StateStore
 
+LEGACY_REFILL_POLICY = SupplyPolicy(floor=12, refill_target=20)
 HEAD = "d" * 40
 NOW = "2026-08-05T06:00:00Z"
 LATER_SAME_BUCKET = "2026-08-05T18:00:00Z"
@@ -263,7 +264,7 @@ def cycle(
         capabilities=CAPABILITIES,
         state_root=tmp_path / "supply-state",
         state_store_root=tmp_path / "bureau-state",
-        policy=policy or SupplyPolicy(),
+        policy=policy or LEGACY_REFILL_POLICY,
         approval_available=approval_available,
         mutation_authority=mutation_authority,
         publish=publish,
@@ -292,7 +293,7 @@ def test_selected_but_unbound_candidates_fail_closed_without_worker_profile(
     assert summary["metrics"]["normal_claimable_count"] == 0
     assert summary["metrics"]["total_claimable_count"] == 0
     assert summary["metrics"]["joint_claimable_count"] == 0
-    assert summary["metrics"]["shortage_to_target"] == SupplyPolicy().refill_target
+    assert summary["metrics"]["shortage_to_target"] == LEGACY_REFILL_POLICY.refill_target
     assert summary["status"] == "blocked"
     assert "worker-capability-profile-unbound" in summary["blockers"]
     persisted = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
@@ -360,7 +361,7 @@ def test_written_report_is_consumable_by_the_agent_frontier(tmp_path: Path) -> N
     assert consumed.get("invalid") is not True
     assert consumed["report_sha256"] == summary["report_sha256"]
     assert consumed["metrics"]["total_claimable_count"] == 0
-    assert consumed["metrics"]["floor"] == SupplyPolicy().floor
+    assert consumed["metrics"]["floor"] == LEGACY_REFILL_POLICY.floor
 
 
 def canonical_runtime_identity(root: Path, *, head: str = HEAD) -> dict[str, object]:
@@ -458,13 +459,16 @@ def test_runtime_bound_state_store_keeps_source_checkout_fail_closed() -> None:
     ) == (None, None)
 
 
-def test_runner_report_path_matches_the_agent_frontier_default(
+def test_frontier_supply_report_is_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("BUREAU_TASK_SUPPLY_STATE_ROOT", raising=False)
     monkeypatch.delenv("BUREAU_TASK_SUPPLY_REPORT", raising=False)
 
-    assert report_path(default_state_root()) == default_task_supply_report()
+    assert default_task_supply_report() is None
+    path = report_path(default_state_root())
+    monkeypatch.setenv("BUREAU_TASK_SUPPLY_REPORT", str(path))
+    assert default_task_supply_report() == path
 
 
 def test_snapshot_is_revision_bound_and_readable_by_the_preview_contract(tmp_path: Path) -> None:
@@ -489,6 +493,7 @@ def test_runner_uses_catalog_typed_acceptance_without_injected_mapping(
         registry_root=root,
         capabilities=CAPABILITIES,
         state_root=tmp_path / "supply-state",
+        policy=LEGACY_REFILL_POLICY,
         mutation_authority=True,
         publish=False,
         generated_at=NOW,
@@ -530,7 +535,10 @@ def test_manifest_bound_registry_head_refreshes_snapshot_without_git(tmp_path: P
     assert summary["publication"]["attempted"] is False
 
 
-def test_manifest_bound_registry_head_can_publish_state_store_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mutation_authority", [False, True])
+def test_default_supply_never_publishes_to_state_store(
+    tmp_path: Path, mutation_authority: bool,
+) -> None:
     root = registry_copy(tmp_path)
     queue_before = (root / "registry/queue.json").read_bytes()
     summary = run_supply_cycle(
@@ -538,13 +546,18 @@ def test_manifest_bound_registry_head_can_publish_state_store_only(tmp_path: Pat
         capabilities=CAPABILITIES,
         state_root=tmp_path / "supply-state",
         state_store_root=tmp_path / "bureau-state",
-        mutation_authority=True,
+        mutation_authority=mutation_authority,
         publish=True,
         generated_at=NOW,
         registry_head=HEAD,
         observer=observer_for([unbound_candidate(index) for index in range(8)]),
     )
-    assert summary["publication"]["status"] in {"published", "preview-only"}
+    assert summary["status"] == "satisfied"
+    assert summary["blockers"] == []
+    assert summary["publication"]["status"] == "preview-only"
+    assert summary["publication"]["attempted"] is False
+    assert summary["publication"]["created_task_ids"] == []
+    assert not (tmp_path / "bureau-state").exists()
     assert (root / "registry/queue.json").read_bytes() == queue_before
 
 
@@ -681,7 +694,7 @@ def test_bound_jointly_feasible_frontier_publishes_only_compatible_refill(
     assert summary["metrics"]["joint_claimable_count"] == 7
     assert summary["status"] == "refill-proposed"
     assert summary["publication"]["status"] == "published"
-    assert len(summary["publication"]["created_task_ids"]) == SupplyPolicy().max_new_per_cycle
+    assert len(summary["publication"]["created_task_ids"]) == LEGACY_REFILL_POLICY.max_new_per_cycle
     persisted = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
     assert persisted["feasibility"]["worker_profile"]["bound"] is True
     assert persisted["metrics"]["joint_claimable_count"] == 7
@@ -720,9 +733,9 @@ def test_normal_jointly_claimable_work_is_not_displaced_by_fallbacks(
     )
 
     assert summary["status"] == "satisfied"
-    assert summary["metrics"]["normal_claimable_count"] == SupplyPolicy().floor
-    assert summary["metrics"]["total_claimable_count"] == SupplyPolicy().floor
-    assert summary["metrics"]["joint_claimable_count"] == SupplyPolicy().floor
+    assert summary["metrics"]["normal_claimable_count"] == LEGACY_REFILL_POLICY.floor
+    assert summary["metrics"]["total_claimable_count"] == LEGACY_REFILL_POLICY.floor
+    assert summary["metrics"]["joint_claimable_count"] == LEGACY_REFILL_POLICY.floor
     assert summary["metrics"]["proposal_count"] == 0
     assert summary["metrics"]["shortage_to_target"] == 0
     assert summary["publication"]["attempted"] is False

@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep Bureau claimable task supply above its configured floor
+Description=Bureau optional claimability observation (legacy timer)
 
 [Timer]
 OnCalendar=*-*-* *:00/5:30

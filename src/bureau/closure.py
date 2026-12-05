@@ -711,7 +711,10 @@ def inventory_existing_work(
                 finishability = 0.95
             else:
                 state = "planned"
-                next_action = "inspect branch and continue in its existing technical lane; coordinate in Bureau only if needed"
+                next_action = (
+                    "inspect branch and continue in its existing technical lane; "
+                    "coordinate in Bureau only if needed"
+                )
                 finishability = 0.55
             candidate = {
                 "kind": "branch",

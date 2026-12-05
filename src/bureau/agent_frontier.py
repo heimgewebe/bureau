@@ -640,7 +640,9 @@ def score_closure_lane(lane: dict[str, Any], focus_repositories: tuple[str, ...]
         "finishability": finishability,
         "next_action": lane.get("next_action"),
         "reasons": reasons,
-        "recommended_action": "continue existing technical work; bind to a Bureau task only for durable coordination",
+        "recommended_action": (
+            "continue existing technical work; bind to a Bureau task only for durable coordination"
+        ),
         "suggested_worker_profile": suggested_worker_profile(
             repo_name, branch, "closure-lane", state
         ),

@@ -264,7 +264,8 @@ def test_frontier_selects_unbound_closure_lanes(tmp_path: Path) -> None:
     assert report["metrics"]["eligible_binding_candidate_count"] == 2
     assert report["metrics"]["selected_binding_candidate_count"] == 2
     assert report["closure_binding_frontier"][0]["lane_id"] == "lane-grabowski-active"
-    assert "only for durable coordination" in report["closure_binding_frontier"][0]["recommended_action"]
+    advice = report["closure_binding_frontier"][0]["recommended_action"]
+    assert "only for durable coordination" in advice
     rejected = {
         item["lane_id"]: item["rejected_reason"]
         for item in report["closure_binding_rejected_sample"]

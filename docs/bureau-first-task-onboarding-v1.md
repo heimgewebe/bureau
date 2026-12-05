@@ -2,10 +2,11 @@
 
 ## Problem
 
-Normal operator-intake publication is intentionally self-hosted: an existing authoritative
-TaskSpec identifies the publishing task and owns the exact StateStore-path lease used for the
-write. That rule becomes circular when an already cataloged repository has no authoritative
-TaskSpec yet. Its first task cannot already exist in order to authorize its own creation.
+Historically, ordinary operator-intake publication required an existing authoritative TaskSpec
+as a publishing identity. That created a circular dependency for an already cataloged repository
+without any authoritative TaskSpec. The native target-bound path no longer requires a separate
+publisher. The existing first-task review and claim boundary is selected automatically and
+remains in force.
 
 The onboarding contract closes only that bootstrap gap. It is not a general publication
 bypass.
@@ -40,11 +41,11 @@ TaskSpec state or claims whose resources cannot be resolved fail closed.
 
 ## Operator-intake integration
 
-Use the existing `task_propose` / `operator-task-propose` interface with
-`publishing_task_id` equal to the proposed task's `id`. Onboarding is selected only if that
-publisher is absent from StateStore. The current candidate's exact `repo` identifies the target
-Registry repository. An unrelated absent publisher still fails with `publishing-task-unknown`.
-An existing publisher continues through the ordinary publication path.
+Use the existing `task_propose` / `operator-task-propose` interface without a separate
+`publishing_task_id`. The current candidate's exact `repo` identifies the target Registry
+repository; the server selects the reviewed onboarding contract when it is a genuinely first
+repository task. Subsequent new tasks use the target id as an ordinary publication lease label.
+Explicit legacy callers retain their existing contract during migration.
 
 The immutable proposal includes `first_task_onboarding`, a null `publishing_task_sha256`, and
 a `register` TaskSpec binding with a null StateStore preimage. The proposal digest covers the
@@ -75,7 +76,7 @@ not create ordinary publisher authority. The authority comes from the reviewed o
 proposal plus the create-only checks above.
 
 After the first TaskSpec is created, this exception is no longer available for that repository.
-Subsequent TaskSpecs use the ordinary publisher-task path.
+Subsequent TaskSpecs use the ordinary target-bound publication path.
 
 The required resource key is exactly `path:<resolved live StateStore root>`. The live row must
 belong to the requested owner, have at least the existing 60-second remaining lease margin,
@@ -90,7 +91,7 @@ first_task_onboarding_sha256: <canonical SHA-256 of proposal.first_task_onboardi
 ```
 
 Callers must use the onboarding preview's `required_lease_metadata` when acquiring the lease.
-Ordinary publication retains its existing three metadata fields. No lease is acquired by the
+Ordinary publication retains its existing proposal-bound authority metadata. No lease is acquired by the
 policy validator, review or preview, and onboarding does not grant repository execution leases.
 
 ## Replay and recovery

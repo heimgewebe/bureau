@@ -402,7 +402,10 @@ def parser() -> argparse.ArgumentParser:
     task_propose_selector.add_argument("--candidate-id")
     task_propose_selector.add_argument("--event-id", type=int)
     task_propose_parser.add_argument("--task-json", required=True)
-    task_propose_parser.add_argument("--publishing-task-id", required=True)
+    task_propose_parser.add_argument(
+        "--publishing-task-id",
+        help="Legacy publisher selector; omit to bind publication to the target TaskSpec.",
+    )
     task_propose_parser.add_argument("--write-plan", required=True)
     task_propose_parser.add_argument("--unresolved-field", action="append", default=[])
     task_propose_parser.add_argument("--placeholder-justification")

@@ -226,7 +226,10 @@ def _legacy_registry_proposal(plan_path: Path) -> dict:
     return plan
 
 
-def _proposal(registry: Registry, store: StateStore, tmp_path: Path) -> Path:
+def _proposal(
+    registry: Registry, store: StateStore, tmp_path: Path, *,
+    publishing_task_id: str | None = "BUR-TEST-001-T001",
+) -> Path:
     store.import_registry_task_specs(registry)
     recorded = _record(registry, store)
     path = tmp_path / "proposal.json"
@@ -235,7 +238,7 @@ def _proposal(registry: Registry, store: StateStore, tmp_path: Path) -> Path:
         store,
         candidate_id=recorded["candidate_id"],
         task_json=_task(registry.root),
-        publishing_task_id="BUR-TEST-001-T001",
+        publishing_task_id=publishing_task_id,
         path=path,
     )
     return path
@@ -249,6 +252,7 @@ def _revision_proposal(
     task_id: str = "BUR-TEST-001-T002",
     candidate_task_id: str | None = None,
     key: str = "source:revision",
+    publishing_task_id: str | None = "BUR-TEST-001-T001",
 ) -> tuple[Path, dict, dict]:
     store.import_registry_task_specs(registry)
     candidate_target = task_id if candidate_task_id is None else candidate_task_id
@@ -272,7 +276,7 @@ def _revision_proposal(
         store,
         candidate_id=recorded["candidate_id"],
         task_json=revised,
-        publishing_task_id="BUR-TEST-001-T001",
+        publishing_task_id=publishing_task_id,
         path=plan_path,
     )
     return plan_path, recorded, revised
@@ -2399,12 +2403,15 @@ def test_task_revision_reuses_bound_candidate_after_publication(registry_factory
     assert store.task_spec(task_id)["spec_sha256"] == second["task_spec_revision"]["spec_sha256"]
 
 
+@pytest.mark.parametrize("publishing_task_id", ["BUR-TEST-001-T001", None])
 def test_task_revision_recovers_exact_commit_after_pre_receipt_failure(
-    registry_factory, tmp_path, monkeypatch
+    registry_factory, tmp_path, monkeypatch, publishing_task_id
 ):
     _, registry = _committed_registry(registry_factory)
     store = StateStore(tmp_path / "state.sqlite3")
-    plan_path, _, _ = _revision_proposal(registry, store, tmp_path)
+    plan_path, _, _ = _revision_proposal(
+        registry, store, tmp_path, publishing_task_id=publishing_task_id
+    )
     _review(plan_path)
     preview = publication_preview(registry, store, plan_path=plan_path)
     receipt = tmp_path / "revision-receipt.json"
@@ -2427,7 +2434,7 @@ def test_task_revision_recovers_exact_commit_after_pre_receipt_failure(
             registry,
             store,
             plan_path=plan_path,
-            lease_binding=_lease_binding(),
+            lease_binding=_lease_binding(task_id=preview["lease_task_id"]),
             resource_db=_lease_db(preview, tmp_path),
             workspace_root=tmp_path / "unused-first",
             receipt_path=receipt,
@@ -2448,7 +2455,7 @@ def test_task_revision_recovers_exact_commit_after_pre_receipt_failure(
             registry,
             store,
             plan_path=plan_path,
-            lease_binding=_lease_binding(),
+            lease_binding=_lease_binding(task_id=preview["lease_task_id"]),
             resource_db=retry_resource_db,
             workspace_root=tmp_path / "unused-second",
             receipt_path=receipt,
@@ -2464,7 +2471,7 @@ def test_task_revision_recovers_exact_commit_after_pre_receipt_failure(
         registry,
         store,
         plan_path=plan_path,
-        lease_binding=_lease_binding(),
+        lease_binding=_lease_binding(task_id=preview["lease_task_id"]),
         resource_db=retry_resource_db,
         workspace_root=tmp_path / "unused-recovered",
         receipt_path=receipt,
@@ -5222,6 +5229,104 @@ def _review_first_task(registry, store, path, tmp_path):
     preview = publication_preview(registry, store, plan_path=path)
     db = _lease_db(preview, tmp_path, metadata_overrides=preview["required_lease_metadata"])
     return preview, db
+
+
+def test_target_bound_publication_uses_exact_target_not_existing_publisher(
+    registry_factory, tmp_path
+):
+    _, registry = _committed_registry(registry_factory)
+    store = StateStore(tmp_path / "state.sqlite3")
+    path = _proposal(registry, store, tmp_path, publishing_task_id=None)
+    plan = json.loads(path.read_text())
+    target = plan["task_id"]
+    assert store.task_spec(target) is None
+    assert plan["publishing_task_id"] == target
+    assert plan["publishing_task_sha256"] is None
+    assert "first_task_onboarding" not in plan
+    preview = publication_preview(registry, store, plan_path=path)
+    assert preview["lease_task_id"] == target
+    assert preview["required_lease_metadata"]["task_id"] == target
+    assert preview["required_lease_metadata"]["authority_capability"] == "bureau_mutation"
+    db = _lease_db(preview, tmp_path)
+    args = dict(
+        plan_path=path, resource_db=db,
+        workspace_root=tmp_path / "unused", receipt_path=tmp_path / "receipt.json",
+    )
+    with pytest.raises(OperatorIntakeError) as wrong:
+        publish_task_proposal(registry, store, lease_binding=_lease_binding(), **args)
+    assert wrong.value.code == "lease-task-mismatch"
+    assert store.task_spec(target) is None
+    published = publish_task_proposal(
+        registry, store, lease_binding=_lease_binding(task_id=target), **args
+    )
+    assert published["status"] == "published"
+    assert published["task_spec_revision"]["revision"] == 1
+    assert published["lease_release"]["released"] is True
+    assert store.task_spec(target)["spec"] == plan["task_json"]
+    replay = publish_task_proposal(
+        registry, store, lease_binding=_lease_binding(task_id=target), **args
+    )
+    assert replay["idempotent_replay"] is True
+    assert replay["receipt_sha256"] == published["receipt_sha256"]
+
+
+def test_target_bound_first_task_keeps_existing_review_and_second_is_ordinary(
+    registry_factory, tmp_path
+):
+    registry, store, recorded, task = _first_task_context(registry_factory, tmp_path)
+    path = tmp_path / "first-task.json"
+    result = task_propose(
+        registry, store, candidate_id=recorded["candidate_id"], task_json=task, path=path
+    )
+    plan = result["proposal"]
+    assert plan["publishing_task_id"] == task["id"]
+    assert plan["publishing_task_sha256"] is None
+    assert plan["first_task_onboarding"]["proposed_task_id"] == task["id"]
+    assert plan["review"]["required"] is True
+    with pytest.raises(OperatorIntakeError) as denied:
+        publication_preview(registry, store, plan_path=path)
+    assert denied.value.code == "review-missing"
+    preview, db = _review_first_task(registry, store, path, tmp_path)
+    assert preview["lease_task_id"] == task["id"]
+    first = _first_task_publish(registry, store, path, db, tmp_path)
+    assert first["status"] == "published"
+    recorded = candidate_record(
+        registry, store, idempotency_key="fresh:target-bound-second", title="Second task",
+        source_kind="conversation", desired_outcome="Publish a subsequent TaskSpec",
+        repo="repo.fresh",
+    )
+    second_task = json.loads(json.dumps(task))
+    second_task["id"] = "BUR-TEST-001-T100"
+    second_path = tmp_path / "second-task.json"
+    second = task_propose(
+        registry, store, candidate_id=recorded["candidate_id"], task_json=second_task,
+        path=second_path,
+    )["proposal"]
+    assert second["publishing_task_id"] == second_task["id"]
+    assert second["publishing_task_sha256"] is None
+    assert "first_task_onboarding" not in second
+    assert second["review"]["required"] is False
+    second_preview = publication_preview(registry, store, plan_path=second_path)
+    assert second_preview["lease_task_id"] == second_task["id"]
+
+
+def test_target_bound_first_task_cannot_drop_review_contract(registry_factory, tmp_path):
+    registry, store, recorded, task = _first_task_context(registry_factory, tmp_path)
+    path = tmp_path / "first-task.json"
+    plan = task_propose(
+        registry, store, candidate_id=recorded["candidate_id"], task_json=task, path=path
+    )["proposal"]
+    del plan["first_task_onboarding"]
+    plan["publication"] = operator_intake_module._task_publication_contract()
+    plan["review"] = operator_intake_module._task_publication_review_contract()
+    plan["proposal_sha256"] = operator_intake_module.legacy.sha256_json(
+        operator_intake_module._proposal_unsigned(plan)
+    )
+    path.write_text(json.dumps(plan))
+    with pytest.raises(OperatorIntakeError) as denied:
+        publication_preview(registry, store, plan_path=path)
+    assert denied.value.code == "first-task-onboarding-binding-required"
+    assert store.task_spec(task["id"]) is None
 
 
 def test_first_task_publication_creates_once_and_supplies_ordinary_publisher(

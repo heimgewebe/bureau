@@ -184,14 +184,15 @@ bureau --json operator-candidate-record --request candidate-request.json
 bureau --json operator-candidate-assess --candidate-id candidate-...
 bureau --root /clean/bureau --json operator-task-propose \
   --candidate-id candidate-... --task-json task.json \
-  --publishing-task-id EXISTING-TASK-ID --write-plan proposal.json
+  --write-plan proposal.json
 bureau --root /clean/bureau --json operator-task-publish \
   --plan proposal.json --preview
 ```
 
 For a normal Candidate→new-TaskSpec publication, Apply does not require a separate reviewed
 proposal. The effect path instead requires Grabowski's server-owned publication-authority lease, a
-live owner/task lease binding for the exact StateRoot and a create-only receipt path. Revisions of
+live owner/target-task lease binding for the exact StateRoot and a create-only receipt path. The
+native proposal derives that identity from the target without requiring another TaskSpec. Revisions of
 an existing TaskSpec and first-task onboarding remain reviewed-plan flows. Bureau reads Grabowski's
 private resource database directly; supplied JSON is not treated as lease authority. `operator-task-publish` advertises
 `publication_mode: state_store`, binds the absolute coordination StateRoot, performs one TaskSpec

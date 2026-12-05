@@ -33,7 +33,15 @@ Der Intent ohne `--approval-task-id` hat `authority_mode=reserved_executor`. Der
 Bureau-Validator prüft kanonisches Repository, Pflicht-CI-Policy, Pfade und Ressourcenumfang.
 Grabowski leitet Owner und tatsächliche Executor-Unit serverseitig ab. Die Live-Beobachtung,
 Create-only Attempt-Ledger, immutable Installation und Readback bleiben unverändert.
-Ein fremder, generischer oder nicht gebundener Prozess erhält keine Wirkungserlaubnis.
+Die vorhandene Lease-Metadatenbindung `executor_unit` ist die reservierte
+Operator-Attestierung: Grabowski #1936 verbietet dieses Feld und den vorhandenen
+Prelaunch-Acquisition-Marker in der öffentlichen Resource-Acquire-Schnittstelle.
+Nur der serverseitige reservierte Start bindet die tatsächliche Executor-Unit.
+Bureau verlangt zusätzlich den exakten `intent_sha256` und die tatsächliche
+Unit des aufrufenden Prozesses. Ein generischer Task ohne servergebundene
+Executor-Leases kann daher keinen Effekt starten. Wie bei allen Operatorpfaden
+bleibt ein direkt privilegierter Host-/Datenbankzugriff außerhalb dieser
+API-Autoritätsgrenze; es wird kein zweites Autoritätssystem eingeführt.
 Der Routinepfad liest oder verändert keine TaskSpec-Autorität und erzeugt keinen Standby.
 Unklare Ergebnisse bleiben gesperrt; es gibt keinen automatischen Installer-Retry.
 

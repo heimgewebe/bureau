@@ -5925,7 +5925,9 @@ def test_routine_validate_intent_cli_checks_manifest_scope_and_digest(
     )
 
 
-@pytest.mark.parametrize("mismatch", [None, "intent", "owner", "task", "unit", "no_executor"])
+@pytest.mark.parametrize(
+    "mismatch", [None, "intent", "owner", "task", "unit", "no_executor", "generic_task"]
+)
 def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str | None,
 ) -> None:
@@ -5941,6 +5943,9 @@ def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
         "executor_unit": unit if mismatch != "unit" else "grabowski-task-other-a1.service",
         "intent_sha256": intent["intent_sha256"] if mismatch != "intent" else "b" * 64,
     }
+    if mismatch == "generic_task":
+        # A generic task cannot mint the reserved server-owned executor_unit.
+        metadata.pop("executor_unit")
     binding, resource_db = lease_for(
         tmp_path / "leases", intent, owner_id=owner, metadata=metadata,
     )

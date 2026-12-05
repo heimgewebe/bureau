@@ -102,7 +102,7 @@ def report(
 ) -> dict:
     root = registry_root or tmp_path
     repo = repository or tmp_path
-    selected_policy = policy or SupplyPolicy()
+    selected_policy = policy or SupplyPolicy(floor=12, refill_target=20)
     return build_supply_report(
         frontier,
         task_documents=task_documents,
@@ -402,14 +402,61 @@ def test_task_supply_cli_defaults_follow_default_policy() -> None:
 
 def test_policy_requires_real_floor_and_hysteresis() -> None:
     with pytest.raises(ValueError, match="at least 8"):
-        SupplyPolicy(floor=7)
+        SupplyPolicy(floor=7, refill_target=20)
     with pytest.raises(ValueError, match="greater than the floor"):
         SupplyPolicy(floor=8, refill_target=8)
-    policy = SupplyPolicy()
+    policy = SupplyPolicy(floor=12, refill_target=20)
     assert policy.floor == 12
     assert policy.refill_target == 20
     assert policy.max_new_per_cycle == 8
     assert policy.refill_target > policy.floor
+    assert SupplyPolicy(floor=0, refill_target=0) == DEFAULT_SUPPLY_POLICY
+    with pytest.raises(ValueError, match="zero refill target"):
+        SupplyPolicy(floor=0, refill_target=20)
+
+
+def test_default_supply_never_manufactures_tasks(tmp_path: Path) -> None:
+    result = report(
+        tmp_path, [], policy=DEFAULT_SUPPLY_POLICY, mutation_authority=True
+    )
+    assert result["metrics"]["floor"] == 0
+    assert result["metrics"]["shortage_to_target"] == 0
+    assert result["status"] == "satisfied"
+    assert result["proposals"] == []
+    assert result["publication_plan"]["status"] == "preview-only"
+    assert result["publication_plan"]["actions"] == []
+
+    existing = report(
+        tmp_path, [frontier_item("REAL-T001")], policy=DEFAULT_SUPPLY_POLICY
+    )
+    assert existing["normal_claimable"][0]["task_id"] == "REAL-T001"
+    assert existing["proposals"] == []
+
+
+def test_disabled_supply_reports_real_diagnostic_blockers(tmp_path: Path) -> None:
+    result = report(
+        tmp_path, [], policy=DEFAULT_SUPPLY_POLICY, runtime_healthy=False,
+        mutation_authority=True,
+    )
+    assert result["status"] == "blocked"
+    assert "required-runtime-unhealthy" in result["blockers"]
+    assert result["proposals"] == []
+    assert result["publication_plan"]["actions"] == []
+    assert result["publication_plan"]["status"] == "preview-only"
+
+    supply_path = tmp_path / "supply.json"
+    supply_path.write_text(json.dumps(result), encoding="utf-8")
+    frontier = build_frontier_report(
+        empty_source_state(), task_supply_report_path=supply_path, generated_at=NOW,
+    )
+    assert any(
+        item["kind"] == "claimable_task_supply_blocked"
+        and item["floor"] == 0
+        for item in frontier["bottlenecks"]
+    )
+    assert frontier["next_action"] == (
+        "resolve the reported diagnostic blockers; no refill is requested"
+    )
 
 
 def test_raw_ready_is_not_claimability(tmp_path: Path) -> None:
@@ -1081,6 +1128,7 @@ def test_registry_preview_defaults_runtime_unhealthy_and_is_read_only(
     before = registry_snapshot(root)
     result = build_registry_supply_report(
         registry_root=root,
+        policy=SupplyPolicy(floor=12, refill_target=20),
         frontier=[],
         acceptance_contracts=TYPED_ACCEPTANCE,
         head_reader=lambda _root: HEAD,
@@ -1109,6 +1157,7 @@ def test_registry_preview_requires_explicit_runtime_and_authority_for_plan(
     queue_digest = file_sha256(root / "registry/queue.json")
     result = build_registry_supply_report(
         registry_root=root,
+        policy=SupplyPolicy(floor=12, refill_target=20),
         frontier=[],
         runtime_healthy=True,
         mutation_authority=True,
@@ -1135,6 +1184,7 @@ def test_registry_preview_requires_task_spec_root_for_authoritative_documents(
     queue_digest = file_sha256(root / "registry/queue.json")
     result = build_registry_supply_report(
         registry_root=root,
+        policy=SupplyPolicy(floor=12, refill_target=20),
         frontier=[],
         runtime_healthy=True,
         mutation_authority=False,
@@ -1162,6 +1212,7 @@ def test_registry_preview_rejects_mismatched_authoritative_task_documents_digest
     queue_digest = file_sha256(root / "registry/queue.json")
     result = build_registry_supply_report(
         registry_root=root,
+        policy=SupplyPolicy(floor=12, refill_target=20),
         frontier=[],
         runtime_healthy=True,
         mutation_authority=False,
@@ -1221,6 +1272,7 @@ def test_registry_preview_rejects_stale_frontier_bindings(tmp_path: Path) -> Non
     ]
     result = build_registry_supply_report(
         registry_root=root,
+        policy=SupplyPolicy(floor=12, refill_target=20),
         frontier=fallback_frontier,
         runtime_healthy=True,
         mutation_authority=True,

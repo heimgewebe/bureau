@@ -22,11 +22,20 @@ Der Umbau beginnt nicht bei null. Auf dem aktuellen Bureau-Stand existieren bere
 
 Control Plane v3 ist deshalb eine Migration und Konvergenz dieser Organe. Eine zweite Datenbank, ein zweiter Workflow-Kern oder Hosted-Runner-Autorität sind ausgeschlossen.
 
+## Geltungsbereich der Koordination
+
+Bureau ist optional für überschaubare technische Arbeit. Es verwaltet dauerhaft relevante
+Vorhaben, Abhängigkeiten, Unterbrechungen und echte Ressourcenkonflikte. Git/GitHub und
+Grabowski bleiben auch ohne Bureau-Task für Code, CI, technische Schreibexklusivität und
+Deployment zuständig. Bestehende aktive Claims werden regulär beendet, nicht umgangen.
+Ein leeres Frontier ist kein Fehler und kein Anlass, neue Arbeit zu erzeugen. Pro eng
+gekoppeltem Integrationsbereich wird eine vollständige Bahn bis zur Nutzbarkeit geführt.
+
 ## Autoritätsmodell
 
 | Gegenstand | Autoritative Quelle |
 |---|---|
-| Code, Schemas, Migrationscode | GitHub `main` |
+| Code, Schemas, Migrationscode, dauerhafte Ziele und Konfiguration | GitHub `main` |
 | TaskSpec und TaskSpec-Revision | Bureau StateStore |
 | Task-, Initiativen- und Frontierzustand | Bureau StateStore |
 | Claims, Runs, Acceptance und Receipts | Bureau StateStore |

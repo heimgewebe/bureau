@@ -19,17 +19,15 @@ def test_task_supply_service_uses_revision_bound_launcher_and_state_store_only()
     assert command.startswith("ExecStart=%h/.local/bin/bureau task-supply-run ")
     for capability in ("bureau", "grabowski", "python", "repository", "testing"):
         assert f"--capability {capability}" in command
-    assert "--controller-capability operator-approval" in command
-    assert "--mutation-authority" in command
-    assert "--publish" in command
+    assert "--floor 0 --refill-target 0" in command
+    assert "--controller-capability" not in command
+    assert "--mutation-authority" not in command
+    assert "--publish" not in command
     assert "--approval-available" not in command
     assert "repos/bureau" not in text
     assert "PYTHONPATH=" not in text
     assert "ProtectHome=read-only" in text
-    assert (
-        "ReadWritePaths=%h/.local/state/bureau-task-supply %h/.local/state/bureau"
-        in text
-    )
+    assert "ReadWritePaths=%h/.local/state/bureau-task-supply" in text.splitlines()
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in text.splitlines()
 
 
@@ -55,8 +53,10 @@ def test_task_supply_libexec_is_only_a_stable_launcher_bridge() -> None:
     text = LIBEXEC.read_text(encoding="utf-8")
     assert text.startswith("#!/bin/sh\nset -eu\n")
     assert 'exec "$HOME/.local/bin/bureau" task-supply-run' in text
-    assert "--mutation-authority" in text
-    assert "--publish" in text
+    assert "--mutation-authority" not in text
+    assert "--publish" not in text
+    assert "--floor 0" in text
+    assert "--refill-target 0" in text
     assert "--approval-available" not in text
     assert "repos/bureau" not in text
     assert "PYTHONPATH=" not in text

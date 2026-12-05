@@ -35,18 +35,22 @@ class SupplyError(RuntimeError):
 @dataclass(frozen=True)
 class SupplyPolicy:
     schema_version: int = SUPPLY_SCHEMA_VERSION
-    floor: int = 12
-    refill_target: int = 20
+    floor: int = 0
+    refill_target: int = 0
     max_new_per_cycle: int = 8
     bucket_hours: int = 24
 
     def __post_init__(self) -> None:
         if self.schema_version != SUPPLY_SCHEMA_VERSION:
             raise ValueError(f"unsupported supply policy schema: {self.schema_version}")
-        if self.floor < 8:
-            raise ValueError("claimable supply floor must be at least 8")
-        if self.refill_target <= self.floor:
-            raise ValueError("refill target must be greater than the floor")
+        if self.floor == 0:
+            if self.refill_target != 0:
+                raise ValueError("disabled supply requires a zero refill target")
+        else:
+            if self.floor < 8:
+                raise ValueError("claimable supply floor must be at least 8 or disabled (0)")
+            if self.refill_target <= self.floor:
+                raise ValueError("refill target must be greater than the floor")
         if not 1 <= self.max_new_per_cycle <= 16:
             raise ValueError("max_new_per_cycle must be between 1 and 16")
         if not 1 <= self.bucket_hours <= 168:
@@ -1115,7 +1119,9 @@ def build_supply_report(
         else:
             report_blockers.append("fallback-catalog-exhausted-without-publishable-candidate")
     report_blockers = sorted(set(report_blockers))
-    if joint_claimable_count >= policy.floor:
+    if policy.floor == 0 and report_blockers:
+        status = "blocked"
+    elif joint_claimable_count >= policy.floor:
         status = "satisfied"
     elif report_blockers:
         status = "blocked"

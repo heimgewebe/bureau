@@ -1,5 +1,18 @@
 # Bureau claimable-supply fallback v1
 
+## Status: retired as an automatic operating policy
+
+The production default is zero (`floor=0`, `refill_target=0`): no work is created to
+maintain a numerical task inventory. An empty frontier is a valid result. The legacy
+positive-floor preview and publication contract is retained only for explicit historical
+compatibility and bounded analysis; it is not a routine scheduling instruction. The
+installed timer is not needed for operation and its compatibility service has no mutation
+authority. Agent frontier consumes a supply report only when explicitly configured.
+Do not enable a positive floor merely because existing work is blocked or complete.
+Existing valid tasks and reservations are unaffected by this policy change.
+
+The remainder describes the legacy positive-floor mode.
+
 ## Purpose
 
 The task-supply contract prevents a large Registry from appearing operational when its current claimable frontier is empty or too small. It distinguishes documents that merely say `state: ready` from tasks that the current Bureau dispatcher can actually claim after capabilities, dependencies, active runs, leases, open pull requests, runtime health, and approval policy are evaluated.
@@ -8,7 +21,7 @@ The contract is deliberately conservative. A fallback proposal is not a task, a 
 
 ## Supply policy
 
-Version 1 uses two thresholds:
+The historical positive-floor mode uses two thresholds:
 
 - **Floor:** at least 8 currently claimable tasks.
 - **Refill target:** 12 claimable tasks by default.
@@ -73,7 +86,7 @@ One cycle:
 6. reads the published tasks back through the dispatcher and records whether the normal gates now admit them;
 7. emits a terminal cycle receipt.
 
-Without `--mutation-authority` the stage stays a preview: a starved frontier yields status `blocked` with the explicit `registry-mutation-authority-unavailable` blocker and leaves the Registry byte-identical. Capabilities have no default; an empty capability set is rejected rather than treated as unrestricted. The stage is not wired into a timer — mutation authority stays an operator decision per Registry revision.
+Without `--mutation-authority` the stage stays a preview: a starved frontier yields status `blocked` with the explicit `registry-mutation-authority-unavailable` blocker and leaves the Registry byte-identical. Capabilities have no default; an empty capability set is rejected rather than treated as unrestricted. The compatibility timer performs observation only; it has no mutation authority.
 
 ## Preview and publication
 

@@ -6,6 +6,6 @@ exec "$HOME/.local/bin/bureau" task-supply-run \
   --capability python \
   --capability repository \
   --capability testing \
-  --mutation-authority \
-  --publish \
-  "$@"
+  "$@" \
+  --floor 0 \
+  --refill-target 0

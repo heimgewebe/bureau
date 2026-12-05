@@ -88,13 +88,9 @@ def default_scanner_latest() -> Path:
     return default_scanner_state_root() / "latest.json"
 
 
-def default_task_supply_report() -> Path:
-    return Path(
-        os.environ.get(
-            "BUREAU_TASK_SUPPLY_REPORT",
-            Path.home() / ".local/state/bureau-task-supply/latest-report.json",
-        )
-    ).expanduser()
+def default_task_supply_report() -> Path | None:
+    configured = os.environ.get("BUREAU_TASK_SUPPLY_REPORT")
+    return Path(configured).expanduser() if configured else None
 
 
 def default_closure_plan() -> Path:
@@ -506,7 +502,8 @@ def _supply_regeneration_policy(report_path: Path) -> SupplyPolicy:
     fields: dict[str, int] = {}
     for name in ("floor", "refill_target", "max_new_per_cycle", "bucket_hours"):
         item = raw.get(name)
-        if not isinstance(item, int) or isinstance(item, bool) or item < 1:
+        minimum = 0 if name in {"floor", "refill_target"} else 1
+        if not isinstance(item, int) or isinstance(item, bool) or item < minimum:
             raise SupplyError(f"stale task-supply policy field is invalid: {name}")
         fields[name] = item
     return SupplyPolicy(**fields)
@@ -1030,7 +1027,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--scanner-latest", default=str(default_scanner_latest()))
     result.add_argument("--closure-plan", default=str(default_closure_plan()))
     result.add_argument("--closure-lanes", default=str(closure_lanes_path()))
-    result.add_argument("--task-supply-report", default=str(default_task_supply_report()))
+    result.add_argument("--task-supply-report", type=Path, default=default_task_supply_report())
     result.add_argument("--registry-root", default=".")
     result.add_argument("--state-root", default=str(default_state_root()))
     result.add_argument("--limit", type=int, default=DEFAULT_FRONTIER_LIMIT)
@@ -1049,7 +1046,9 @@ def main(argv: list[str] | None = None) -> int:
             scanner_latest_path=Path(args.scanner_latest).expanduser(),
             closure_plan_path=Path(args.closure_plan).expanduser(),
             closure_lanes_file=Path(args.closure_lanes).expanduser(),
-            task_supply_report_path=Path(args.task_supply_report).expanduser(),
+            task_supply_report_path=(
+                args.task_supply_report.expanduser() if args.task_supply_report else None
+            ),
             registry_root=Path(args.registry_root).expanduser(),
             state_root=Path(args.state_root).expanduser(),
             focus_repositories=focus,
@@ -1084,7 +1083,9 @@ def main(argv: list[str] | None = None) -> int:
         scanner_latest_path=Path(args.scanner_latest).expanduser(),
         closure_plan_path=Path(args.closure_plan).expanduser(),
         closure_lanes_path=Path(args.closure_lanes).expanduser(),
-        task_supply_report_path=Path(args.task_supply_report).expanduser(),
+        task_supply_report_path=(
+            args.task_supply_report.expanduser() if args.task_supply_report else None
+        ),
         focus_repositories=focus,
         limit=args.limit,
     )

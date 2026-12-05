@@ -1048,6 +1048,8 @@ def _cycle_result(summary: dict[str, Any]) -> str:
 
 def _next_action(summary: dict[str, Any]) -> str:
     if summary["status"] == "satisfied":
+        if summary["metrics"].get("floor") == 0:
+            return "no artificial supply target; dispatch only existing useful work"
         return "claimable supply is at or above its floor; dispatch normal work"
     if summary["status"] == "blocked":
         return "resolve the exact supply blockers before requesting mutation authority"

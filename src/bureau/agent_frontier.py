@@ -817,7 +817,8 @@ def build_frontier_report(
                         if supply_metrics.get("floor") == 0
                         else (
                             "authoritative claimable supply is below its configured floor; "
-                            "fallback proposals remain non-authoritative until canonical publication"
+                            "fallback proposals remain non-authoritative "
+                            "until canonical publication"
                         )
                     )
                 ),

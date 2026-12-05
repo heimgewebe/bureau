@@ -3053,10 +3053,13 @@ def _first_task_onboarding_authority(
     task_json: dict[str, Any],
     event: dict[str, Any],
     committed_replay: bool = False,
-) -> dict[str, Any]:
+    select_if_first: bool = False,
+) -> dict[str, Any] | None:
     """Observe first-task facts; exact mutation recovery derives no new authority."""
     resource_id = event["record"].get("repo")
     resource = registry.resources.get(resource_id)
+    if select_if_first and (resource is None or resource.type != "git-repository"):
+        return None
     current_tasks: dict[str, Any] = {}
     if not committed_replay:
         try:
@@ -3087,6 +3090,8 @@ def _first_task_onboarding_authority(
             )
         if any(claim["resource"] in overlapping_resources for claim in claims):
             conflicts.append(task_id)
+    if select_if_first and conflicts:
+        return None
     try:
         return validate_first_task_onboarding(
             target_resource_id=resource_id,
@@ -3107,7 +3112,7 @@ def task_propose(
     store: StateStore,
     *,
     task_json: dict[str, Any],
-    publishing_task_id: str,
+    publishing_task_id: str | None = None,
     path: str | Path,
     candidate_id: str | None = None,
     event_id: int | None = None,
@@ -3121,6 +3126,9 @@ def task_propose(
         raise OperatorIntakeError(
             "candidate-not-open", "only a current open candidate can be proposed"
         )
+    target_bound = publishing_task_id is None
+    if target_bound:
+        publishing_task_id = str(task_json.get("id", ""))
     publishing_task = store.task_spec(publishing_task_id)
     if publishing_task is None and publishing_task_id != task_json.get("id"):
         raise OperatorIntakeError(
@@ -3156,7 +3164,10 @@ def task_propose(
     if not legacy_terminal_only_revision:
         _validate_task_schema(registry, bound_task)
     onboarding = (
-        _first_task_onboarding_authority(registry, store, task_json=bound_task, event=event)
+        _first_task_onboarding_authority(
+            registry, store, task_json=bound_task, event=event,
+            select_if_first=target_bound,
+        )
         if publishing_task is None
         else None
     )
@@ -3733,7 +3744,17 @@ def _validated_proposal(
     registry, identity = _canonical_read_registry_snapshot(registry)
     publishing_task_id = str(plan.get("publishing_task_id", ""))
     onboarding = "first_task_onboarding" in plan
-    if not onboarding:
+    task_binding = plan.get("task_spec")
+    # The target label is not an existing publisher or an authorization grant.
+    # Its preimage is already bound by the exact registration/revision CAS.
+    target_bound = (
+        publishing_task_id == plan.get("task_id")
+        and isinstance(task_binding, dict)
+        and "publishing_task_sha256" in plan
+        and plan["publishing_task_sha256"] == task_binding.get("expected_spec_sha256")
+    )
+    if not onboarding and not target_bound:
+        # Compatibility for immutable proposals produced before target binding.
         publishing_task = store.task_spec(publishing_task_id)
         if publishing_task is None:
             raise OperatorIntakeError(
@@ -3763,6 +3784,10 @@ def _validated_proposal(
     task_json = plan.get("task_json")
     if not isinstance(task_json, dict):
         raise OperatorIntakeError("task-json-invalid", "proposal task_json is missing")
+    if target_bound and publishing_task_id != task_json.get("id"):
+        raise OperatorIntakeError(
+            "publishing-task-binding-invalid", "target publication label differs from TaskSpec"
+        )
     if onboarding:
         if (
             publishing_task_id != task_json.get("id")
@@ -3818,6 +3843,17 @@ def _validated_proposal(
             proposal_sha256=str(plan.get("proposal_sha256", "")),
             proposed_spec_sha256=task_spec_binding["proposed_spec_sha256"],
             expected_revision=task_spec_binding["expected_revision"],
+        )
+    if (
+        target_bound and not onboarding and task_spec_binding["operation"] == "register"
+        and current_task_spec is None
+        and _first_task_onboarding_authority(
+            registry, store, task_json=task_json, event=current, select_if_first=True,
+        ) is not None
+    ):
+        raise OperatorIntakeError(
+            "first-task-onboarding-binding-required",
+            "a first repository task requires its existing reviewed onboarding contract",
         )
     if onboarding:
         # An exact register mutation above permits recovery only. It must never

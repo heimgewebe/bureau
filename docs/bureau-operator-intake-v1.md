@@ -61,7 +61,7 @@ Der Vorschlag bindet:
 - die aktuelle Kandidaten-ID und das aktuelle Event;
 - Source-Provenienz;
 - den exakten Registry-Commit und Registry-Tree;
-- den registrierten `publishing_task_id`;
+- die exakte, aus dem Ziel-TaskSpec abgeleitete Publikationsidentität;
 - vollständiges Task-JSON und dessen Hash;
 - den gerenderten Task-Dateihash;
 - den kanonischen Ein-Datei-Änderungsdigest;
@@ -70,7 +70,7 @@ Der Vorschlag bindet:
 
 Für den normalen Candidate→TaskSpec-Pfad ist kein separates Operator-Review erforderlich. Neue Vorschläge tragen deshalb `review.required=false` und `review.status=not_required`. Das ist ausdrücklich **keine** Publikationsautorität: Proposal und Preview verändern weder Registry noch Queue noch StateStore-Task-Wahrheit. Die eigentliche Operator-Autorität muss erst am Effektpfad durch eine serverseitig erzeugte Grabowski-Publication-Authority belegt werden.
 
-Die TaskSpec-Zielidentität muss neu sein. Initiative, Abhängigkeiten, Claims, Capabilities und Acceptance werden gegen Registry und autoritativen StateStore geprüft. Generische Legacy-Acceptance wird ohne explizite Begründung abgelehnt. Die Plan-Datei wird create-only geschrieben.
+Bei einer neuen Registrierung ist die Zielidentität ein Lease-Bindungslabel, kein vorhandener Autoritätsträger. Die Publikationsautorität bleibt die vorhandene serverseitige Capability mit exaktem Proposal-/StateStore-Lease. Der native Aufruf benötigt keinen separaten Publishing-Task. Explizite alte Aufrufe bleiben während der Adapter-Migration kompatibel; historische Plan- und Receipt-Bindungen werden nicht verändert. Für tatsächlich erste Repository-Tasks wird der bestehende Onboarding-Review automatisch ausgewählt. Die TaskSpec-Zielidentität muss bei einer Registrierung neu sein. Initiative, Abhängigkeiten, Claims, Capabilities und Acceptance werden gegen Registry und autoritativen StateStore geprüft. Generische Legacy-Acceptance wird ohne explizite Begründung abgelehnt. Die Plan-Datei wird create-only geschrieben.
 
 ### 4. `operator-task-review`
 
@@ -82,7 +82,7 @@ Damit unterhält der normale Effekt nicht zwei Autoritätsmodelle gleichzeitig: 
 
 ### 5. `operator-task-publish`
 
-Ohne `--apply` ist der Aufruf eine wirkungsfreie Vorschau. Sie prüft Planintegrität, Registry- und Kandidatendrift, Task-Schema, Dedupe-/Proposal-Bindung und ungelöste Felder. Beim typisierten Candidate-Pfad bleibt `approval.allowed=false`: Preview behauptet ausdrücklich keine Publikationsautorität. Sie liefert den benötigten StateStore-Ressourcenschlüssel, die registrierte Publishing-Task-ID und die **exakt erwarteten** Lease-Metadaten für den späteren Effekt.
+Ohne `--apply` ist der Aufruf eine wirkungsfreie Vorschau. Sie prüft Planintegrität, Registry- und Kandidatendrift, Task-Schema, Dedupe-/Proposal-Bindung und ungelöste Felder. Beim typisierten Candidate-Pfad bleibt `approval.allowed=false`: Preview behauptet ausdrücklich keine Publikationsautorität. Sie liefert den benötigten StateStore-Ressourcenschlüssel, die exakte Publikations-Task-ID und die **exakt erwarteten** Lease-Metadaten für den späteren Effekt.
 
 Der Effektpfad akzeptiert keine caller-gelieferten Lease-Snapshots oder Metadaten als Autorität. Bureau liest Grabowskis private Resource-Datenbank selbst read-only und prüft vor der StateStore-Mutation:
 
@@ -92,7 +92,7 @@ Der Effektpfad akzeptiert keine caller-gelieferten Lease-Snapshots oder Metadate
 - `kind=grabowski.bureau_task_publication_authority`;
 - `authority_action_class=task_creation_from_external_evidence`;
 - `authority_capability=bureau_mutation`;
-- den registrierten `publishing_task_id`;
+- die exakte, aus dem Ziel-TaskSpec abgeleitete Publikationsidentität;
 - `operation=state-task-publication`;
 - den exakten `proposal_sha256`;
 - `bureau_phase=work`.
@@ -161,7 +161,6 @@ Vorschlag in einem expliziten sauberen Registry-Checkout:
 bureau --root /path/to/clean/bureau --json operator-task-propose \
   --candidate-id candidate-... \
   --task-json task.json \
-  --publishing-task-id OPERATOR-MACHINE-READABILITY-V1-T017 \
   --write-plan proposal.json
 ```
 

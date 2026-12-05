@@ -410,7 +410,7 @@ def test_policy_requires_real_floor_and_hysteresis() -> None:
     assert policy.refill_target == 20
     assert policy.max_new_per_cycle == 8
     assert policy.refill_target > policy.floor
-    assert DEFAULT_SUPPLY_POLICY == SupplyPolicy(floor=0, refill_target=0)
+    assert SupplyPolicy(floor=0, refill_target=0) == DEFAULT_SUPPLY_POLICY
     with pytest.raises(ValueError, match="zero refill target"):
         SupplyPolicy(floor=0, refill_target=20)
 

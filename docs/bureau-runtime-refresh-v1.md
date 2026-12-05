@@ -16,6 +16,32 @@ Der Installer veröffentlicht zwei gleich gebundene Launcher:
 Beide prüfen vor dem Import den SHA-256 des Deployment-Manifests und laden ausschließlich
 das im Manifest gebundene immutable Release.
 
+## Regulärer Refresh ohne Bureau-TaskSpec
+
+Für gewöhnliche Releases von geschütztem `main` ist die reservierte Grabowski-Operation
+bereits die zweckgebundene Mutationsautorität. Mit kompatiblen installierten Versionen
+beider Komponenten gilt:
+
+1. `bureau-runtime-refresh observe`
+2. `bureau-runtime-refresh prepare-intent --candidate ~/.local/state/bureau/runtime-refresh/latest-observation.json`
+3. `grabowski_task_start` mit `host=heim-pc`, `resume_policy=never` und `argv`:
+   `grabowski-bureau-runtime-refresh-apply --intent <intent-path> --expected-intent-sha256 <intent-sha256>`.
+4. Terminalen Task und Ergebnis lesen; die bestehenden nativen Lease-Abschlussoperationen
+   geben ausschließlich die exakt an diese Ausführung gebundenen Ressourcen frei.
+
+Der Intent ohne `--approval-task-id` hat `authority_mode=reserved_executor`. Der installierte
+Bureau-Validator prüft kanonisches Repository, Pflicht-CI-Policy, Pfade und Ressourcenumfang.
+Grabowski leitet Owner und tatsächliche Executor-Unit serverseitig ab. Die Live-Beobachtung,
+Create-only Attempt-Ledger, immutable Installation und Readback bleiben unverändert.
+Ein fremder, generischer oder nicht gebundener Prozess erhält keine Wirkungserlaubnis.
+Der Routinepfad liest oder verändert keine TaskSpec-Autorität und erzeugt keinen Standby.
+Unklare Ergebnisse bleiben gesperrt; es gibt keinen automatischen Installer-Retry.
+
+Während des Versionsübergangs ist der explizite historische Pfad mit `--approval-task-id`
+weiterhin kompatibel. Die folgenden TaskSpec-/Consumption-/Closeout-Abschnitte gelten
+nur für diesen Pfad und historische Spezialverträge. Ein älterer Grabowski-Executor
+akzeptiert den Routine-Intent nicht; er ist zuerst kompatibel zu aktualisieren.
+
 ## Wahrheits- und Autoritätsgrenzen
 
 | Aussage oder Effekt | Autorität |
@@ -24,7 +50,7 @@ das im Manifest gebundene immutable Release.
 | aktuell installierter Commit, Paket- und Snapshot-Hashes | Bureau-Deployment-Manifest und Runtime-Identity |
 | aktuelle Runtime-Autoritäts-Task, Revision, Zustand und Verbrauch | autoritative Bureau-StateStore-TaskSpec; ein installierter Registry-Snapshot ist dafür niemals hinreichend |
 | expliziter Ziel- und Zeitrahmen | create-only Runtime-Refresh-Intent |
-| Wirkungserlaubnis für Runtime-Mutationen | autoritative Single-Use-TaskSpec plus exakter Intent, reservierter Grabowski-Executor und live Leases; neue bzw. kanonisch migrierte Verträge nutzen `operator`, bereits publizierte TaskSpecs mit explizitem `required_level: break_glass` bleiben bis zu ihrer Migration `break_glass`-pflichtig |
+| Wirkungserlaubnis für Routine-Runtime-Mutationen | exakter kanonischer Intent, reservierter Grabowski-Executor und live, exakt executor-/intentgebundene Leases; historische explizite TaskSpec-Verträge behalten ihre jeweilige Autoritätsprüfung |
 | Konfliktfreiheit der Effektpfade | live gelesene Grabowski-Leases |
 | eigentliche Installation | bestehender immutable Bureau-Installer |
 | Erfolg | Receipt plus Manifest-, Launcher-, Paket-, Snapshot- und CLI-Readback |
@@ -534,9 +560,9 @@ alte Beobachtung als aktuelle Evidenz. Ein bereits kritisches Health-Gate bleibt
 Dies ist eine Teilimplementierung: Sie automatisiert die Erkennung, nicht die
 Installation. Die Unit erhält nur Netzwerkzugriff und schreibt weiterhin ausschließlich
 ihre eigenen Receipts. Sie erzeugt keine TaskSpec, keinen Intent und keine Leases.
-Die bisherige Single-Use-Authority mit CAS, Grabowski-Executor, dedupliziertem Effekt,
-Rollback und Readback bleibt der einzige Installationspfad. CI-grünes protected main
-allein ersetzt diesen Vertrag nicht. Das Deployment-SLO wird dadurch noch nicht erfüllt.
+Der reservierte Grabowski-Executor mit dedupliziertem Effekt, Rollback und Readback
+bleibt der Installationspfad. CI-grünes protected main allein ersetzt diesen Vertrag
+nicht. Das Deployment-SLO wird dadurch noch nicht erfüllt.
 
 ### Dispatch-Schnittstelle zum reservierten Grabowski-Executor
 
@@ -558,25 +584,9 @@ Der Bureau-Operator-Zyklus kann die Installation nicht selbst auslösen:
 1. Der reservierte Start verlangt Grabowski-Operator-Mutationsautorität
    (`_require_operator_mutation("durable_job", …)`) im Grabowski-Prozess. Der Bureau-
    Operator-Lauf (systemd-Unit, nur Netzwerk, schreibt nur eigene Receipts) besitzt sie nicht.
-2. `prepare-intent` verlangt weiterhin eine exakt benannte, ungebundene Single-Use-
-   TaskSpec. Nach einem verifizierten Closeout entsteht diese pro Release jetzt automatisch
-   (siehe „Automatischer Standby-Nachfolger“); der manuelle pro-`main`-Publikationsengpass
-   entfällt damit für Folge-Releases, eine wiederverwendbare Authority-Generation ist nicht
-   nötig. Die verbleibende fehlende Grenze ist der tatsächliche operatorseitige,
-   unbeaufsichtigte Auslöser (Beobachtung, `prepare-intent`, reservierter Start); der
-   lokale read-only systemd-Zyklus kann nicht mutieren.
-
-   Einmaliger Übergang/Bootstrap: Der aktuell verifizierte Vorgänger (0cc8454) wurde ohne
-   dieses Feature geschlossen. Das Feature muss auf dem nächsten gemergten Source deployed
-   werden; für das dann aktuelle Release muss einmalig ein bereiter Nachfolger über den
-   exakt reviewten StateStore-Pfad bereitgestellt werden. Erst die danach erfolgreich
-   geschlossenen Refreshs erzeugen automatisch den jeweils nächsten Standby.
-
-   Historische Einmal-Verträge mit No-Run-Acceptance auf nicht erzeugbare Evidenzklassen
-   (`protected-publication-adoption`, `registry-resource-intake`) schließen weiterhin
-   erfolgreich und dauerhaft mit `successor_standby={status: not_applicable, reason:
-   unsupported-evidence-classes}` ohne Nachfolger. Echte Manifest-/Source-/Lease-/Result-
-   Konflikte bleiben harte Fehler.
+2. Ein kompatibler Grabowski-Executor akzeptiert den Routine-Intent ohne TaskSpec.
+   Die tatsächliche Operator-Mutationsautorität bleibt erforderlich; ein eigener
+   unbeaufsichtigter Auslöser ist nicht Bestandteil dieser Migration.
 3. Die reale E2E-Abnahme auf einem neuen `main`-Commit steht aus.
 
 Bis dahin darf weder eine Beobachtung noch ein Queue-Marker als automatische

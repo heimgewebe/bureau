@@ -35,6 +35,7 @@ from typing import Any
 from . import legacy, registry_snapshot
 
 SCHEMA_VERSION = 1
+RESERVED_EXECUTOR_AUTHORITY_MODE = "reserved_executor"
 DEFAULT_REPOSITORY = "heimgewebe/bureau"
 DEFAULT_REMOTE_URL = "git@github.com:heimgewebe/bureau.git"
 DEFAULT_REQUIRED_CHECKS = (
@@ -6081,6 +6082,99 @@ def _build_unused_authority_closeout_execution_boundary():
 ) = _build_unused_authority_closeout_execution_boundary()
 
 
+def _reserved_executor_intent(intent: dict[str, Any]) -> bool:
+    """Distinguish routine protected-main refreshes from historical TaskSpec intents."""
+    if "authority_mode" not in intent:
+        return False
+    if intent["authority_mode"] != RESERVED_EXECUTOR_AUTHORITY_MODE or any(
+        field in intent for field in (
+            "approval_task_id", "authority_task_spec", "authority_state_store",
+            "source_precondition", "runtime_approval",
+        )
+    ):
+        raise RuntimeRefreshError(
+            "runtime-authority-mode-invalid",
+            "reserved executor intent must not contain a second authority binding",
+        )
+    return True
+
+
+def _reserved_executor_paths(main_commit: str) -> dict[str, Path]:
+    home = Path.home()
+    state = home / ".local/state/bureau/runtime-refresh"
+    return {
+        "state_root": state,
+        "prefix": home / ".local/share/bureau",
+        "bin_dir": home / ".local/bin",
+        "libexec_dir": home / ".local/libexec",
+        "user_unit_dir": home / ".config/systemd/user",
+        "runtime_user_unit_dir": Path("/run/user") / str(os.getuid()) / "systemd/user",
+        "workspace": state / "workspaces" / main_commit,
+    }
+
+
+def _validate_reserved_executor_scope(
+    intent: dict[str, Any], *, manifest_path: Path | None = None,
+    resource_db: Path | None = None,
+) -> None:
+    """Routine authority covers only the canonical installed Bureau and protected main."""
+    main_commit = intent.get("main_commit")
+    if (
+        intent.get("schema_version") != SCHEMA_VERSION
+        or intent.get("repository") != DEFAULT_REPOSITORY
+        or intent.get("remote_url") != DEFAULT_REMOTE_URL
+        or intent.get("required_checks") != list(DEFAULT_REQUIRED_CHECKS)
+        or not isinstance(main_commit, str)
+        or len(main_commit) != 40
+        or any(c not in "0123456789abcdef" for c in main_commit)
+        or not _is_sha256(intent.get("target_sha256"))
+        or not _is_sha256(intent.get("expected_manifest_sha256"))
+    ):
+        raise RuntimeRefreshError(
+            "runtime-reserved-executor-scope-invalid",
+            "routine refresh requires the canonical repository and protected-main CI policy",
+        )
+    paths = _reserved_executor_paths(main_commit)
+    if any(intent.get(key) != str(path) or path.resolve() != path for key, path in paths.items()):
+        raise RuntimeRefreshError(
+            "runtime-reserved-executor-scope-invalid",
+            "routine refresh cannot select alternate runtime or workspace paths",
+        )
+    if manifest_path is not None and manifest_path != paths["prefix"] / "deployment-manifest.json":
+        raise RuntimeRefreshError(
+            "runtime-reserved-executor-scope-invalid", "routine manifest path is noncanonical"
+        )
+    if resource_db is not None and resource_db != DEFAULT_GRABOWSKI_RESOURCE_DB:
+        raise RuntimeRefreshError(
+            "runtime-reserved-executor-scope-invalid", "routine resource database is noncanonical"
+        )
+    if intent.get("required_resource_keys") != required_resource_keys(**paths):
+        raise RuntimeRefreshError(
+            "runtime-reserved-executor-scope-invalid", "routine resource scope is not exact"
+        )
+
+
+def _execution_lease_metadata(
+    intent: dict[str, Any], binding: dict[str, Any], executor_unit: str,
+) -> dict[str, str]:
+    metadata = {"executor_unit": executor_unit}
+    if _reserved_executor_intent(intent):
+        task_id = executor_unit.removeprefix("grabowski-task-").rsplit("-a", 1)[0]
+        if (
+            _grabowski_task_unit_attempt(executor_unit) is None
+            or len(task_id) != 24
+            or any(c not in "0123456789abcdef" for c in task_id)
+            or binding.get("task_id") != task_id
+            or binding.get("owner_id") != f"runtime-refresh:{intent['intent_sha256'][:16]}"
+        ):
+            raise RuntimeRefreshError(
+                "runtime-reserved-executor-lease-identity-invalid",
+                "routine refresh leases must identify the actual executor task and exact intent",
+            )
+        metadata["intent_sha256"] = intent["intent_sha256"]
+    return metadata
+
+
 @_serialize_runtime_authority_intent_closeout
 def prepare_intent(
     *,
@@ -6108,15 +6202,14 @@ def prepare_intent(
         raise RuntimeRefreshError(
             "candidate-not-deployable", f"candidate status is {candidate.get('status')!r}"
         )
-    # Human break-glass approval is intentionally not an authority input here.
-    # The runtime-refresh task identity, immutable target digest, TaskSpec revision,
-    # expiry, source precondition, executor identity and live leases provide the
-    # execution authority and concurrency boundary. The legacy approval arguments
-    # remain accepted by the Python/CLI surface only for rollout compatibility.
-    if not approval_task_id.strip():
+    # The reserved operator capability, exact target and live executor leases
+    # authorize routine protected-main releases. Explicit legacy task bindings
+    # remain available for the transitional and exceptional onboarding contracts.
+    routine = not approval_task_id.strip()
+    if routine and (authorized_by or authorization or break_glass or approval_reference):
         raise RuntimeRefreshError(
             "runtime-authority-binding-missing",
-            "runtime refresh requires an exact authority task binding",
+            "historical approval arguments do not authorize a routine refresh",
         )
     if ttl_seconds <= 0 or ttl_seconds > 3600:
         raise RuntimeRefreshError(
@@ -6130,60 +6223,70 @@ def prepare_intent(
         if runtime_user_unit_dir is None
         else runtime_user_unit_dir.expanduser().resolve()
     )
-    store = authority_store or _default_read_only_authority_store()
-    authority_task_spec = validate_authoritative_runtime_refresh_task(
-        store=store,
-        approval_task_id=approval_task_id.strip(),
-        target_sha256=candidate["target_sha256"],
-        target_main_commit=candidate["main_commit"],
-    )
-    current_authority = _read_authority_task(store, approval_task_id.strip())
-    _metadata, authority_contract = _runtime_authority_metadata(current_authority["spec"])
-    source_precondition = _validated_runtime_source_precondition(
-        authority_contract.get("source_precondition")
-    )
-    if source_precondition is not None:
-        observer_arguments: dict[str, Any] = {
-            "repository": candidate["repository"],
-            "manifest_path": (
-                manifest_path.expanduser().resolve()
-                if manifest_path is not None
-                else prefix.expanduser().resolve() / "deployment-manifest.json"
-            ),
-            "required_checks": tuple(candidate["required_checks"]),
-            "now": current,
-            "registered_source_commit": source_precondition[
-                "registered_deployed_source_commit"
-            ],
+    source_precondition = None
+    if routine:
+        authority_fields: dict[str, Any] = {"authority_mode": RESERVED_EXECUTOR_AUTHORITY_MODE}
+    else:
+        store = authority_store or _default_read_only_authority_store()
+        authority_task_spec = validate_authoritative_runtime_refresh_task(
+            store=store,
+            approval_task_id=approval_task_id.strip(),
+            target_sha256=candidate["target_sha256"],
+            target_main_commit=candidate["main_commit"],
+        )
+        current_authority = _read_authority_task(store, approval_task_id.strip())
+        _metadata, authority_contract = _runtime_authority_metadata(current_authority["spec"])
+        source_precondition = _validated_runtime_source_precondition(
+            authority_contract.get("source_precondition")
+        )
+        if source_precondition is not None:
+            observer_arguments: dict[str, Any] = {
+                "repository": candidate["repository"],
+                "manifest_path": (
+                    manifest_path.expanduser().resolve()
+                    if manifest_path is not None
+                    else prefix.expanduser().resolve() / "deployment-manifest.json"
+                ),
+                "required_checks": tuple(candidate["required_checks"]),
+                "now": current,
+                "registered_source_commit": source_precondition[
+                    "registered_deployed_source_commit"
+                ],
+            }
+            fresh_candidate = observer(**observer_arguments)
+            verify_digest(fresh_candidate, "observation_sha256")
+            if fresh_candidate.get("status") not in {"candidate", "alert"}:
+                raise RuntimeRefreshError(
+                    "source-precondition-fresh-candidate-blocked",
+                    "fresh runtime-refresh observation is not deployable before intent creation",
+                    details={
+                        "status": fresh_candidate.get("status"),
+                        "reason_codes": fresh_candidate.get("reason_codes"),
+                    },
+                )
+            _validate_candidate_source_precondition(fresh_candidate, source_precondition)
+            if (
+                fresh_candidate.get("main_commit") != candidate.get("main_commit")
+                or fresh_candidate.get("target_sha256") != candidate.get("target_sha256")
+            ):
+                raise RuntimeRefreshError(
+                    "source-precondition-target-drift",
+                    "fresh source-precondition observation differs from the reviewed "
+                    "deployment target",
+                    details={
+                        "candidate_main_commit": candidate.get("main_commit"),
+                        "fresh_main_commit": fresh_candidate.get("main_commit"),
+                        "candidate_target_sha256": candidate.get("target_sha256"),
+                        "fresh_target_sha256": fresh_candidate.get("target_sha256"),
+                    },
+                )
+            candidate = fresh_candidate
+        authority_state_store = _authority_store_binding(store)
+        authority_fields = {
+            "approval_task_id": approval_task_id.strip(),
+            "authority_state_store": authority_state_store,
+            "authority_task_spec": authority_task_spec,
         }
-        fresh_candidate = observer(**observer_arguments)
-        verify_digest(fresh_candidate, "observation_sha256")
-        if fresh_candidate.get("status") not in {"candidate", "alert"}:
-            raise RuntimeRefreshError(
-                "source-precondition-fresh-candidate-blocked",
-                "fresh runtime-refresh observation is not deployable before intent creation",
-                details={
-                    "status": fresh_candidate.get("status"),
-                    "reason_codes": fresh_candidate.get("reason_codes"),
-                },
-            )
-        _validate_candidate_source_precondition(fresh_candidate, source_precondition)
-        if (
-            fresh_candidate.get("main_commit") != candidate.get("main_commit")
-            or fresh_candidate.get("target_sha256") != candidate.get("target_sha256")
-        ):
-            raise RuntimeRefreshError(
-                "source-precondition-target-drift",
-                "fresh source-precondition observation differs from the reviewed deployment target",
-                details={
-                    "candidate_main_commit": candidate.get("main_commit"),
-                    "fresh_main_commit": fresh_candidate.get("main_commit"),
-                    "candidate_target_sha256": candidate.get("target_sha256"),
-                    "fresh_target_sha256": fresh_candidate.get("target_sha256"),
-                },
-            )
-        candidate = fresh_candidate
-    authority_state_store = _authority_store_binding(store)
     workspace = state_root / "workspaces" / candidate["main_commit"]
     intent: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -6214,9 +6317,7 @@ def prepare_intent(
             libexec_dir=resolved_libexec_dir,
             runtime_user_unit_dir=resolved_runtime_user_unit_dir,
         ),
-        "approval_task_id": approval_task_id.strip(),
-        "authority_state_store": authority_state_store,
-        "authority_task_spec": authority_task_spec,
+        **authority_fields,
         "created_at": isoformat(current),
         "expires_at": isoformat(current + timedelta(seconds=ttl_seconds)),
         "nonce": uuid.uuid4().hex,
@@ -6228,6 +6329,8 @@ def prepare_intent(
     }
     if source_precondition is not None:
         intent["source_precondition"] = source_precondition
+    if routine:
+        _validate_reserved_executor_scope(intent, manifest_path=manifest_path)
     intent = bind_digest(intent, "intent_sha256")
     path = state_root / "intents" / f"{intent['intent_sha256']}.json"
     try:
@@ -6293,6 +6396,8 @@ def validate_runtime_refresh_intent(
             "approval-source-commit-mismatch",
             "runtime intent is bound to another source commit",
         )
+    if _reserved_executor_intent(intent):
+        _validate_reserved_executor_scope(intent)
     return intent
 
 
@@ -6372,8 +6477,7 @@ def validate_runtime_install_authority(
             details={"mismatches": mismatches},
         )
 
-    expected_authority = _intent_authority_record(intent)
-    store = _bound_authority_store(intent, None)
+    routine = _reserved_executor_intent(intent)
     started_path = resolved_state_root / "attempts" / intent["target_sha256"] / "started.json"
     if started_path.is_symlink() or not started_path.is_file():
         raise RuntimeRefreshError(
@@ -6395,36 +6499,45 @@ def validate_runtime_install_authority(
             "installer attempt-start record is not bound to the exact intent",
         )
 
-    bound_authority = started.get("authority_task_spec")
-    if not isinstance(bound_authority, dict):
-        raise RuntimeRefreshError(
-            "runtime-install-authority-binding-missing",
-            "installer attempt has no target-bound TaskSpec authority",
-        )
-    if (
-        bound_authority.get("task_id") != expected_authority["task_id"]
-        or bound_authority.get("authority_revision") != expected_authority["revision"]
-        or bound_authority.get("authority_spec_sha256") != expected_authority["spec_sha256"]
-    ):
-        raise RuntimeRefreshError(
-            "runtime-install-authority-baseline-mismatch",
-            "installer attempt authority differs from the immutable intent baseline",
-        )
-    live_authority = validate_authoritative_runtime_refresh_task(
-        store=store,
-        approval_task_id=expected_authority["task_id"],
-        target_sha256=expected_authority["target_sha256"],
-        expected_intent_sha256=intent["intent_sha256"],
-        allow_bound_intent=True,
-        target_main_commit=intent["main_commit"],
-    )
-    for field in ("revision", "spec_sha256", "target_binding_receipt"):
-        if bound_authority.get(field) != live_authority.get(field):
+    if routine:
+        if "authority_task_spec" in started:
             raise RuntimeRefreshError(
-                "runtime-install-authority-drift",
-                "installer TaskSpec authority changed after controller binding",
-                details={"field": field},
+                "runtime-install-authority-binding-invalid",
+                "routine attempt contains a TaskSpec authority binding",
             )
+    else:
+        expected_authority = _intent_authority_record(intent)
+        store = _bound_authority_store(intent, None)
+        bound_authority = started.get("authority_task_spec")
+        if not isinstance(bound_authority, dict):
+            raise RuntimeRefreshError(
+                "runtime-install-authority-binding-missing",
+                "installer attempt has no target-bound TaskSpec authority",
+            )
+        if (
+            bound_authority.get("task_id") != expected_authority["task_id"]
+            or bound_authority.get("authority_revision") != expected_authority["revision"]
+            or bound_authority.get("authority_spec_sha256") != expected_authority["spec_sha256"]
+        ):
+            raise RuntimeRefreshError(
+                "runtime-install-authority-baseline-mismatch",
+                "installer attempt authority differs from the immutable intent baseline",
+            )
+        live_authority = validate_authoritative_runtime_refresh_task(
+            store=store,
+            approval_task_id=expected_authority["task_id"],
+            target_sha256=expected_authority["target_sha256"],
+            expected_intent_sha256=intent["intent_sha256"],
+            allow_bound_intent=True,
+            target_main_commit=intent["main_commit"],
+        )
+        for field in ("revision", "spec_sha256", "target_binding_receipt"):
+            if bound_authority.get(field) != live_authority.get(field):
+                raise RuntimeRefreshError(
+                    "runtime-install-authority-drift",
+                    "installer TaskSpec authority changed after controller binding",
+                    details={"field": field},
+                )
 
     execution_preflight = started.get("execution_context_preflight")
     executor_unit = (
@@ -6469,13 +6582,16 @@ def validate_runtime_install_authority(
             "runtime-install-lease-binding-invalid",
             "installer attempt lease identity is invalid",
         )
+    if routine:
+        _validate_reserved_executor_scope(intent, resource_db=Path(stored_resource_db))
+    binding_identity = {"owner_id": owner_id, "task_id": task_id}
     live_binding = validate_live_lease_binding(
         intent,
-        {"owner_id": owner_id, "task_id": task_id},
+        binding_identity,
         resource_db=Path(stored_resource_db),
         now=current,
         min_remaining_seconds=30,
-        required_metadata={"executor_unit": executor_unit},
+        required_metadata=_execution_lease_metadata(intent, binding_identity, executor_unit),
     )
     if (
         stored_binding.get("owner_id") != live_binding["owner_id"]
@@ -6912,7 +7028,9 @@ def validate_legacy_runtime_refresh_bootstrap(
             continue
         if intent_path.stem != intent.get("intent_sha256"):
             continue
-        if "runtime_approval" in intent or "approval_task_id" in intent:
+        if any(
+            field in intent for field in ("runtime_approval", "approval_task_id", "authority_mode")
+        ):
             continue
         if intent.get("kind") != "bureau_runtime_refresh_intent":
             continue
@@ -12385,8 +12503,13 @@ def apply_runtime_refresh(
     resolved_state_root = state_root.expanduser().resolve()
     if Path(intent["state_root"]).expanduser().resolve() != resolved_state_root:
         raise RuntimeRefreshError("intent-state-root-mismatch", "intent state root differs")
-    store = _bound_authority_store(intent, authority_store)
-    expected_authority = _intent_authority_record(intent)
+    routine = _reserved_executor_intent(intent)
+    if routine:
+        _validate_reserved_executor_scope(
+            intent, manifest_path=manifest_path, resource_db=resource_db
+        )
+    store = None if routine else _bound_authority_store(intent, authority_store)
+    expected_authority = None if routine else _intent_authority_record(intent)
     attempt_dir = resolved_state_root / "attempts" / intent["target_sha256"]
     started_path = attempt_dir / "started.json"
     result_path = attempt_dir / "result.json"
@@ -12430,7 +12553,7 @@ def apply_runtime_refresh(
         if require_grabowski_task_executor and expected_executor_unit is None:
             execution_preflight()
         required_metadata = (
-            {"executor_unit": expected_executor_unit}
+            _execution_lease_metadata(intent, lease_binding, expected_executor_unit)
             if require_grabowski_task_executor
             else None
         )
@@ -12462,13 +12585,14 @@ def apply_runtime_refresh(
                 "no-effect-result-invalid",
                 "intent-bound no-effect result is not an already-current success",
             )
-        consume_runtime_refresh_authority(
-            store=store,
-            intent=intent,
-            result=existing,
-            now=current,
-            before_initial_consumption=guard_authority_consumption,
-        )
+        if not routine:
+            consume_runtime_refresh_authority(
+                store=store,
+                intent=intent,
+                result=existing,
+                now=current,
+                before_initial_consumption=guard_authority_consumption,
+            )
         return {**existing, "reused": True}
     if result_path.exists():
         existing = read_json(result_path)
@@ -12482,7 +12606,8 @@ def apply_runtime_refresh(
             )
             verify_digest(result_intent, "intent_sha256")
             if (
-                result_intent.get("approval_task_id") != intent.get("approval_task_id")
+                _reserved_executor_intent(result_intent) != routine
+                or result_intent.get("approval_task_id") != intent.get("approval_task_id")
                 or result_intent.get("target_sha256") != intent.get("target_sha256")
                 or result_intent.get("main_commit") != intent.get("main_commit")
                 or result_intent.get("authority_state_store") != intent.get("authority_state_store")
@@ -12497,6 +12622,8 @@ def apply_runtime_refresh(
                 "target result has no valid intent digest",
             )
         existing = _validate_result_for_intent(existing, result_intent)
+        if routine:
+            return {**existing, "reused": True}
         if existing.get("status") in {"deployed", "already_current"}:
             consume_runtime_refresh_authority(
                 store=store,
@@ -12516,14 +12643,15 @@ def apply_runtime_refresh(
             )
         return {**existing, "reused": True}
     if started_path.exists():
-        validate_authoritative_runtime_refresh_task(
-            store=store,
-            approval_task_id=expected_authority["task_id"],
-            target_sha256=expected_authority["target_sha256"],
-            expected_intent_sha256=intent["intent_sha256"],
-            allow_bound_intent=True,
-            target_main_commit=intent["main_commit"],
-        )
+        if not routine:
+            validate_authoritative_runtime_refresh_task(
+                store=store,
+                approval_task_id=expected_authority["task_id"],
+                target_sha256=expected_authority["target_sha256"],
+                expected_intent_sha256=intent["intent_sha256"],
+                allow_bound_intent=True,
+                target_main_commit=intent["main_commit"],
+            )
         started = read_json(started_path)
         return {
             "schema_version": SCHEMA_VERSION,
@@ -12535,27 +12663,29 @@ def apply_runtime_refresh(
             "does_not_establish": ["safe_retry", "deployment_outcome"],
         }
 
-    validate_authoritative_runtime_refresh_task(
-        store=store,
-        approval_task_id=expected_authority["task_id"],
-        target_sha256=expected_authority["target_sha256"],
-        expected_revision=expected_authority["revision"],
-        expected_spec_sha256=expected_authority["spec_sha256"],
-        target_main_commit=intent["main_commit"],
-    )
-    current_authority = _read_authority_task(store, expected_authority["task_id"])
-    _metadata, authority_contract = _runtime_authority_metadata(current_authority["spec"])
-    _validate_intent_authority_contract_generation(
-        expected_authority=expected_authority, authority=authority_contract
-    )
-    source_precondition = _validated_runtime_source_precondition(
-        authority_contract.get("source_precondition")
-    )
-    if intent.get("source_precondition") != source_precondition:
-        raise RuntimeRefreshError(
-            "source-precondition-intent-drift",
-            "runtime-refresh intent source precondition differs from current authority",
+    source_precondition = None
+    if not routine:
+        validate_authoritative_runtime_refresh_task(
+            store=store,
+            approval_task_id=expected_authority["task_id"],
+            target_sha256=expected_authority["target_sha256"],
+            expected_revision=expected_authority["revision"],
+            expected_spec_sha256=expected_authority["spec_sha256"],
+            target_main_commit=intent["main_commit"],
         )
+        current_authority = _read_authority_task(store, expected_authority["task_id"])
+        _metadata, authority_contract = _runtime_authority_metadata(current_authority["spec"])
+        _validate_intent_authority_contract_generation(
+            expected_authority=expected_authority, authority=authority_contract
+        )
+        source_precondition = _validated_runtime_source_precondition(
+            authority_contract.get("source_precondition")
+        )
+        if intent.get("source_precondition") != source_precondition:
+            raise RuntimeRefreshError(
+                "source-precondition-intent-drift",
+                "runtime-refresh intent source precondition differs from current authority",
+            )
     intent_resource_keys = set(intent.get("required_resource_keys", []))
     live_launcher_keys = set(launcher_mutation_resource_keys(prefix=prefix, bin_dir=bin_dir))
     unleased_launcher_drift = sorted(live_launcher_keys - intent_resource_keys)
@@ -12647,7 +12777,11 @@ def apply_runtime_refresh(
         if guarded is not None:
             binding = guarded["lease_binding"]
             execution_context_preflight = guarded["execution_context_preflight"]
-        bound_authority = bind_runtime_refresh_authority(store=store, intent=intent, now=current)
+        authority_fields = {} if routine else {
+            "authority_task_spec": bind_runtime_refresh_authority(
+                store=store, intent=intent, now=current
+            )
+        }
         result = _write_attempt_result(
             no_effect_result_path,
             {
@@ -12658,7 +12792,7 @@ def apply_runtime_refresh(
                 "target_sha256": intent["target_sha256"],
                 "observed_target_sha256": live.get("target_sha256"),
                 "main_commit": intent["main_commit"],
-                "authority_task_spec": bound_authority,
+                **authority_fields,
                 "scheduler": scheduler_evidence,
                 "manifest_sha256": manifest_sha256,
                 "finished_at": isoformat(current),
@@ -12668,7 +12802,10 @@ def apply_runtime_refresh(
                 **source_precondition_result_fields,
             },
         )
-        consume_runtime_refresh_authority(store=store, intent=intent, result=result, now=current)
+        if not routine:
+            consume_runtime_refresh_authority(
+                store=store, intent=intent, result=result, now=current
+            )
         return result
     if live.get("target_sha256") != intent.get("target_sha256"):
         raise RuntimeRefreshError(
@@ -12708,9 +12845,13 @@ def apply_runtime_refresh(
         else None
     )
 
-    # This CAS is the last authority operation before the attempt ledger and
-    # runtime effects. It prevents two targets from racing on one TaskSpec.
-    bound_authority = bind_runtime_refresh_authority(store=store, intent=intent, now=current)
+    # For routine releases the exact executor leases and create-only target ledger
+    # already serialize effects. Only exceptional legacy intents bind a TaskSpec.
+    authority_fields = {} if routine else {
+        "authority_task_spec": bind_runtime_refresh_authority(
+            store=store, intent=intent, now=current
+        )
+    }
     started = bind_digest(
         {
             "schema_version": SCHEMA_VERSION,
@@ -12718,7 +12859,7 @@ def apply_runtime_refresh(
             "intent_sha256": intent["intent_sha256"],
             "target_sha256": intent["target_sha256"],
             "main_commit": intent["main_commit"],
-            "authority_task_spec": bound_authority,
+            **authority_fields,
             "lease_binding": binding,
             "execution_context_preflight": execution_context_preflight,
             **source_precondition_result_fields,
@@ -12770,7 +12911,7 @@ def apply_runtime_refresh(
                 "intent_sha256": intent["intent_sha256"],
                 "target_sha256": intent["target_sha256"],
                 "main_commit": intent["main_commit"],
-                "authority_task_spec": bound_authority,
+                **authority_fields,
                 "source_identity": source_identity,
                 "install_receipt": install_receipt,
                 "readback": evidence,
@@ -12796,7 +12937,10 @@ def apply_runtime_refresh(
         error = {"code": "unexpected-error", "message": repr(exc), "details": {}}
         status = "unclear" if effect_started else "failed"
     else:
-        consume_runtime_refresh_authority(store=store, intent=intent, result=result, now=current)
+        if not routine:
+            consume_runtime_refresh_authority(
+                store=store, intent=intent, result=result, now=current
+            )
         shutil.rmtree(workspace)
         return result
     return _write_attempt_result(
@@ -12808,7 +12952,7 @@ def apply_runtime_refresh(
             "intent_sha256": intent["intent_sha256"],
             "target_sha256": intent["target_sha256"],
             "main_commit": intent["main_commit"],
-            "authority_task_spec": bound_authority,
+            **authority_fields,
             "error": error,
             "lease_binding": binding,
             "execution_context_preflight": execution_context_preflight,
@@ -12914,7 +13058,9 @@ def parser() -> argparse.ArgumentParser:
     intent.add_argument("--authorization", default="")
     intent.add_argument("--break-glass", action="store_true")
     intent.add_argument("--approval-reference", default="")
-    intent.add_argument("--approval-task-id", required=True)
+    intent.add_argument("--approval-task-id", default="")
+    validate = sub.add_parser("validate-intent")
+    validate.add_argument("--intent", required=True, type=Path)
     intent.add_argument("--ttl-seconds", type=int, default=DEFAULT_INTENT_TTL_SECONDS)
 
     apply = sub.add_parser("apply")
@@ -13027,6 +13173,15 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path=manifest_path,
             )
             print(json.dumps({**intent, "intent_path": str(path)}, sort_keys=True))
+            return 0
+        if args.command == "validate-intent":
+            intent = validate_runtime_refresh_intent(
+                _resolved(args.intent),
+                minimum_remaining_seconds=DEFAULT_MIN_RUNTIME_APPROVAL_REMAINING_SECONDS,
+            )
+            if _reserved_executor_intent(intent):
+                _validate_reserved_executor_scope(intent, manifest_path=manifest_path)
+            print(json.dumps(intent, sort_keys=True))
             return 0
         if args.command == "apply":
             result = apply_runtime_refresh(

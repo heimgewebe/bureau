@@ -813,8 +813,12 @@ def build_frontier_report(
                     "reach the configured claimable supply floor"
                     if floor_unreachable
                     else (
-                        "authoritative claimable supply is below its configured floor; "
-                        "fallback proposals remain non-authoritative until canonical publication"
+                        "explicit claimability diagnosis has blockers; no refill is requested"
+                        if supply_metrics.get("floor") == 0
+                        else (
+                            "authoritative claimable supply is below its configured floor; "
+                            "fallback proposals remain non-authoritative until canonical publication"
+                        )
                     )
                 ),
                 "normal_claimable_count": supply_metrics.get("normal_claimable_count"),
@@ -907,6 +911,11 @@ def next_action(selected: list[dict[str, Any]], bottlenecks: list[dict[str, Any]
             "treat the supply floor as currently unreachable; resolve the reported "
             "capability or resource-packability causes before generating more fallbacks"
         )
+    if any(
+        item.get("kind") == "claimable_task_supply_blocked" and item.get("floor") == 0
+        for item in bottlenecks
+    ):
+        return "resolve the reported diagnostic blockers; no refill is requested"
     if any(item.get("kind") == "claimable_task_supply_blocked" for item in bottlenecks):
         return "resolve the exact supply blockers before reviewing any fallback publication plan"
     if any(item.get("kind") == "claimable_task_supply_below_floor" for item in bottlenecks):

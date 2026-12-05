@@ -2522,6 +2522,7 @@ def _scheduler_readback(
     prior_timers: dict[str, dict[str, str]],
     timer_intent: dict[str, str],
     command_runner: Callable[[list[str]], subprocess.CompletedProcess[str]],
+    legacy_supply_persistent: bool = False,
 ) -> dict[str, Any]:
     artifacts = _scheduler_artifacts(
         release=release,
@@ -2586,21 +2587,24 @@ def _scheduler_readback(
                 "managed scheduler unit is not loaded from its converged fragment",
                 details={"name": name, "timer": timer, "service": service},
             )
-        if name == REQUIRED_RUNTIME_TIMER and timer_intent[name] != "disabled":
+        if name == REQUIRED_RUNTIME_TIMER and (
+            timer_intent[name] in {"enabled", "enabled-runtime"} or legacy_supply_persistent
+        ):
+            expected_enablement = "enabled" if legacy_supply_persistent else timer_intent[name]
             if (
-                timer["UnitFileState"] != "enabled"
+                timer["UnitFileState"] != expected_enablement
                 or timer["ActiveState"] != "active"
                 or timer["SubState"] != "waiting"
             ):
                 raise RuntimeRefreshError(
                     "scheduler-required-timer-invalid",
-                    "required task-supply timer is not enabled and waiting",
+                    "explicitly enabled task-supply timer is not enabled and waiting",
                     details={"timer": timer, "service": service},
                 )
             if service["ActiveState"] == "failed" or service["Result"] != "success":
                 raise RuntimeRefreshError(
                     "scheduler-required-service-invalid",
-                    "required task-supply service is failed or has a non-success result",
+                    "enabled task-supply service is failed or has a non-success result",
                     details={"timer": timer, "service": service},
                 )
             continue
@@ -2762,15 +2766,15 @@ def converge_user_scheduler(
             )
         except (OSError, RuntimeError):
             link_matches = False
-        if intents[REQUIRED_RUNTIME_TIMER] != "disabled" and not link_matches:
-            # Preserve an explicit opt-out instead of reviving automatic task supply.
+        if intents[REQUIRED_RUNTIME_TIMER] == "enabled" and not link_matches:
+            # Repair persistent enablement only when it was explicitly present.
             mutated_enablement_paths.add(str(persistent_link))
             _replace_with_symlink(
                 persistent_link, f"../{REQUIRED_RUNTIME_TIMER}.timer"
             )
         systemd_mutated = True
         _run_scheduler_command(["daemon-reload"], command_runner=runner)
-        if intents[REQUIRED_RUNTIME_TIMER] != "disabled":
+        if intents[REQUIRED_RUNTIME_TIMER] in {"enabled", "enabled-runtime"}:
             _run_scheduler_command(
                 ["start", f"{REQUIRED_RUNTIME_TIMER}.timer"],
                 command_runner=runner,
@@ -2863,6 +2867,20 @@ def readback_user_scheduler(
         raise RuntimeRefreshError(
             "scheduler-receipt-invalid", "installer scheduler receipt lacks timer preimage"
         )
+    # Old refreshes activated absent timers and promoted runtime-only enablement.
+    # Authenticate those immutable receipts without repeating that behavior.
+    recorded_timers = scheduler_receipt.get("timers")
+    recorded_supply = (
+        recorded_timers.get(REQUIRED_RUNTIME_TIMER, {})
+        if isinstance(recorded_timers, dict)
+        else {}
+    )
+    legacy_supply_persistent = (
+        timer_intent.get(REQUIRED_RUNTIME_TIMER) in {"absent", "enabled-runtime"}
+        and isinstance(recorded_supply, dict)
+        and recorded_supply.get("UnitFileState") == "enabled"
+        and recorded_supply.get("ActiveState") == "active"
+    )
     return _scheduler_readback(
         source_commit=expected_commit,
         release_id=str(scheduler_receipt.get("release_id", "")),
@@ -2872,6 +2890,7 @@ def readback_user_scheduler(
         prior_timers=prior_timers,
         timer_intent=timer_intent,
         command_runner=runner,
+        legacy_supply_persistent=legacy_supply_persistent,
     )
 
 

@@ -535,7 +535,7 @@ def test_manifest_bound_registry_head_refreshes_snapshot_without_git(tmp_path: P
     assert summary["publication"]["attempted"] is False
 
 
-def test_manifest_bound_registry_head_can_publish_state_store_only(tmp_path: Path) -> None:
+def test_default_supply_never_publishes_to_state_store(tmp_path: Path) -> None:
     root = registry_copy(tmp_path)
     queue_before = (root / "registry/queue.json").read_bytes()
     summary = run_supply_cycle(
@@ -549,6 +549,8 @@ def test_manifest_bound_registry_head_can_publish_state_store_only(tmp_path: Pat
         registry_head=HEAD,
         observer=observer_for([unbound_candidate(index) for index in range(8)]),
     )
+    assert summary["status"] == "blocked"
+    assert "worker-capability-profile-unbound" in summary["blockers"]
     assert summary["publication"]["status"] == "preview-only"
     assert summary["publication"]["attempted"] is False
     assert summary["publication"]["created_task_ids"] == []

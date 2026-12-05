@@ -1052,6 +1052,8 @@ def _next_action(summary: dict[str, Any]) -> str:
             return "no artificial supply target; dispatch only existing useful work"
         return "claimable supply is at or above its floor; dispatch normal work"
     if summary["status"] == "blocked":
+        if summary["metrics"].get("floor") == 0:
+            return "resolve the reported diagnostic blockers; no refill is requested"
         return "resolve the exact supply blockers before requesting mutation authority"
     if summary["publication"]["status"] == "published":
         return "re-run the normal claim path against the published canonical tasks"

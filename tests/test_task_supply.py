@@ -433,6 +433,32 @@ def test_default_supply_never_manufactures_tasks(tmp_path: Path) -> None:
     assert existing["proposals"] == []
 
 
+def test_disabled_supply_reports_real_diagnostic_blockers(tmp_path: Path) -> None:
+    result = report(
+        tmp_path, [], policy=DEFAULT_SUPPLY_POLICY, runtime_healthy=False,
+        mutation_authority=True,
+    )
+    assert result["status"] == "blocked"
+    assert "required-runtime-unhealthy" in result["blockers"]
+    assert result["proposals"] == []
+    assert result["publication_plan"]["actions"] == []
+    assert result["publication_plan"]["status"] == "preview-only"
+
+    supply_path = tmp_path / "supply.json"
+    supply_path.write_text(json.dumps(result), encoding="utf-8")
+    frontier = build_frontier_report(
+        empty_source_state(), task_supply_report_path=supply_path, generated_at=NOW,
+    )
+    assert any(
+        item["kind"] == "claimable_task_supply_blocked"
+        and item["floor"] == 0
+        for item in frontier["bottlenecks"]
+    )
+    assert frontier["next_action"] == (
+        "resolve the reported diagnostic blockers; no refill is requested"
+    )
+
+
 def test_raw_ready_is_not_claimability(tmp_path: Path) -> None:
     result = report(
         tmp_path,

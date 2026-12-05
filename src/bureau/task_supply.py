@@ -1119,7 +1119,9 @@ def build_supply_report(
         else:
             report_blockers.append("fallback-catalog-exhausted-without-publishable-candidate")
     report_blockers = sorted(set(report_blockers))
-    if joint_claimable_count >= policy.floor:
+    if policy.floor == 0 and report_blockers:
+        status = "blocked"
+    elif joint_claimable_count >= policy.floor:
         status = "satisfied"
     elif report_blockers:
         status = "blocked"

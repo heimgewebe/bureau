@@ -5926,10 +5926,16 @@ def test_routine_validate_intent_cli_checks_manifest_scope_and_digest(
 
 
 @pytest.mark.parametrize(
-    "mismatch", [None, "intent", "owner", "task", "unit", "no_executor", "generic_task"]
+    ("mismatch", "cleanup_failure"),
+    [(None, False), (None, True)]
+    + [
+        (value, False)
+        for value in ("intent", "owner", "task", "unit", "no_executor", "generic_task")
+    ],
 )
 def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str | None,
+    cleanup_failure: bool, capsys: pytest.CaptureFixture,
 ) -> None:
     observed, manifest, intent, path = prepare_routine_intent(tmp_path, monkeypatch)
     task_id = "a" * 24
@@ -5982,9 +5988,25 @@ def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
         assert not effects
         assert not (Path(intent["state_root"]) / "attempts" / intent["target_sha256"]).exists()
         return
-    result = refresh.apply_runtime_refresh(**arguments)
+    workspace = Path(intent["workspace"])
+    if cleanup_failure:
+        def fail_cleanup(path: Path) -> None:
+            assert path == workspace
+            raise PermissionError(13, "simulated cleanup failure")
+
+        with monkeypatch.context() as cleanup_patch:
+            cleanup_patch.setattr(refresh.shutil, "rmtree", fail_cleanup)
+            result = refresh.apply_runtime_refresh(**arguments)
+        assert workspace.is_dir()
+        assert "workspace cleanup failed: PermissionError (errno=13)" in capsys.readouterr().err
+    else:
+        result = refresh.apply_runtime_refresh(**arguments)
+        assert not workspace.exists()
     assert result["status"] == "deployed"
     assert "authority_task_spec" not in result
+    assert refresh.read_json(
+        Path(intent["state_root"]) / "attempts" / intent["target_sha256"] / "result.json"
+    ) == result
     assert len(effects) == 1
     assert refresh.apply_runtime_refresh(**arguments)["reused"] is True
     assert len(effects) == 1

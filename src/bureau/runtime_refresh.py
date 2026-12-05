@@ -12935,7 +12935,17 @@ def apply_runtime_refresh(
             consume_runtime_refresh_authority(
                 store=store, intent=intent, result=result, now=current
             )
-        shutil.rmtree(workspace)
+        # The immutable deployed result and any legacy authority consumption
+        # are already committed. A failed scratch cleanup cannot undo them
+        # or turn a proven deployment into a failed terminal executor.
+        try:
+            shutil.rmtree(workspace)
+        except OSError as exc:
+            print(
+                f"runtime refresh deployed; workspace cleanup failed: "
+                f"{type(exc).__name__} (errno={exc.errno}): {workspace}",
+                file=sys.stderr,
+            )
         return result
     return _write_attempt_result(
         result_path,

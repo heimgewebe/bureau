@@ -713,6 +713,17 @@ def test_selection_rejects_grabowski_task_id_for_ci_failed_lane() -> None:
     assert "next_action" not in values[0]
 
 
+def test_legacy_binding_advice_cleared_even_outside_selection_window() -> None:
+    selected = lane("first", "merge_candidate", "BUR-2026-001-T999")
+    unbound = lane("later", "planned", None)
+    unbound["next_action"] = "bind to canonical Bureau task before dispatch"
+    unbound["selection_blockers"] = ["missing_canonical_bureau_task_id", "manual_prerequisite"]
+    result = select_lanes_for_plan_with_evidence([selected, unbound], {"max_selected_lanes": 1})
+    assert result["selected_lanes"] == [selected]
+    assert unbound["selection_blockers"] == ["manual_prerequisite"]
+    assert "existing technical lane" in unbound["next_action"]
+
+
 def test_selection_selects_bound_planned_lane() -> None:
     selection = select_lanes_for_plan_with_evidence(
         [lane("lane-1", "planned", "BUR-2026-001-T999")]

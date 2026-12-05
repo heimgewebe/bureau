@@ -5287,6 +5287,7 @@ def test_target_bound_first_task_keeps_existing_review_and_second_is_ordinary(
         publication_preview(registry, store, plan_path=path)
     assert denied.value.code == "review-missing"
     preview, db = _review_first_task(registry, store, path, tmp_path)
+    assert preview["lease_task_id"] == task["id"]
     first = _first_task_publish(registry, store, path, db, tmp_path)
     assert first["status"] == "published"
     recorded = candidate_record(

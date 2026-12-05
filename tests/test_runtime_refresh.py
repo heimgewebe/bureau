@@ -5904,7 +5904,28 @@ def test_routine_intent_requires_canonical_scope_and_no_task_authority(
             refresh.validate_runtime_refresh_intent(changed_path, now=NOW)
 
 
-@pytest.mark.parametrize("mismatch", [None, "intent", "owner", "task", "unit"])
+def test_routine_validate_intent_cli_checks_manifest_scope_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    _, manifest, intent, path = prepare_routine_intent(tmp_path, monkeypatch)
+    monkeypatch.setattr(refresh, "utc_now", lambda: NOW)
+    args = ["--manifest", str(manifest), "validate-intent", "--intent", str(path)]
+    assert refresh.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == intent
+    changed = refresh.bind_digest({**intent, "required_checks": []}, "intent_sha256")
+    changed_path = tmp_path / "noncanonical.json"
+    changed_path.write_bytes(refresh.canonical_bytes(changed))
+    assert refresh.main([*args[:-1], str(changed_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == (
+        "runtime-reserved-executor-scope-invalid"
+    )
+    assert refresh.main(["--manifest", str(tmp_path / "foreign"), *args[2:]]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == (
+        "runtime-reserved-executor-scope-invalid"
+    )
+
+
+@pytest.mark.parametrize("mismatch", [None, "intent", "owner", "task", "unit", "no_executor"])
 def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str | None,
 ) -> None:
@@ -5913,7 +5934,8 @@ def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
     unit = f"grabowski-task-{task_id}-a1.service"
     owner = f"runtime-refresh:{intent['intent_sha256'][:16]}"
     monkeypatch.setattr(
-        refresh, "_current_systemd_execution_identity", lambda: (unit, "d" * 32)
+        refresh, "_current_systemd_execution_identity",
+        lambda: (None, None) if mismatch == "no_executor" else (unit, "d" * 32),
     )
     metadata = {
         "executor_unit": unit if mismatch != "unit" else "grabowski-task-other-a1.service",
@@ -5961,6 +5983,21 @@ def test_routine_refresh_binds_real_executor_and_deduplicates_effects(
     assert len(effects) == 1
     assert refresh.apply_runtime_refresh(**arguments)["reused"] is True
     assert len(effects) == 1
+    started_path = (
+        Path(intent["state_root"]) / "attempts" / intent["target_sha256"] / "started.json"
+    )
+    started = refresh.read_json(started_path)
+    started.pop("execution_context_preflight")
+    started_path.write_bytes(refresh.canonical_bytes(refresh.bind_digest(started, "start_sha256")))
+    with pytest.raises(refresh.RuntimeRefreshError) as missing:
+        refresh.validate_runtime_install_authority(
+            path, expected_source_commit=intent["main_commit"],
+            prefix=Path(intent["prefix"]), bin_dir=Path(intent["bin_dir"]),
+            user_unit_dir=Path(intent["user_unit_dir"]), libexec_dir=Path(intent["libexec_dir"]),
+            runtime_user_unit_dir=Path(intent["runtime_user_unit_dir"]), now=NOW,
+        )
+    assert missing.value.code == "runtime-install-executor-binding-missing"
+
 
 def test_scheduler_resource_keys_lease_exact_persistent_and_runtime_wants_links() -> None:
     user_unit_dir = Path("/test/home/.config/systemd/user")

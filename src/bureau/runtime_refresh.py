@@ -6157,6 +6157,11 @@ def _validate_reserved_executor_scope(
 def _execution_lease_metadata(
     intent: dict[str, Any], binding: dict[str, Any], executor_unit: str,
 ) -> dict[str, str]:
+    if not isinstance(executor_unit, str) or not executor_unit:
+        raise RuntimeRefreshError(
+            "runtime-install-executor-binding-missing",
+            "routine or historical refresh requires an exact executor unit",
+        )
     metadata = {"executor_unit": executor_unit}
     if _reserved_executor_intent(intent):
         task_id = executor_unit.removeprefix("grabowski-task-").rsplit("-a", 1)[0]
@@ -12490,7 +12495,6 @@ def apply_runtime_refresh(
     # Production invariant: every initial authority consumption must prove the exact
     # transient Grabowski executor and executor-bound live leases. Exact replay of an
     # already-consumed successful result requires no new runtime effect or lease.
-    require_grabowski_task_executor = True
     intent = read_json(intent_path)
     verify_digest(intent, "intent_sha256")
     if intent.get("kind") != "bureau_runtime_refresh_intent":
@@ -12533,13 +12537,11 @@ def apply_runtime_refresh(
         evidence = runtime_prefix_execution_context_preflight(
             prefix=prefix,
             now=current,
-            require_grabowski_task_executor=require_grabowski_task_executor,
-            expected_grabowski_task_unit=(
-                expected_executor_unit if require_grabowski_task_executor else None
-            ),
+            require_grabowski_task_executor=True,
+            expected_grabowski_task_unit=expected_executor_unit,
             mutation_roots=mutation_roots,
         )
-        if require_grabowski_task_executor and expected_executor_unit is None:
+        if expected_executor_unit is None:
             observed_unit = evidence.get("systemd_unit")
             if not isinstance(observed_unit, str):
                 raise RuntimeRefreshError(
@@ -12550,13 +12552,9 @@ def apply_runtime_refresh(
         return evidence
 
     def validate_execution_bound_leases() -> dict[str, Any]:
-        if require_grabowski_task_executor and expected_executor_unit is None:
+        if expected_executor_unit is None:
             execution_preflight()
-        required_metadata = (
-            _execution_lease_metadata(intent, lease_binding, expected_executor_unit)
-            if require_grabowski_task_executor
-            else None
-        )
+        required_metadata = _execution_lease_metadata(intent, lease_binding, expected_executor_unit)
         return validate_live_lease_binding(
             intent,
             lease_binding,
@@ -12565,9 +12563,7 @@ def apply_runtime_refresh(
             required_metadata=required_metadata,
         )
 
-    def guard_authority_consumption() -> dict[str, Any] | None:
-        if not require_grabowski_task_executor:
-            return None
+    def guard_authority_consumption() -> dict[str, Any]:
         execution_preflight()
         guarded_binding = validate_execution_bound_leases()
         final_execution_context_preflight = execution_preflight()
@@ -12841,8 +12837,6 @@ def apply_runtime_refresh(
             "libexec_dir": libexec_dir,
             "runtime_user_unit_dir": runtime_user_unit_dir,
         }
-        if require_grabowski_task_executor
-        else None
     )
 
     # For routine releases the exact executor leases and create-only target ledger
@@ -13059,9 +13053,10 @@ def parser() -> argparse.ArgumentParser:
     intent.add_argument("--break-glass", action="store_true")
     intent.add_argument("--approval-reference", default="")
     intent.add_argument("--approval-task-id", default="")
+    intent.add_argument("--ttl-seconds", type=int, default=DEFAULT_INTENT_TTL_SECONDS)
+
     validate = sub.add_parser("validate-intent")
     validate.add_argument("--intent", required=True, type=Path)
-    intent.add_argument("--ttl-seconds", type=int, default=DEFAULT_INTENT_TTL_SECONDS)
 
     apply = sub.add_parser("apply")
     apply.add_argument("--intent", required=True, type=Path)

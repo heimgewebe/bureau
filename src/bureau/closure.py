@@ -86,7 +86,7 @@ PR_OBSERVATION_PRESERVED_WORKFLOW_STATES = {
 PR_OBSERVATION_NON_BLOCKING_STATES = {"merge_candidate", "reviewing"}
 CANONICAL_TASK_REQUIRED_STATES = MUTATING_STATES | REVIEW_STATES | MERGE_STATES
 CANONICAL_BUREAU_TASK_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$")
-UNBOUND_NEXT_ACTION = "bind to canonical Bureau task before dispatch"
+LEGACY_UNBOUND_NEXT_ACTION = "bind to canonical Bureau task before dispatch"
 OPEN_PULL_REQUEST_LIMIT = 200
 OPEN_PULL_REQUEST_SOURCE = "gh pr list --state open"
 OPEN_PULL_REQUEST_JSON_FIELDS = (
@@ -711,7 +711,7 @@ def inventory_existing_work(
                 finishability = 0.95
             else:
                 state = "planned"
-                next_action = "bind branch to canonical task or create planned closure task"
+                next_action = "inspect branch and continue in its existing technical lane; coordinate in Bureau only if needed"
                 finishability = 0.55
             candidate = {
                 "kind": "branch",
@@ -760,7 +760,7 @@ def inventory_existing_work(
                 "proposed_state": "active",
                 "finishability": 0.45,
                 "next_best_action": (
-                    "review dirty worktree and bind it to an existing task before dispatch"
+                    "review dirty worktree and resume its existing technical lane"
                 ),
                 "risk": "medium",
             }
@@ -788,7 +788,7 @@ def inventory_existing_work(
             "unit": task.get("unit"),
             "proposed_state": "ci_failed",
             "finishability": 0.35,
-            "next_best_action": "inspect failed task logs and continue the same lane if canonical",
+            "next_best_action": "inspect failed task logs and continue the same technical lane",
             "risk": "medium",
         }
         candidate["fingerprint"] = candidate_fingerprint(candidate)
@@ -1401,10 +1401,6 @@ def select_lanes_for_plan_with_evidence(
             blockers.append(blocker)
         if lane.get("task_id") in paused_task_ids:
             blockers.append(pause_blocker)
-        if lane_requires_canonical_task_id(lane) and not is_canonical_bureau_task_id(
-            lane.get("task_id")
-        ):
-            blockers.append(unbound_blocker)
         if blockers:
             lane["selection_blockers"] = blockers
         else:
@@ -1419,7 +1415,9 @@ def select_lanes_for_plan_with_evidence(
         if lane_requires_canonical_task_id(lane) and not is_canonical_bureau_task_id(
             lane.get("task_id")
         ):
-            lane["next_action"] = UNBOUND_NEXT_ACTION
+            # This excludes the lane from Bureau dispatch, not from technical work.
+            if lane.get("next_action") == LEGACY_UNBOUND_NEXT_ACTION:
+                lane["next_action"] = "resume existing technical lane; coordinate in Bureau only if needed"
             rejected_unbound.append(rejected_unbound_lane(lane))
             continue
         task_id = lane.get("task_id")

@@ -640,7 +640,7 @@ def score_closure_lane(lane: dict[str, Any], focus_repositories: tuple[str, ...]
         "finishability": finishability,
         "next_action": lane.get("next_action"),
         "reasons": reasons,
-        "recommended_action": "bind this lane to one canonical Bureau task before dispatch",
+        "recommended_action": "continue existing technical work; bind to a Bureau task only for durable coordination",
         "suggested_worker_profile": suggested_worker_profile(
             repo_name, branch, "closure-lane", state
         ),
@@ -766,18 +766,6 @@ def build_frontier_report(
                 ),
             }
         )
-    unbound = closure_summary.get("unbound_selected_rejected_count")
-    selected_lanes = closure_summary.get("selected_lane_count")
-    if isinstance(unbound, int) and unbound > 0:
-        severity = "high" if unbound > max(10, int(selected_lanes or 0) * 3) else "medium"
-        bottlenecks.append(
-            {
-                "kind": "closure_binding_backlog",
-                "severity": severity,
-                "detail": "closure planner rejected lanes without canonical Bureau task binding",
-                "count": unbound,
-            }
-        )
     supply_status = supply_summary.get("status")
     if supply_summary.get("invalid"):
         bottlenecks.append(
@@ -898,11 +886,6 @@ def build_frontier_report(
 
 
 def next_action(selected: list[dict[str, Any]], bottlenecks: list[dict[str, Any]]) -> str:
-    if any(item.get("kind") == "closure_binding_backlog" for item in bottlenecks):
-        return (
-            "bind the highest-scoring closure/backlog candidate "
-            "to one canonical Bureau task before dispatch"
-        )
     if selected:
         return "review selected_frontier[0] and promote at most one bounded task this cycle"
     if any(item.get("kind") == "claimable_task_supply_report_invalid" for item in bottlenecks):

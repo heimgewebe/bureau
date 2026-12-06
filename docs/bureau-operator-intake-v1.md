@@ -8,7 +8,7 @@ ChatGPT über Grabowski ist der ausführende Operator. Der Nutzer bleibt Beobach
 
 Der Domänenkern liegt ausschließlich in `bureau.operator_intake`. CLI und künftige typisierte Grabowski-Werkzeuge sind dünne Adapter. Es entsteht keine zweite Task-, Queue-, Claim-, PR- oder Approval-Wahrheit.
 
-## Fünf Transportoperationen
+## Transportoperationen
 
 ### 1. `operator-candidate-record`
 
@@ -70,7 +70,7 @@ Der Vorschlag bindet:
 
 Für den normalen Candidate→TaskSpec-Pfad ist kein separates Operator-Review erforderlich. Neue Vorschläge tragen deshalb `review.required=false` und `review.status=not_required`. Das ist ausdrücklich **keine** Publikationsautorität: Proposal und Preview verändern weder Registry noch Queue noch StateStore-Task-Wahrheit. Die eigentliche Operator-Autorität muss erst am Effektpfad durch eine serverseitig erzeugte Grabowski-Publication-Authority belegt werden.
 
-Bei einer neuen Registrierung ist die Zielidentität ein Lease-Bindungslabel, kein vorhandener Autoritätsträger. Die Publikationsautorität bleibt die vorhandene serverseitige Capability mit exaktem Proposal-/StateStore-Lease. Der native Aufruf benötigt keinen separaten Publishing-Task. Explizite alte Aufrufe bleiben während der Adapter-Migration kompatibel; historische Plan- und Receipt-Bindungen werden nicht verändert. Für tatsächlich erste Repository-Tasks wird der bestehende Onboarding-Review automatisch ausgewählt. Die TaskSpec-Zielidentität muss bei einer Registrierung neu sein. Initiative, Abhängigkeiten, Claims, Capabilities und Acceptance werden gegen Registry und autoritativen StateStore geprüft. Generische Legacy-Acceptance wird ohne explizite Begründung abgelehnt. Die Plan-Datei wird create-only geschrieben.
+Bei einer neuen Registrierung ist die Zielidentität ein Lease-Bindungslabel, kein vorhandener Autoritätsträger. Die Publikationsautorität bleibt die vorhandene serverseitige Capability mit exaktem Proposal-/StateStore-Lease. Der native Aufruf benötigt keinen separaten Publishing-Task. Explizite alte Aufrufe bleiben während der Adapter-Migration kompatibel; historische Plan- und Receipt-Bindungen werden nicht verändert. Für tatsächlich erste Repository-Tasks wird der bestehende Onboarding-Review automatisch ausgewählt. Die TaskSpec-Zielidentität muss bei einer Registrierung neu sein. Bei einer Revision eines bestehenden TaskSpecs muss der Kandidat ausdrücklich dieselbe Task-ID binden; der Vorschlag bindet die aktuelle Revision und den aktuellen Spec-Digest und bleibt ein reviewed-plan-Vorgang. Initiative, Abhängigkeiten, Claims, Capabilities und Acceptance werden gegen Registry und autoritativen StateStore geprüft. Generische Legacy-Acceptance wird ohne explizite Begründung abgelehnt. Die Plan-Datei wird create-only geschrieben.
 
 ### 4. `operator-task-review`
 
@@ -185,17 +185,14 @@ bureau --root /path/to/clean/bureau --json operator-task-publish \
 
 ### 6. `operator-task-ready`
 
-Schließt ausschließlich die Readiness-Lücke für **standalone** TaskSpecs nach ihrer bereits belegten Publication. `operator-task-publish` bleibt absichtlich pre-merge und schreibt den neuen Task nur als `planned`; erst dieser zweite, mergegebundene Schritt darf genau diesen Task im autoritativen StateStore auf `ready` setzen.
+Nur für eine **tatsächlich später getroffene Bereitschaftsentscheidung** bei einem bereits publizierten standalone TaskSpec. Wenn ein neuer autorisierter Task bereits zur Ausführung bereit ist, publiziere ihn direkt mit `state=ready`. `operator-task-publish` erhält den beantragten TaskSpec-Zustand; es gibt keinen obligatorischen Zwischenschritt `planned` und keinen Git-Merge für die normale StateStore-Publikation. Readiness ist dabei keine Claim-, Dispatch- oder Ausführungsautorität.
 
-Der Vertrag ist eng und fail-closed. Er verlangt:
+Wurde bewusst `state=planned` publiziert, darf `operator-task-ready` die spätere Entscheidung als exakten revisionsgebundenen CAS `planned -> ready` ausführen. Die Publikationsbindung unterscheidet zwei Fälle:
 
-- ein intaktes `bureau_task_publication_receipt` mit exakter Task-ID, Proposal-Digest, TaskSpec-Revision und Taskdatei-Digest;
-- aktuelle Registry-Bytes und den kanonischen TaskSpec-Digest exakt wie im Publication-Receipt;
-- einen frischen GitHub-Readback desselben PR mit `MERGED`, exakt demselben Head, Branch und Base `main`;
-- einen standalone Task ohne `depends_on`, Parent oder Children;
-- im StateStore exakt die im Receipt gebundene Revision, denselben Spec-Digest, dieselbe Spec und `state=planned`.
+- **StateStore-Publikation (Normalfall):** intaktes `bureau_task_publication_receipt`, exakte Task-ID, Proposal-Digest, StateStore-Root, TaskSpec-Revision, Spec-Digest und publizierte Spec. Weder Registry-Datei noch GitHub-PR erforderlich.
+- **Historische Git-Publikation (Kompatibilität):** zusätzlich aktuelle Registry-Bytes und kanonischen Spec-Digest sowie frischen GitHub-Readback desselben PR mit `MERGED`, exakt demselben Head, Branch und Base `main` prüfen. Die Repository-Identität stammt aus dem GitHub-`origin` oder dem nachweislich manifestgebundenen, integren canonical-read-only Runtime-Snapshot; beliebige Nicht-Git-Verzeichnisse genügen nicht.
 
-Die Repository-Identität stammt primär aus dem GitHub-`origin` des Registry-Checkouts. Ein immutable canonical Runtime-Snapshot besitzt absichtlich kein Git-Remote; ausschließlich wenn `bureau runtime-identity` genau diesen Snapshot als manifestgebunden, integer und `canonical-read-only` bestätigt, darf dessen gebundene `expected_repository`-Identität verwendet werden. Beliebige Nicht-Git-Verzeichnisse bleiben fail-closed.
+In beiden Fällen verlangt die Promotion einen standalone Task ohne `depends_on`, Parent oder Children sowie die exakt publizierte StateStore-Revision mit `state=planned`. Es ist kein allgemeiner Freigabe- oder Claim-Ersatz.
 
 Vor jeder Wirkung kann der vollständige Vertrag read-only geprüft werden:
 
@@ -214,7 +211,7 @@ bureau --json operator-task-ready \
   --promotion-receipt /path/to/promotion-receipt.json
 ```
 
-Ein späterer Readback oder exakter Replay akzeptiert nur dieses Receipt, wenn Publication-/Merge-Bindung und die aktuelle promovierte StateStore-Revision weiterhin exakt übereinstimmen:
+Ein späterer Readback oder exakter Replay akzeptiert nur dieses Receipt, wenn die ursprüngliche Publikationsbindung (einschließlich Merge-Bindung nur bei historischen Git-Receipts) und die aktuelle promovierte StateStore-Revision weiterhin exakt übereinstimmen:
 
 ```bash
 bureau --json operator-task-ready \
@@ -223,7 +220,7 @@ bureau --json operator-task-ready \
   --promotion-receipt /path/to/promotion-receipt.json
 ```
 
-Drift bei PR, Head, Branch, Taskdatei, Registry-Spec, StateStore-Revision oder Receipt stoppt fail-closed. Eine fehlgeschlagene oder unklare CAS-/Receipt-Phase begründet keinen Blind-Retry, sondern verlangt exakten StateStore-/Receipt-Readback.
+Drift bei StateStore-Root, Revision, Spec oder Receipt sowie bei historischen Git-Publikationen zusätzlich bei PR, Head, Branch, Taskdatei oder Registry-Spec stoppt fail-closed. Eine fehlgeschlagene oder unklare CAS-/Receipt-Phase begründet keinen Blind-Retry, sondern verlangt exakten StateStore-/Receipt-Readback.
 
 ## Nichtbehauptungen
 

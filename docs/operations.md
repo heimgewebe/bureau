@@ -197,9 +197,11 @@ an existing TaskSpec and first-task onboarding remain reviewed-plan flows. Burea
 private resource database directly; supplied JSON is not treated as lease authority. `operator-task-publish` advertises
 `publication_mode: state_store`, binds the absolute coordination StateRoot, performs one TaskSpec
 CAS mutation there and reads the exact revision back before releasing the lease. It does not create
-a branch, task-file commit or pull request and never mutates `registry/queue.json`. `operator-task-ready`
-promotes the same StateStore revision; historical Git publication receipts remain readable only for
-compatibility closeout. Neither command claims, dispatches, merges, deploys or verifies the proposed
+a branch, task-file commit or pull request and never mutates `registry/queue.json`. A genuinely
+ready task may be published directly with `state=ready`; no compulsory planned-to-ready
+transition is needed. `operator-task-ready` is only for a later explicit readiness decision on
+a previously published standalone planned TaskSpec. Historical Git publication receipts remain
+readable for compatibility closeout. Neither command claims, dispatches, merges, deploys or verifies the proposed
 task.
 
 See `docs/bureau-operator-intake-v1.md` for schemas, failure semantics, idempotency and non-claims.

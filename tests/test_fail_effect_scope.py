@@ -133,3 +133,67 @@ def test_canonical_fail_without_explicit_state_root_stops_before_fail_run(
         "coordination_state_mutation"
     )
     assert not implicit_state_root.exists()
+
+
+def test_canonical_preserve_uses_explicit_coordination_state_store(
+    registry_factory, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    registry_root = registry_factory()
+    state_root = tmp_path / "coordination-state"
+    observed: dict[str, str] = {}
+
+    def fake_preserve(store, run_id: str, reason: str):
+        observed.update(state_db=str(store.path), run_id=run_id, reason=reason)
+        return {"run_id": run_id, "state": "preserved"}
+
+    monkeypatch.setattr(
+        bureau_cli, "bureau_runtime_identity",
+        lambda *args, **kwargs: _canonical_runtime_identity(registry_root),
+    )
+    monkeypatch.setattr(bureau_cli, "adapters", lambda args: object())
+    monkeypatch.setattr(bureau_cli, "preserve_workspace", fake_preserve)
+    exit_code = bureau_cli.main([
+        "--root", str(registry_root), "--state-root", str(state_root),
+        "--json", "workspace-preserve", "BUR-RUN-TEST",
+        "--reason", "retain interrupted work",
+    ])
+    assert exit_code == 0
+    value = json.loads(capsys.readouterr().out)
+    assert observed == {
+        "state_db": str(state_root / "bureau.sqlite3"),
+        "run_id": "BUR-RUN-TEST",
+        "reason": "retain interrupted work",
+    }
+    assert value["result"]["state"] == "preserved"
+    assert value["runtime_identity"]["command_effect_scope"] == (
+        "coordination_state_mutation"
+    )
+    assert value["runtime_identity"]["coordination_state_binding"]["state_root"] == str(
+        state_root
+    )
+
+
+def test_canonical_preserve_without_explicit_state_root_stops_before_effect(
+    registry_factory, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    registry_root = registry_factory()
+    implicit_state_root = tmp_path / "implicit-state"
+    monkeypatch.setenv("BUREAU_STATE_DIR", str(implicit_state_root))
+    monkeypatch.setattr(
+        bureau_cli, "bureau_runtime_identity",
+        lambda *args, **kwargs: _canonical_runtime_identity(registry_root),
+    )
+    monkeypatch.setattr(
+        bureau_cli, "preserve_workspace",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("preserve_workspace must not execute")
+        ),
+    )
+    exit_code = bureau_cli.main([
+        "--root", str(registry_root), "--json", "workspace-preserve",
+        "BUR-RUN-TEST", "--reason", "retain interrupted work",
+    ])
+    assert exit_code == 2
+    value = json.loads(capsys.readouterr().out)
+    assert value["result"]["status"] == "explicit-coordination-state-root-required"
+    assert not implicit_state_root.exists()

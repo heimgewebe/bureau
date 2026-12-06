@@ -31,6 +31,7 @@ _COORDINATION_STATE_MUTATION_COMMANDS = frozenset(
         "reconcile",
         "task-no-run-closeout",
         "workspace-cleanup",
+        "workspace-preserve",
     }
 )
 

@@ -329,42 +329,15 @@ Identity-Evidenz tatsächlich gebunden haben. Fehlt das im historischen Runnerve
 blockiert der Closeout als `authority-closeout-source-precondition-unproven`; die später
 beobachtete physische Runtime-Konvergenz wird nicht rückwirkend zur Gate-Evidenz erklärt.
 
-### Automatischer Standby-Nachfolger nach verifiziertem Closeout
+### Historische Standby-Authorities: Abschluss ohne Nachfolger
 
-Der CLI-Befehl `closeout-authority` registriert nach einem erfolgreichen, verifizierten
-Closeout genau **einen** Standby-Nachfolger (`create_successor_standby=True`; die
-Python-Funktion ist standardmäßig opt-in, historische Aufrufer bleiben unverändert). Das
-ersetzt den bisherigen One-File-Protected-Git-PR samt manueller Intake-/Adoption-/Aktivierung
-pro Release; die Single-Use-Zielbindung bleibt unverändert erhalten.
-
-- Nur für Authorities mit `source_precondition`, nur nach `verified`-Closeout derselben
-  Result-/Lease-Bindung, erneutem Readback und Lease-Release. Fehlgeschlagene, unklare,
-  unverbrauchte oder nicht passende Ergebnisse erzeugen keinen Nachfolger; Incident-Closeouts
-  ebenfalls nicht.
-- Der frisch gelesene Deployment-Manifest-Digest, `source_commit` und die kanonische
-  Registry-Identität müssen exakt zum Closeout passen
-  (`authority-successor-identity-mismatch`).
-- Der Nachfolger ist `ready`, ungebunden und unverbraucht, trägt eine deterministische ID
-  `BUREAU-RUNTIME-REFRESH-STANDBY-<deployed-commit[:12]>`, die frische
-  Source-Precondition (Commit, Manifest-Digest, Registry-Commit), den unveränderten
-  No-Run-Acceptance-Vertrag und den reservierten Executor-Vertrag. Weder `operator_intake`
-  noch frühere `runtime_closeout`-/Consumption-/Binding-Evidenz werden kopiert; die
-  Metadaten enthalten nur den Authority-Vertrag, den Executor-Kontext und eine knappe
-  Provenienz. `metadata.runtime_execution_context` wird exakt und unverändert vom Vorgänger
-  übernommen, nie erzeugt oder umgeschrieben; fehlt er (oder ist er kein nichtleeres Objekt),
-  wird kein Standby angelegt (`successor_standby={status: not_applicable, reason:
-  missing-execution-context}`, verifizierter Closeout bleibt bestehen), da ein solcher
-  Nachfolger vom reservierten Grabowski-Start abgelehnt würde und keine Nutzbarkeit zusichern darf.
-- Registrierung über `StateStore.put_task_spec()` (CAS `expected_revision=None`,
-  Idempotenzschlüssel pro Nachfolger-ID) mit Readback. Ein Replay des bereits verifizierten
-  Vorgängers stellt einen fehlenden Nachfolger (Crash zwischen Closeout und Registrierung)
-  idempotent wieder her. Existiert der Nachfolger, muss seine Revision 1 exakt dem
-  deterministischen Spec entsprechen (sonst `authority-successor-drift`); spätere legitime
-  Fortschreibung ist kein Drift.
-- Keine neue Runtime-Wirkung, kein Timer, keine Queue, kein Daemon. Beobachtung, Intent
-  und Executor bleiben beim bestehenden Grabowski-/ChatGPT-Operator; der lokale read-only
-  systemd-Operator erhält keine Effektautorität. Ein erzeugter Standby beweist keinen
-  vollständig unbeaufsichtigten End-to-End-Betrieb.
+Der native Routine-Refresh nutzt den reservierten Executor ohne separate
+Deployment-TaskSpec. Der historische Befehl `closeout-authority` bleibt für
+bereits erfolgte Single-Use-Effekte erhalten. Weder ein neuer verifizierter
+Closeout noch dessen idempotenter Replay erzeugt weitere Standby-Authorities.
+Vorhandene TaskSpec-Revisionen, Result-/Intent-/Lease-Bindungen und historische
+Closeout-Nachweise bleiben unverändert lesbar; die frühere automatische
+Nachfolgerregistrierung ist entfernt.
 
 Die Acceptance-Klassen `protected-publication-adoption` und `registry-resource-intake` werden nicht pauschal aus erfolgreichem Runtime-Readback abgeleitet. Erstere revalidiert den exakten historischen Protected-PR-Merge und den unverwechselbaren `legacy-seed-exact`-Receipt der Missing-only-Adoption. Letztere liest den resultgebundenen kanonischen Registry-Snapshot, bindet die erwartete Repository-Resource feldgenau und fuehrt die typisierte Candidate-Intake-Klassifikation gegen genau diesen Snapshot aus.
 

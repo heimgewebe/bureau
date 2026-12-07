@@ -982,7 +982,7 @@ def _native_oversize_file_scope_eligible(changed_files: int) -> bool:
     # solves GitHub's fixed API ceiling, not a local operator's stricter limit.
     return (
         _open_pr_file_limit() == MAX_OPEN_PR_FILE_LIMIT
-        and MAX_OPEN_PR_FILE_LIMIT <= changed_files
+        and changed_files >= MAX_OPEN_PR_FILE_LIMIT
     )
 
 
@@ -1117,7 +1117,10 @@ def _github_pull_request_file_scope(
         raise OpenPullRequestObservationError(
             f"open PR {repository}#{number} has invalid changedFiles count"
         )
-    native = local_repository is not None and _native_oversize_file_scope_eligible(expected_changed_files)
+    native = (
+        local_repository is not None
+        and _native_oversize_file_scope_eligible(expected_changed_files)
+    )
     # gh pr list can include the complete changed-file list in its single
     # GraphQL observation. Only reuse it when coverage and change types are
     # provable; renames need REST's previous_filename and use the old route.

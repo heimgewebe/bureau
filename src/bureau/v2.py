@@ -977,6 +977,72 @@ def _open_pr_file_limit() -> int:
     return min(value, MAX_OPEN_PR_FILE_LIMIT)
 
 
+def _native_oversize_file_scope_eligible(changed_files: int) -> bool:
+    # Preserve an explicitly lowered observation budget. The native fallback
+    # solves GitHub's fixed API ceiling, not a local operator's stricter limit.
+    return (
+        _open_pr_file_limit() == MAX_OPEN_PR_FILE_LIMIT
+        and MAX_OPEN_PR_FILE_LIMIT <= changed_files
+    )
+
+
+def _native_oversize_pr_raw_files(
+    path: Path, repository: str, base_oid: str, head_oid: str, changed_files: int,
+) -> list[dict[str, str]]:
+    """Read the complete immutable PR tree delta without GitHub's file API cap."""
+    if not _native_oversize_file_scope_eligible(changed_files) or changed_files > 20_000:
+        raise OpenPullRequestObservationError("native PR file scope exceeds observation budget")
+    try:
+        if not path.is_absolute():
+            raise ValueError("repository path is not absolute")
+        path = path.resolve(strict=True)
+
+        def git(*args: str) -> bytes:
+            return _own_pr_convergence_git(path, *args)
+
+        if (
+            git("rev-parse", "--show-toplevel").decode("utf-8").removesuffix("\n") != str(path)
+            or github_repository_from_remote_url(
+                git("remote", "get-url", "origin").decode("utf-8").strip()
+            ) != repository.casefold()
+            or git("rev-parse", "--is-shallow-repository").strip() != b"false"
+        ):
+            raise ValueError("repository identity or history is incomplete")
+        for oid in (base_oid, head_oid):
+            if not _GIT_OID_RE.fullmatch(oid) or git("cat-file", "-t", oid).strip() != b"commit":
+                raise ValueError("PR object is not an exact commit")
+        bases = git("merge-base", "--all", base_oid, head_oid).decode("ascii").splitlines()
+        if len(bases) != 1 or not _GIT_OID_RE.fullmatch(bases[0]):
+            raise ValueError("PR merge-base is ambiguous")
+        # No rename detection: both the removed and added path stay in the
+        # conflict set. If GitHub counts differently, retain the blocker.
+        raw = git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
+                  "--no-textconv", "--no-color", "--no-relative",
+                  "--ignore-submodules=none", bases[0], head_oid, "--")
+        if len(raw) > 8 * 1024 * 1024 or not raw.endswith(b"\0"):
+            raise ValueError("native PR file output is incomplete or over budget")
+        fields = raw[:-1].split(b"\0")
+        if len(fields) != 2 * changed_files:
+            raise ValueError("native PR changedFiles count mismatch")
+        statuses = {b"A": "added", b"D": "removed", b"M": "modified", b"T": "changed"}
+        files = []
+        seen = set()
+        for index in range(0, len(fields), 2):
+            status = statuses.get(fields[index])
+            name = _canonical_repo_relative_path(
+                fields[index + 1].decode("utf-8"), label="native PR file path"
+            )
+            if status is None or name in seen:
+                raise ValueError("native PR file status or path is ambiguous")
+            seen.add(name)
+            files.append({"filename": name, "status": status})
+        return files
+    except (OSError, UnicodeError, ValueError, legacy.StateError) as exc:
+        raise OpenPullRequestObservationError(
+            f"native PR file scope unavailable for {repository}: {exc}"
+        ) from exc
+
+
 def _canonical_repo_relative_path(value: Any, *, label: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
         raise OpenPullRequestObservationError(f"{label} is not canonical repository-relative text")
@@ -1041,7 +1107,17 @@ def _github_pull_request_file_scope(
     head_oid: str,
     expected_changed_files: int,
     graphql_files: Any = None,
+    local_repository: Path | None = None,
 ) -> dict[str, Any]:
+    if (
+        not isinstance(expected_changed_files, int)
+        or isinstance(expected_changed_files, bool)
+        or expected_changed_files < 0
+    ):
+        raise OpenPullRequestObservationError(
+            f"open PR {repository}#{number} has invalid changedFiles count"
+        )
+    native = local_repository is not None and _native_oversize_file_scope_eligible(expected_changed_files)
     # gh pr list can include the complete changed-file list in its single
     # GraphQL observation. Only reuse it when coverage and change types are
     # provable; renames need REST's previous_filename and use the old route.
@@ -1053,7 +1129,12 @@ def _github_pull_request_file_scope(
         "CHANGED": "changed",
         "UNCHANGED": "unchanged",
     }
-    if (
+    if native:
+        assert local_repository is not None
+        raw_files = _native_oversize_pr_raw_files(
+            local_repository, repository, base_oid, head_oid, expected_changed_files
+        )
+    elif (
         isinstance(graphql_files, list)
         and len(graphql_files) == expected_changed_files
         and all(
@@ -1067,20 +1148,12 @@ def _github_pull_request_file_scope(
         ]
     else:
         raw_files = _github_pull_request_rest_raw_files(repository, number)
-    if (
-        not isinstance(expected_changed_files, int)
-        or isinstance(expected_changed_files, bool)
-        or expected_changed_files < 0
-    ):
-        raise OpenPullRequestObservationError(
-            f"open PR {repository}#{number} has invalid changedFiles count"
-        )
     if len(raw_files) != expected_changed_files:
         raise OpenPullRequestObservationError(
             f"open PR {repository}#{number} changedFiles mismatch: "
             f"expected {expected_changed_files}, observed {len(raw_files)}"
         )
-    if len(raw_files) >= _open_pr_file_limit():
+    if len(raw_files) >= _open_pr_file_limit() and not native:
         raise OpenPullRequestObservationError(
             "open PR file observation reached BUREAU_OPEN_PR_CLAIM_GUARD_FILE_LIMIT "
             f"({_open_pr_file_limit()}) for {repository}#{number}; "
@@ -1533,8 +1606,9 @@ def _github_open_pull_requests(
             "open PR observation reached BUREAU_OPEN_PR_CLAIM_GUARD_LIMIT "
             f"({_open_pr_claim_guard_limit()}); coverage is bounded and fails closed"
         )
-    # One PR beyond the file observation cap makes this entire repository
-    # fail closed. Do not spend dozens of REST pages observing its siblings.
+    # For ordinary inventory and explicitly reduced limits, fail closed before
+    # costly file requests. Targeted admission may resolve the API ceiling
+    # from complete local Git objects after repository attribution.
     for item in value:
         if isinstance(item, dict):
             count = item.get("changedFiles")
@@ -1542,6 +1616,7 @@ def _github_open_pull_requests(
                 isinstance(count, int)
                 and not isinstance(count, bool)
                 and count >= _open_pr_file_limit()
+                and not (defer_large_file_scopes and _native_oversize_file_scope_eligible(count))
             ):
                 raise OpenPullRequestObservationError(
                     "open PR file observation reached BUREAU_OPEN_PR_CLAIM_GUARD_FILE_LIMIT "
@@ -1582,7 +1657,9 @@ def _github_open_pull_requests(
                     f"open PR {repository}#{number} identity changed before file observation"
                 )
             changed_files = initial["changed_files"]
-            if changed_files >= _open_pr_file_limit():
+            if changed_files >= _open_pr_file_limit() and not (
+                defer_large_file_scopes and _native_oversize_file_scope_eligible(changed_files)
+            ):
                 raise OpenPullRequestObservationError(
                     "open PR file observation reached BUREAU_OPEN_PR_CLAIM_GUARD_FILE_LIMIT "
                     f"({_open_pr_file_limit()}) for {repository}#{number}; "
@@ -1597,13 +1674,14 @@ def _github_open_pull_requests(
             raise OpenPullRequestObservationError(
                 f"open PR {repository}#{number} has invalid changedFiles count"
             )
-        # Only the measured expensive GraphQL truncation case is eligible.
+        # Targeted admission can defer the API ceiling to the registered
+        # local repository, as well as ordinary truncated GraphQL inventories.
         # All PR identities are still revalidated in this observation pass.
         files = item.get("files")
-        deferred = (
-            defer_large_file_scopes and not rest_inventory
-            and changed_files > 100 and isinstance(files, list)
-            and len(files) < changed_files
+        deferred = defer_large_file_scopes and (
+            _native_oversize_file_scope_eligible(changed_files)
+            or (not rest_inventory and changed_files > 100
+                and isinstance(files, list) and len(files) < changed_files)
         )
         file_scope = None if deferred else _github_pull_request_file_scope(
             repository,
@@ -2603,7 +2681,12 @@ def _own_pr_convergence_git(path: Path, *args: str) -> bytes:
     """Read-only Git observation for retained-worktree continuation."""
     from .repo_scan import _git_env
 
-    env = {**_git_env(), "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    env = {
+        **_git_env(), "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+        # Grafts alter ancestry even with --no-replace-objects. Use the
+        # committed parent graph for every immutable Git observation here.
+        "GIT_GRAFT_FILE": os.devnull,
+    }
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(path),
@@ -3392,6 +3475,18 @@ def open_pull_request_reservations(
             )
             if not disjoint:
                 try:
+                    native_kwargs = {}
+                    if _native_oversize_file_scope_eligible(pull_request["changedFiles"]):
+                        if (
+                            not resource.path or not isinstance(origin, dict)
+                            or origin.get("head_repository") != repository.casefold()
+                            or origin.get("cross_repository") is not False
+                            or origin.get("head_branch") != branch
+                        ):
+                            raise OpenPullRequestObservationError(
+                                "native PR file scope requires a registered same-repository head"
+                            )
+                        native_kwargs["local_repository"] = Path(resource.path).expanduser()
                     pull_request = {
                         **pull_request,
                         "fileScope": _github_pull_request_file_scope(
@@ -3400,9 +3495,14 @@ def open_pull_request_reservations(
                             head_oid=pull_request["headRefOid"],
                             expected_changed_files=pull_request["changedFiles"],
                             graphql_files=pull_request.get("files"),
+                            **native_kwargs,
                         ),
                     }
                     _revalidate_open_pull_request_identity(repository, pull_request)
+                    if native_kwargs and pull_request.get("headOrigin") != origin:
+                        raise OpenPullRequestObservationError(
+                            "native PR file scope head origin changed during observation"
+                        )
                 except OpenPullRequestObservationError as exc:
                     # No exact-file evidence, no adoption/continuation
                     # exemption. Preserve conservative blockers for all

@@ -4615,3 +4615,122 @@ def test_targeted_deferred_file_scopes_are_resolved_concurrently(
     assert sorted(calls) == [(slugs[0], 253), (slugs[1], 254)]
     assert [item.resource for item in reservations] == ["repo.alpha", "repo.beta"]
     assert all(item.observation_failed for item in reservations)
+
+
+def _native_scope_git_fixture(path):
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init")
+    git("config", "user.name", "Bureau test")
+    git("config", "user.email", "bureau@example.invalid")
+    git("remote", "add", "origin", "https://github.com/heimgewebe/alpha.git")
+    (path / "old.txt").write_text("rename contents\n")
+    (path / "keep.txt").write_text("before\n")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    (path / "old.txt").rename(path / "new.txt")
+    (path / "keep.txt").write_text("after\n")
+    git("add", "-A")
+    git("commit", "-m", "head")
+    return base, git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "graft", "missing-object", "wrong-origin", "count", "drift", "fork", "lower-cap",
+])
+def test_targeted_oversize_pr_scope_uses_complete_local_git(
+    registry_factory, monkeypatch, case,
+):
+    root = registry_factory(2, mode="write")
+    alpha, beta = _split_repository_resources(root)
+    base, head = _native_scope_git_fixture(alpha)
+    repository = "heimgewebe/alpha"
+    target_id = "BUR-TEST-001-T001"
+    task_path = root / f"registry/tasks/{target_id}.json"
+    task = json.loads(task_path.read_text())
+    task["execution"]["working_repository"] = str(alpha)
+    task_path.write_text(json.dumps(task))
+    registry = Registry.load(root)
+    target = registry.tasks[target_id]
+    if case == "wrong-origin":
+        subprocess.run(
+            ["git", "-C", str(alpha), "remote", "set-url", "origin",
+             "https://github.com/other/alpha.git"], check=True,
+        )
+    if case == "graft":
+        (alpha / ".git/info/grafts").write_text(head + "\n")
+    if case == "missing-object":
+        head = "b" * 40
+    changed = 4 if case == "count" else 3
+    head_repo = "other/alpha" if case == "fork" else repository
+    row = {
+        "number": 253, "title": "large PR",
+        "url": f"https://github.com/{repository}/pull/253",
+        "headRefName": "fix/large", "baseRefName": "main",
+        "headRefOid": head, "baseRefOid": base,
+        "headRepository": {"nameWithOwner": head_repo},
+        "isCrossRepository": case == "fork",
+        "changedFiles": changed, "files": [], "labels": [],
+        "body": f"Bureau-Task: {target_id}",
+    }
+    real_run = subprocess.run
+    identity_calls = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] != "gh":
+            return real_run(argv, **kwargs)
+        if argv[1] == "pr":
+            value = [row]
+        else:
+            assert argv[-1].endswith("/pulls/253"), "must not use truncated files API"
+            identity_calls.append(argv[-1])
+            value = {
+                "state": "open", "changed_files": changed,
+                "base": {"sha": base, "ref": "main", "repo": {"full_name": repository}},
+                "head": {
+                    "sha": "c" * 40 if case == "drift" and len(identity_calls) > 1 else head,
+                    "ref": "fix/large", "repo": {"full_name": head_repo},
+                },
+            }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setenv("BUREAU_GH_BIN", "gh")
+    monkeypatch.setenv("BUREAU_OPEN_PR_CLAIM_GUARD", "1")
+    monkeypatch.delenv("BUREAU_OPEN_PR_CLAIM_GUARD_FILE_LIMIT", raising=False)
+    monkeypatch.setattr(bureau_v2, "DEFAULT_OPEN_PR_FILE_LIMIT", 2)
+    monkeypatch.setattr(bureau_v2, "MAX_OPEN_PR_FILE_LIMIT", 2)
+    if case == "lower-cap":
+        monkeypatch.setenv("BUREAU_OPEN_PR_CLAIM_GUARD_FILE_LIMIT", "1")
+    monkeypatch.setattr(
+        bureau_v2, "_github_repository_for_path",
+        lambda path: repository if path == alpha else "heimgewebe/beta" if path == beta else None,
+    )
+    monkeypatch.setattr(bureau_v2.subprocess, "run", fake_run)
+
+    def observe(repositories, **kwargs):
+        try:
+            rows = bureau_v2._github_open_pull_requests(repository, **kwargs)
+        except bureau_v2.OpenPullRequestObservationError as exc:
+            return {}, {repository: str(exc)}
+        return {repository: rows, "heimgewebe/beta": []}, {}
+
+    monkeypatch.setattr(bureau_v2, "_observe_open_pull_requests", observe)
+    reservations = bureau_v2.open_pull_request_reservations(registry, target_task=target)
+    if case in {"valid", "graft"}:
+        pr, = [item for item in reservations if item.number == 253]
+        assert pr.file_scope_complete
+        assert pr.changed_file_count == 3
+        assert pr.changed_paths == ("keep.txt", "new.txt", "old.txt")
+        assert pr.task_binding_status == "valid"
+        assert pr.same_repository_head
+        assert len(identity_calls) == 2
+    else:
+        assert any(item.observation_failed for item in reservations)
+        assert not any(item.file_scope_complete for item in reservations)
+        if case == "lower-cap":
+            assert not identity_calls

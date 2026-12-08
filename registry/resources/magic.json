@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "repo.magic",
+  "type": "git-repository",
+  "parent": "repo",
+  "path": "/home/alex/repos/magic",
+  "github_slug": "alexdermohr/magic",
+  "grabowski_key": "repo:/home/alex/repos/magic",
+  "metadata": {
+    "mapping_verified_at": "2026-12-08",
+    "mapping_evidence": "Bureau issue #2484 records verified Git SSH origin; on 2026-12-08 local checkout and GitHub repository identity were independently observed. https://github.com/heimgewebe/bureau/issues/2484",
+    "boundaries": [
+      "external_application_repository",
+      "repository_mapping_is_not_operator_approval",
+      "no_runtime_or_production_success_inferred"
+    ]
+  }
+}

@@ -1033,3 +1033,36 @@ def test_cli_status_projection_read_repository_selector_parity(
     assert blocked["healthy"] is False
     assert "unknown-read-repository-selector" in blocked["blocked_reason"]
     assert len(observed) == 3
+
+
+
+def test_repo_selector_does_not_exempt_unbound_reopened_receipt(registry_factory):
+    root = registry_factory(2)
+    state_root = make_state(root)
+    registry = Registry.load(root)
+    store = StateStore(state_root / "bureau.sqlite3", state_root)
+    store.import_registry_task_specs(registry)
+    old, _, _ = authoritative_task_registry(registry, store)
+    current = store.task_spec(TASK_1)
+    revised = json.loads(json.dumps(current["spec"]))
+    revised["title"] = "Reopened revision with no valid receipt"
+    store.put_task_spec(
+        revised, idempotency_key="unbound-reopen", expected_revision=current["revision"],
+        source="test-status-projection",
+    )
+    add_task_status(state_root, TASK_1, "verified", task_sha256=old.tasks[TASK_1].sha256,
+                    plan_sha=plan_sha256(old, revised["initiative"]))
+    with connect(state_root) as connection:
+        connection.execute("UPDATE task_status SET receipt_sha256=? WHERE task_id=?",
+                           ("a" * 64, TASK_1))
+    for scope in (None, "repo.alpha", "repo.beta"):
+        report = project(root, repository_scope=scope)
+        assert report["healthy"] is False
+        assert task_entry(report, TASK_1)["effective_state"] == "stale"
+
+
+def test_explicit_repository_health_requires_identity_and_available_state(registry_factory):
+    root = registry_factory(2)
+    assert project(root, repository_scope="repo.alpha")["healthy"] is False
+    make_state(root)
+    assert project(root, repository_scope="unknown")["healthy"] is False

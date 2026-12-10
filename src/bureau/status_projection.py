@@ -20,6 +20,7 @@ from .github_observer import (
     CI_UNKNOWN,
     observation_is_stale,
 )
+from .github_repository import RepositoryIdentifierError, resolve_read_repository_resource
 from .live_register import current_candidate_records
 from .read_only_state import ReadOnlyStateStore
 from .v2 import (
@@ -677,6 +678,7 @@ def status_projection(
     state_root: Path | None = None,
     github: dict[str, Any] | None = None,
     github_max_age_seconds: float = DEFAULT_GITHUB_MAX_AGE_SECONDS,
+    repository_scope: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     """Project per-task status from registry, runtime state and observations."""
@@ -702,7 +704,9 @@ def status_projection(
     rows = state.get("rows", {}) if state_available else {}
     workspaces = _read_workspaces(state_path) if state_available else {}
     overlays = (
-        _read_only_overlays(registry, rows.get("task_status", []))
+        _read_only_overlays(
+            registry, rows.get("task_status", []), state.get("historical_verifications"),
+        )
         if state_available
         else {}
     )
@@ -757,6 +761,28 @@ def status_projection(
                 historical_observations_by_task.setdefault(task_id, []).append(observation)
 
     projection_findings: list[dict[str, Any]] = []
+    # Explicit repository selection validates identity but does not scope or
+    # subtract from the global health verdict. Offline registry-only reports
+    # retain their existing unknown-state diagnostic semantics.
+    if repository_scope is not None:
+        try:
+            resolve_read_repository_resource(registry, repository_scope)
+        except RepositoryIdentifierError as exc:
+            projection_findings.append({
+                "severity": "blocker", "code": exc.code, "message": exc.message,
+            })
+        if not state_available:
+            projection_findings.append({
+                "severity": "blocker", "code": "state-store-unavailable",
+                "message": "Repository status requires an available StateStore.",
+            })
+    if state_available and (
+        state.get("integrity") != "ok" or state.get("foreign_key_errors")
+    ):
+        projection_findings.append({
+            "severity": "blocker", "code": "state-store-integrity",
+            "message": "StateStore integrity or foreign key check failed.",
+        })
     task_authority_error = state.get("task_authority_error")
     if state_available and isinstance(task_authority_error, str):
         projection_findings.append(
@@ -788,6 +814,13 @@ def status_projection(
         blocked_reasons: list[str] = []
 
         effective_state = overlays.get(task.id, task.state)
+        historical_verification = state.get("historical_verifications", {}).get(task.id)
+        if historical_verification is not None:
+            findings.append({
+                "severity": "info", "code": "historical-verification-reopened",
+                "message": "Earlier receipt retained; current revision is not verified.",
+                "historical_verification": historical_verification,
+            })
         if effective_state == "stale":
             stale_reasons.append("verification-stale")
         if not state_available:

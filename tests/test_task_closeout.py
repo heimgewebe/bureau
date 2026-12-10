@@ -1146,3 +1146,76 @@ def test_cli_preview_is_read_only_and_apply_is_coordination_mutation() -> None:
     assert bureau_cli._command_effect_scope(preview) == "read_only"
     assert bureau_cli._command_mutates(apply) is True
     assert bureau_cli._command_effect_scope(apply) == "coordination_state_mutation"
+
+
+
+def test_reopened_no_run_verification_is_historical_not_current(
+    registry_factory, tmp_path: Path,
+) -> None:
+    from bureau.status_projection import status_projection
+
+    root, registry, store, task_id = _setup(registry_factory, tmp_path)
+    evidence = _evidence_path(tmp_path, registry, store, task_id)
+    preview = preview_task_no_run_closeout(
+        registry, store, task_id, evidence, reviewer=REVIEWER, now=NOW
+    )
+    receipt = apply_task_no_run_closeout(
+        registry, store, task_id, evidence, reviewer=REVIEWER,
+        expected_preview_sha256=preview["preview_sha256"], now=NOW,
+    )
+    verified = _current_spec(store, task_id)
+    revised = json.loads(json.dumps(verified["spec"]))
+    revised["state"] = "ready"
+    revised["title"] = "Reopened with genuinely new acceptance work"
+    revised["metadata"].pop("verification")
+    if not revised["metadata"]:
+        revised.pop("metadata")
+    store.put_task_spec(
+        revised, idempotency_key="native-reopen-after-closeout",
+        expected_revision=verified["revision"], source="test-reopen",
+    )
+    current = _current_spec(store, task_id)
+    effective, _, _ = authoritative_task_registry(registry, store)
+
+    def state_dump():
+        with store.connect() as connection:
+            return list(connection.iterdump())
+
+    before = state_dump()
+    with store.connect() as connection:
+        assert store.overlays(connection, effective)[task_id] == "ready"
+        historical = task_specs.get_revision(connection, task_id, verified["revision"])
+        assert historical["spec"] == verified["spec"]
+    for selector in (None, "repo.alpha", "repo.beta"):
+        projection = status_projection(root, state_root=store.state_root,
+                                       repository_scope=selector)
+        assert projection["healthy"] is True
+        item = next(x for x in projection["tasks"] if x["task_id"] == task_id)
+        assert item["effective_state"] == "ready"
+        assert not item["stale_reasons"]
+        finding = next(x for x in item["findings"]
+                       if x["code"] == "historical-verification-reopened")
+        proof = finding["historical_verification"]
+        assert proof["receipt_sha256"] == receipt["receipt_sha256"]
+        assert proof["task_spec_revision"] == verified["revision"]
+        assert proof["current_task_spec_revision"] == current["revision"]
+    with pytest.raises(StateError, match="no current verification"):
+        verification_stamp(effective, store, task_id)
+    assert state_dump() == before
+
+    # Negative fixture only: syntactically valid but unrelated receipt digest.
+    with store.immediate() as connection:
+        connection.execute("UPDATE task_status SET receipt_sha256=? WHERE task_id=?",
+                           ("a" * 64, task_id))
+    for selector in (None, "repo.alpha", "repo.beta"):
+        projection = status_projection(root, state_root=store.state_root,
+                                       repository_scope=selector)
+        assert projection["healthy"] is False
+        item = next(x for x in projection["tasks"] if x["task_id"] == task_id)
+        assert item["effective_state"] == "stale"
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE task_status SET receipt_sha256=?,plan_sha256=? WHERE task_id=?",
+            (receipt["receipt_sha256"], "b" * 64, task_id),
+        )
+    assert status_projection(root, state_root=store.state_root)["healthy"] is False

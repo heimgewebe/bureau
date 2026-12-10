@@ -1816,6 +1816,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_root=state_root,
                 github=github,
                 github_max_age_seconds=args.github_max_age,
+                repository_scope=args.repo,
             )
             backup_root = (
                 args.backup_root

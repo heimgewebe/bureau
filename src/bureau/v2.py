@@ -5825,8 +5825,12 @@ class StateStore:
             for row in connection.execute(sql, params)
         ]
 
-    def overlays(self, connection: sqlite3.Connection, registry: Registry) -> dict[str, str]:
+    def overlays(
+        self, connection: sqlite3.Connection, registry: Registry,
+        *, initiative_registry: Registry | None = None,
+    ) -> dict[str, str]:
         result: dict[str, str] = {}
+        plan_registry = initiative_registry or registry
         columns = self._columns(connection, "task_status")
         has_revision_bindings = {"task_sha256", "plan_sha256"} <= columns
         rows = {row["task_id"]: row for row in connection.execute("SELECT * FROM task_status")}
@@ -5834,7 +5838,7 @@ class StateStore:
             if task.state in TERMINAL_TASK_STATES:
                 result[task.id] = task.state
                 continue
-            current_plan = plan_sha256(registry, task.initiative)
+            current_plan = plan_sha256(plan_registry, task.initiative)
             row = rows.get(task.id)
             if row is None:
                 continue
@@ -5854,6 +5858,10 @@ class StateStore:
                 )
             ):
                 result[task.id] = state
+            elif has_revision_bindings and _historical_task_status_verification(
+                plan_registry, task, dict(row), connection,
+            ) is not None:
+                result[task.id] = task.state
             else:
                 result[task.id] = "stale"
         return result
@@ -6893,10 +6901,12 @@ class Dispatcher(legacy.Dispatcher):
                 }
             runs = self.store.active_runs(connection)
             reservations = self.store.reservations(connection)
-            overlays = self.store.overlays(connection, self.registry)
             fresh_source_registry = Registry.load(self.source_registry.root)
             fresh_initiative_registry, _ = _state_store_initiative_registry(
                 fresh_source_registry, self.store, connection=connection
+            )
+            overlays = self.store.overlays(
+                connection, self.registry, initiative_registry=fresh_initiative_registry,
             )
             rejected: list[dict[str, Any]] = []
             selected: legacy.Task | None = None
@@ -7310,10 +7320,12 @@ class Dispatcher(legacy.Dispatcher):
                 raise legacy.StateError("worker acquired another assignment after intent")
             runs = self.store.active_runs(connection)
             reservations = self.store.reservations(connection) + fresh_open_pr_reservations
-            overlays = self.store.overlays(connection, self.registry)
             fresh_source_registry = Registry.load(self.source_registry.root)
             fresh_initiative_registry, _ = _state_store_initiative_registry(
                 fresh_source_registry, self.store, connection=connection
+            )
+            overlays = self.store.overlays(
+                connection, self.registry, initiative_registry=fresh_initiative_registry,
             )
             current_plan_sha = plan_sha256(fresh_initiative_registry, task.initiative)
             if current_plan_sha != intent["plan_sha256"]:
@@ -7704,10 +7716,12 @@ class Dispatcher(legacy.Dispatcher):
             worker_capabilities = set(json.loads(worker["capabilities_json"]))
             runs = self.store.active_runs(connection)
             reservations = self.store.reservations(connection)
-            overlays = self.store.overlays(connection, self.registry)
             fresh_source_registry = Registry.load(self.source_registry.root)
             fresh_initiative_registry, _ = _state_store_initiative_registry(
                 fresh_source_registry, self.store, connection=connection
+            )
+            overlays = self.store.overlays(
+                connection, self.registry, initiative_registry=fresh_initiative_registry,
             )
             rejected: list[dict[str, Any]] = []
             selected: legacy.Task | None = None
@@ -8134,7 +8148,7 @@ class Dispatcher(legacy.Dispatcher):
 
             runs = self.store.active_runs(connection)
             reservations = self.store.reservations(connection) + fresh_open_pr_reservations
-            overlays = self.store.overlays(connection, self.registry)
+            overlays = self.store.overlays(connection, fresh_registry)
             capabilities = intent.get("capabilities")
             if not isinstance(capabilities, list) or not all(
                 isinstance(item, str) and item for item in capabilities
@@ -13263,6 +13277,129 @@ def _checkout_drift(
     return report
 
 
+def _historical_task_status_verification(
+    registry: Registry, task: legacy.Task, row: dict[str, Any], connection: sqlite3.Connection,
+) -> dict[str, Any] | None:
+    """Prove that a terminal status belongs to an earlier authoritative revision.
+
+    A historical receipt never verifies the new task. Unbound legacy rows,
+    plan drift, and a mismatched active run remain stale.
+    """
+    if task.state != "ready" or row.get("state") != "verified":
+        return None
+    previous_sha = row.get("task_sha256")
+    receipt_sha = row.get("receipt_sha256")
+    plan = plan_sha256(registry, task.initiative)
+    if (
+        previous_sha == task.sha256
+        or row.get("plan_sha256") != plan
+        or not all(
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+            for value in (previous_sha, receipt_sha, plan)
+        )
+    ):
+        return None
+    current = task_specs.get_current(connection, task.id)
+    if (
+        current is None
+        or current["spec_sha256"] != task_specs.task_spec_digest(task.raw)
+        or current["revision"] <= 1
+        or current["spec"].get("state") != "ready"
+        or current["spec"].get("metadata", {}).get("verification") is not None
+    ):
+        return None
+    if connection.execute(
+        "SELECT 1 FROM runs WHERE task_id=? AND state IN ('assigned','running','verifying') "
+        "AND (task_sha256<>? OR plan_sha256<>?) LIMIT 1",
+        (task.id, task.sha256, plan),
+    ).fetchone() is not None:
+        return None
+
+    # Native run receipts and embedded no-run closeouts already retain the
+    # historical evidence. Do not copy it to a new store or bless a digest
+    # without its actual immutable record.
+    receipts = connection.execute(
+        "SELECT run_id,receipt_json,receipt_sha256 FROM receipts WHERE receipt_sha256=?",
+        (receipt_sha,),
+    ).fetchall()
+    run_receipt = None
+    if receipts:
+        if len(receipts) != 1:
+            return None
+        stored = receipts[0]
+        try:
+            run_receipt = _load_validated_stored_receipt(
+                registry, stored["run_id"], stored,
+            )
+        except (legacy.StateError, DocumentSchemaError):
+            return None
+        run = connection.execute(
+            "SELECT task_id,task_sha256,plan_sha256,envelope_sha256,state "
+            "FROM runs WHERE run_id=?", (stored["run_id"],),
+        ).fetchone()
+        if (
+            run is None or run["state"] != "succeeded"
+            or run["task_id"] != task.id or run["task_sha256"] != previous_sha
+            or run["plan_sha256"] != plan
+            or run_receipt.get("task_id") != task.id
+            or run_receipt.get("task_sha256") != previous_sha
+            or run_receipt.get("plan_sha256") != plan
+            or run_receipt.get("envelope_sha256") != run["envelope_sha256"]
+        ):
+            return None
+
+    for number in range(current["revision"] - 1, 0, -1):
+        previous = task_specs.get_revision(connection, task.id, number)
+        spec = previous["spec"]
+        if task_revision_sha256(spec) != previous_sha:
+            continue
+        if run_receipt is not None:
+            kind = "run-receipt"
+        else:
+            verification = spec.get("metadata", {}).get("verification")
+            if (
+                spec.get("state") != "verified"
+                or not isinstance(verification, dict)
+                or verification.get("kind") != "bureau.task_no_run_closeout_verification"
+                or verification.get("task_sha256") != previous_sha
+                or verification.get("plan_sha256") != plan
+                or verification.get("receipt_sha256") != receipt_sha
+            ):
+                continue
+            receipt = verification.get("receipt")
+            if not isinstance(receipt, dict):
+                return None
+            if (
+                receipt.get("kind") != "bureau.task_no_run_closeout_receipt"
+                or receipt.get("status") != "verified"
+                or receipt.get("task_id") != task.id
+                or receipt.get("task_sha256") != previous_sha
+                or receipt.get("plan_sha256") != plan
+                or receipt.get("receipt_sha256") != receipt_sha
+                or legacy.sha256_json({
+                    key: value for key, value in receipt.items() if key != "receipt_sha256"
+                }) != receipt_sha
+                or receipt.get("task_spec_revision") != number - 1
+                or number < 2
+            ):
+                return None
+            source = task_specs.get_revision(connection, task.id, number - 1)
+            if (
+                source["spec_sha256"] != receipt.get("task_spec_sha256")
+                or task_revision_sha256(source["spec"]) != previous_sha
+                or source["spec"].get("state") != "ready"
+            ):
+                return None
+            kind = "embedded-no-run-receipt"
+        return {
+            "kind": kind, "task_spec_revision": number,
+            "current_task_spec_revision": current["revision"],
+            "task_sha256": previous_sha, "plan_sha256": plan,
+            "receipt_sha256": receipt_sha,
+        }
+    return None
+
+
 def _read_only_state_rows(
     state_path: Path, *, registry: Registry | None = None
 ) -> dict[str, Any]:
@@ -13272,6 +13409,7 @@ def _read_only_state_rows(
     try:
         connection = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
         connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         foreign = [dict(row) for row in connection.execute("PRAGMA foreign_key_check")]
         version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -13330,8 +13468,23 @@ def _read_only_state_rows(
             else:
                 result["operational_registry"] = operational_registry
                 result["task_authority"] = task_authority
+                if (
+                    integrity == "ok" and not foreign
+                    and task_authority.get("kind") == "bureau-state-store-task-specs"
+                ):
+                    historical = {}
+                    for row in rows["task_status"]:
+                        task = operational_registry.tasks.get(row.get("task_id"))
+                        if task is None:
+                            continue
+                        proof = _historical_task_status_verification(
+                            operational_registry, task, row, connection,
+                        )
+                        if proof is not None:
+                            historical[task.id] = proof
+                    result["historical_verifications"] = historical
         return result
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, task_specs.TaskSpecError) as exc:
         return {
             "available": False,
             "path": str(state_path),
@@ -13343,9 +13496,11 @@ def _read_only_state_rows(
 
 
 def _read_only_overlays(
-    registry: Registry, task_status_rows: list[dict[str, Any]]
+    registry: Registry, task_status_rows: list[dict[str, Any]],
+    historical_verifications: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     result: dict[str, str] = {}
+    historical = historical_verifications or {}
     rows = {row["task_id"]: row for row in task_status_rows if "task_id" in row}
     for task in registry.tasks.values():
         if task.state in TERMINAL_TASK_STATES:
@@ -13366,6 +13521,8 @@ def _read_only_overlays(
             and row.get("plan_sha256") == current_plan
         ):
             result[task.id] = state
+        elif task.id in historical:
+            result[task.id] = task.state
         else:
             result[task.id] = "stale"
     return result
@@ -13500,6 +13657,7 @@ def _receipt_drift(
 
     task_status_rows = state["rows"]["task_status"]
     stale_tasks: list[dict[str, Any]] = []
+    reopened_receipt_tasks: list[dict[str, Any]] = []
     terminal_receipt_tasks: list[dict[str, Any]] = []
     runtime_closeout_receipt_tasks: list[dict[str, Any]] = []
     superseded_receipt_tasks: list[dict[str, Any]] = []
@@ -13524,7 +13682,11 @@ def _receipt_drift(
                 "current_plan_sha256": current_plan,
                 "receipt_sha256": row.get("receipt_sha256"),
             }
-            if task.state in {"cancelled", "superseded"}:
+            if task_id in state.get("historical_verifications", {}):
+                reopened_receipt_tasks.append({
+                    **drift, "historical_verification": state["historical_verifications"][task_id],
+                })
+            elif task.state in {"cancelled", "superseded"}:
                 terminal_receipt_tasks.append(
                     {
                         **drift,
@@ -13578,6 +13740,16 @@ def _receipt_drift(
                     "current_plan_sha256": current_plan,
                 }
             )
+    if reopened_receipt_tasks:
+        findings.append({
+            "severity": "info",
+            "code": "historical-verification-reopened",
+            "message": (
+                "Earlier valid receipts are historical; "
+                "current revisions require verification."
+            ),
+            "task_ids": [item["task_id"] for item in reopened_receipt_tasks],
+        })
     if stale_tasks:
         findings.append(
             {
@@ -13635,6 +13807,7 @@ def _receipt_drift(
         )
     if (
         not stale_tasks
+        and not reopened_receipt_tasks
         and not terminal_receipt_tasks
         and not runtime_closeout_receipt_tasks
         and not superseded_receipt_tasks
@@ -13670,6 +13843,7 @@ def _receipt_drift(
     return {
         "available": True,
         "stale_tasks": stale_tasks,
+        "reopened_receipt_tasks": reopened_receipt_tasks,
         "terminal_receipt_tasks": terminal_receipt_tasks,
         "runtime_closeout_receipt_tasks": runtime_closeout_receipt_tasks,
         "superseded_receipt_tasks": superseded_receipt_tasks,
@@ -13856,7 +14030,9 @@ def runtime_drift_check(
                 )
                 else registry
             )
-            overlays = _read_only_overlays(effective_registry, task_status_rows)
+            overlays = _read_only_overlays(
+                effective_registry, task_status_rows, state.get("historical_verifications"),
+            )
             registry_report = _registry_drift(effective_registry, overlays, findings)
             registry_report["task_authority_kind"] = (
                 task_authority.get("kind") if isinstance(task_authority, dict) else None

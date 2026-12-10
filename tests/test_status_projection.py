@@ -1119,7 +1119,7 @@ def test_cli_skip_github_passes_explicit_repository_health_scope(registry_factor
             "status-projection", "--skip-github",
             "--backup-root", str(root / "no-backups"),
             "--restore-receipt-root", str(root / "no-restore-receipts")]
-    assert main(args + ["--repo", "repo.beta"]) == 0
+    assert main([*args, "--repo", "repo.beta"]) == 0
     scoped = json.loads(capsys.readouterr().out)
     assert scoped["healthy"] is True
     assert scoped["health_scope"]["global_healthy"] is False

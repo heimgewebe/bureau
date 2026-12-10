@@ -1033,3 +1033,98 @@ def test_cli_status_projection_read_repository_selector_parity(
     assert blocked["healthy"] is False
     assert "unknown-read-repository-selector" in blocked["blocked_reason"]
     assert len(observed) == 3
+
+
+def _reopened_foreign_verification(root: Path) -> Path:
+    state_root = make_state(root)
+    registry = Registry.load(root)
+    store = StateStore(state_root / "bureau.sqlite3", state_root)
+    store.import_registry_task_specs(registry)
+    old_registry, _, _ = authoritative_task_registry(registry, store)
+    old_sha = old_registry.tasks[TASK_1].sha256
+    current = store.task_spec(TASK_1)
+    assert current is not None
+    revised = json.loads(json.dumps(current["spec"]))
+    revised["title"] = "New ready revision requiring fresh verification"
+    store.put_task_spec(
+        revised, idempotency_key="scoped-health-reopen",
+        expected_revision=current["revision"], source="test-status-projection",
+    )
+    add_task_status(state_root, TASK_1, "verified", task_sha256=old_sha,
+                    plan_sha=plan_sha256(old_registry, revised["initiative"]))
+    with connect(state_root) as connection:
+        connection.execute("UPDATE task_status SET receipt_sha256=? WHERE task_id=?",
+                           ("a" * 64, TASK_1))
+    return state_root
+
+
+def test_explicit_repository_health_excludes_only_foreign_reverification(registry_factory):
+    root = registry_factory(2)
+    _reopened_foreign_verification(root)
+    with sqlite3.connect(f"file:{root / 'state/bureau.sqlite3'}?mode=ro", uri=True) as db:
+        before = list(db.iterdump())
+    global_view = project(root)
+    unrelated = project(root, repository_scope="repo.beta")
+    related = project(root, repository_scope="repo.alpha")
+    assert global_view["healthy"] is False
+    assert unrelated["healthy"] is True
+    assert unrelated["health_scope"]["repository_resource"] == "repo.beta"
+    assert unrelated["health_scope"]["global_healthy"] is False
+    assert unrelated["health_scope"]["foreign_reverification_task_ids"] == [TASK_1]
+    assert unrelated["control_plane"]["healthy"] is False
+    assert (
+        unrelated["control_plane"]["metrics"]["drift"]["value"]
+        == global_view["control_plane"]["metrics"]["drift"]["value"]
+    )
+    assert unrelated["tasks"] == global_view["tasks"]
+    assert task_entry(unrelated, TASK_1)["effective_state"] == "stale"
+    assert related["healthy"] is False
+    assert related["health_scope"]["foreign_reverification_task_ids"] == []
+    with sqlite3.connect(f"file:{root / 'state/bureau.sqlite3'}?mode=ro", uri=True) as db:
+        assert list(db.iterdump()) == before
+
+
+def test_explicit_repository_health_rejects_unknown_scope_and_missing_state(registry_factory):
+    root = registry_factory(2)
+    assert project(root, repository_scope="repo.beta")["healthy"] is False
+    make_state(root)
+    unknown = project(root, repository_scope="does-not-exist")
+    assert unknown["healthy"] is False
+    assert unknown["health_scope"]["error"]
+
+
+def test_scoped_health_does_not_ignore_foreign_unbound_stale_or_other_blocker(registry_factory):
+    root = registry_factory(3)
+    state_root = _reopened_foreign_verification(root)
+    with connect(state_root) as connection:
+        connection.execute("UPDATE task_status SET plan_sha256=? WHERE task_id=?",
+                           ("b" * 64, TASK_1))
+    assert project(root, repository_scope="repo.beta")["healthy"] is False
+    # Even a legitimate old verification must not hide another hard finding.
+    registry = Registry.load(root)
+    store = StateStore(state_root / "bureau.sqlite3", state_root)
+    authority, _, _ = authoritative_task_registry(registry, store)
+    with connect(state_root) as connection:
+        connection.execute("UPDATE task_status SET plan_sha256=? WHERE task_id=?",
+                           (plan_sha256(authority, authority.tasks[TASK_1].initiative), TASK_1))
+    add_run(state_root, "BUR-RUN-SCOPE-A", TASK_1, worker_id="worker-a")
+    add_run(state_root, "BUR-RUN-SCOPE-B", "BUR-TEST-001-T003", worker_id="worker-b")
+    assert project(root, repository_scope="repo.beta")["healthy"] is False
+
+
+def test_cli_skip_github_passes_explicit_repository_health_scope(registry_factory, capsys):
+    root = registry_factory(2)
+    state_root = _reopened_foreign_verification(root)
+    args = ["--root", str(root), "--state-root", str(state_root), "--json",
+            "status-projection", "--skip-github",
+            "--backup-root", str(root / "no-backups"),
+            "--restore-receipt-root", str(root / "no-restore-receipts")]
+    assert main(args + ["--repo", "repo.beta"]) == 0
+    scoped = json.loads(capsys.readouterr().out)
+    assert scoped["healthy"] is True
+    assert scoped["health_scope"]["global_healthy"] is False
+    assert scoped["control_plane"]["healthy"] is False
+    assert main(args) == 0
+    global_view = json.loads(capsys.readouterr().out)
+    assert global_view["healthy"] is False
+    assert global_view["tasks"] == scoped["tasks"]

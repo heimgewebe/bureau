@@ -20,6 +20,10 @@ from .github_observer import (
     CI_UNKNOWN,
     observation_is_stale,
 )
+from .github_repository import (
+    RepositoryIdentifierError,
+    resolve_read_repository_resource,
+)
 from .live_register import current_candidate_records
 from .read_only_state import ReadOnlyStateStore
 from .v2 import (
@@ -28,6 +32,7 @@ from .v2 import (
     _read_only_overlays,
     _read_only_state_rows,
     _runtime_state_db_path,
+    plan_sha256,
 )
 
 STATUS_PROJECTION_SCHEMA_VERSION = 1
@@ -630,7 +635,9 @@ def control_plane_summary(
     }
     successful_organ_statuses = {"ok", "fresh", "verified"}
     healthy = (
-        bool(projection.get("healthy"))
+        bool(
+            projection.get("health_scope", {}).get("global_healthy", projection.get("healthy"))
+        )
         and state_ok
         and all(
             isinstance(organ, dict)
@@ -677,9 +684,16 @@ def status_projection(
     state_root: Path | None = None,
     github: dict[str, Any] | None = None,
     github_max_age_seconds: float = DEFAULT_GITHUB_MAX_AGE_SECONDS,
+    repository_scope: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
-    """Project per-task status from registry, runtime state and observations."""
+    """Project per-task status from registry, runtime state and observations.
+
+    An explicitly selected repository scopes the health verdict, not the board.
+    Only a bound, reopened verification of a disjoint repository task is
+    excluded from that verdict; its stale state and the global health remain
+    visible. This projection does not authorize merges or verify tasks.
+    """
     generated_at = now or _utc_now()
     if registry is None:
         registry = Registry.load(root)
@@ -996,5 +1010,68 @@ def status_projection(
         },
         "does_not_establish": list(PROJECTION_DOES_NOT_ESTABLISH),
     }
+    if repository_scope is not None:
+        scope_error = None
+        resource_id = None
+        foreign_reverification_ids: list[str] = []
+        try:
+            resource_id = resolve_read_repository_resource(registry, repository_scope)
+            if resource_id not in repository_balls:
+                scope_error = "repository-scope-unprojected"
+        except RepositoryIdentifierError as exc:
+            scope_error = exc.code
+
+        if scope_error is None and not state_available:
+            scope_error = "state-store-unavailable"
+        if scope_error is None and task_authority_error is not None:
+            scope_error = "state-store-task-authority-invalid"
+        # Exclude only the precise case of an old verified revision of a
+        # currently ready StateStore TaskSpec. Unknown/unbound scope, other
+        # stale reasons, plan drift, and all other hard findings stay blocking.
+        if scope_error is None and state_store_task_authority:
+            scoped_ids = set(repository_balls[resource_id]["task_ids"])
+            known_repo_ids = {
+                task_id for ball in repository_balls.values()
+                for task_id in ball["task_ids"]
+            }
+            status_rows = {
+                row["task_id"]: row for row in rows.get("task_status", [])
+            }
+            for entry in tasks:
+                task_id = entry["task_id"]
+                if (
+                    task_id in scoped_ids
+                    or task_id not in known_repo_ids
+                    or entry["task_spec_state"] != "ready"
+                    or entry["stale_reasons"] != ["verification-stale"]
+                ):
+                    continue
+                row = status_rows.get(task_id, {})
+                task = registry.tasks[task_id]
+                if (
+                    row.get("state") == "verified"
+                    and all(
+                        isinstance(row.get(key), str)
+                        and len(row[key]) == 64
+                        and all(c in "0123456789abcdef" for c in row[key])
+                        for key in ("receipt_sha256", "task_sha256", "plan_sha256")
+                    )
+                    and row["task_sha256"] != task.sha256
+                    and row["plan_sha256"] == plan_sha256(registry, task.initiative)
+                ):
+                    foreign_reverification_ids.append(task_id)
+
+        projection["health_scope"] = {
+            "kind": "repository",
+            "selector": repository_scope,
+            "repository_resource": resource_id,
+            "global_healthy": healthy,
+            "foreign_reverification_task_ids": foreign_reverification_ids,
+            "error": scope_error,
+        }
+        projection["healthy"] = (
+            scope_error is None
+            and hard_findings == len(foreign_reverification_ids)
+        )
     projection["control_plane"] = control_plane_summary(projection)
     return projection

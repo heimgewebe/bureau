@@ -4298,8 +4298,9 @@ def test_runtime_drift_check_uses_authoritative_task_spec_over_git_projection(
     assert "receipt-drift-clear" in codes
 
 
-def test_runtime_drift_check_blocks_authoritative_task_spec_drift(
-    registry_factory, tmp_path, monkeypatch
+@pytest.mark.parametrize("revised_state", ["ready", "planned"])
+def test_runtime_drift_check_classifies_authoritative_task_spec_revision(
+    registry_factory, tmp_path, monkeypatch, revised_state
 ):
     root = registry_factory(1)
     init_clean_origin_main(root)
@@ -4310,10 +4311,16 @@ def test_runtime_drift_check_blocks_authoritative_task_spec_drift(
     run = dispatcher.claim_next("worker", ("repository",))["run"]
     complete_run(registry, store, run["run_id"], {"proof": {"result": "passed"}})
 
+    with store.connect() as connection:
+        before = dict(connection.execute(
+            "SELECT * FROM task_status WHERE task_id=?", (task_id,),
+        ).fetchone())
+
     current = store.task_spec(task_id)
     assert current is not None
     drifted = json.loads(json.dumps(current["spec"]))
-    drifted["title"] = "Drifted authoritative StateStore task contract"
+    drifted["title"] = "Revised authoritative StateStore task contract"
+    drifted["state"] = revised_state
     store.put_task_spec(
         drifted,
         idempotency_key="runtime-drift-authoritative-task-spec-drift",
@@ -4322,13 +4329,41 @@ def test_runtime_drift_check_blocks_authoritative_task_spec_drift(
     )
 
     report = runtime_drift_check(root, state_db=store.path)
+    codes = {item["code"] for item in report["findings"]}
     stale = report["receipts"]["stale_tasks"]
+    reopened = report["receipts"]["reopened_receipt_tasks"]
 
-    assert report["status"] == "blocked"
-    assert {item["code"] for item in report["findings"]} >= {"receipt-drift"}
-    assert stale[0]["task_id"] == task_id
-    assert stale[0]["current_task_sha256"] == task_revision_sha256(drifted)
-    assert stale[0]["stored_plan_sha256"] == stale[0]["current_plan_sha256"]
+    if revised_state == "ready":
+        # A current authoritative ready revision is unverified open work.
+        # Its valid older receipt is historical, not a global integrity fault.
+        assert report["status"] == "ok"
+        assert stale == []
+        assert "receipt-drift" not in codes
+        assert "historical-verification-reopened" in codes
+        assert len(reopened) == 1
+        evidence = reopened[0]
+        historical = evidence["historical_verification"]
+        assert historical["receipt_sha256"] == before["receipt_sha256"]
+        assert historical["task_spec_revision"] == current["revision"]
+        assert historical["current_task_spec_revision"] == current["revision"] + 1
+    else:
+        # A non-ready revision must not receive the ready-reopen exemption.
+        assert report["status"] == "blocked"
+        assert "receipt-drift" in codes
+        assert reopened == []
+        assert len(stale) == 1
+        evidence = stale[0]
+
+    assert evidence["task_id"] == task_id
+    assert evidence["stored_task_sha256"] == before["task_sha256"]
+    assert evidence["current_task_sha256"] == task_revision_sha256(drifted)
+    assert evidence["receipt_sha256"] == before["receipt_sha256"]
+    assert evidence["stored_plan_sha256"] == evidence["current_plan_sha256"]
+    with store.connect() as connection:
+        after = dict(connection.execute(
+            "SELECT * FROM task_status WHERE task_id=?", (task_id,),
+        ).fetchone())
+    assert after == before
 
 
 def _runtime_closeout_fixture(

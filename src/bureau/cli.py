@@ -567,9 +567,7 @@ def parser() -> argparse.ArgumentParser:
     )
     github_observe.add_argument("--task-id")
     projection = sub.add_parser("status-projection")
-    projection.add_argument(
-        "--repo", help="scope health to one registry repository; retain the global board"
-    )
+    projection.add_argument("--repo")
     projection.add_argument("--github-observations")
     projection.add_argument("--skip-github", action="store_true")
     projection.add_argument("--github-max-age", type=int, default=3600)

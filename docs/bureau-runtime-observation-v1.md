@@ -38,19 +38,15 @@ manual one-shot invocation must always remain possible.
 `status-projection` accepts `--skip-github` (no observation, reported as
 unknown), `--github-observations FILE` (use stored observer output instead of
 calling `gh`), `--github-max-age SECONDS` (staleness threshold, default 3600)
-and `--repo OWNER/NAME` (or an unambiguous registered repository resource or
-alias). An explicit repository selector also scopes the top-level health verdict,
-including with `--skip-github`; it does not filter the global task board.
-`health_scope` reports the resolved resource, original global health, and the
-foreign task IDs whose old verification belongs to an earlier revision of a
-currently ready StateStore TaskSpec with unchanged plan. Only those disjoint
-verification-stale reasons are excluded from the scoped health verdict.
-Unknown/unresolved scope, unavailable state, target-related stale verification,
-plan drift and all other hard findings stay blocking. Task states, all findings,
-and `control_plane` remain global; a scoped healthy verdict is not verification,
-claim authority, CI sufficiency, or merge authorization.
-Without a selector the health verdict remains global.
-
+and `--repo OWNER/NAME` (or an unambiguous registered repository resource).
+An explicit selector validates repository identity and StateStore availability;
+the task board and health verdict remain global. A current ready TaskSpec with
+a validated earlier run receipt or embedded no-run closeout for a prior
+authoritative revision is open work, not verified or an integrity failure.
+The historical receipt and both revision identities are reported without
+changing the stored evidence. Unbound receipts, plan drift, and mismatched
+active runs remain stale. No projection establishes merge authority or
+verification of the new task.
 `github-observe` accepts `--repo` and `--task-id`
 and exits non-zero when the observation is blocked or PR binding is ambiguous.
 `status-projection` keeps returning a readable JSON board; if GitHub is blocked

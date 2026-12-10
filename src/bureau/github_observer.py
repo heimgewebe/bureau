@@ -600,6 +600,7 @@ def _authoritative_binding_registry(
     overlays = _read_only_overlays(
         projected,
         state.get("rows", {}).get("task_status", []),
+        state.get("historical_verifications"),
     )
     projected.tasks = {
         task_id: replace(task, state=overlays.get(task_id, task.state))

@@ -85,7 +85,7 @@ def _complete_then_revise_verified_task(
     return registry, store, task_id, status_before
 
 
-def test_ready_revision_after_verified_receipt_is_self_reverification_candidate(
+def test_ready_revision_after_verified_receipt_is_ready_with_historical_evidence(
     registry_factory, tmp_path, monkeypatch
 ):
     root = registry_factory(1)
@@ -97,14 +97,14 @@ def test_ready_revision_after_verified_receipt_is_self_reverification_candidate(
 
     with store.connect() as connection:
         overlays = store.overlays(connection, dispatcher.registry)
-    assert overlays[task_id] == "stale"
+    assert overlays[task_id] == "ready"
 
     item = next(
         item
         for item in dispatcher.frontier({"repository"})
         if item["task_id"] == task_id
     )
-    assert item["effective_state"] == "stale"
+    assert item["effective_state"] == "ready"
     assert item["eligible"] is True
     assert "state is stale" not in item["reasons"]
 
@@ -144,10 +144,10 @@ def test_claim_rechecks_fresh_initiative_plan_before_reverification(
 
     with store.connect() as connection:
         overlays = store.overlays(connection, dispatcher.registry)
-    assert overlays[task_id] == "stale"
+    assert overlays[task_id] == "ready"
     assert dispatcher._task_reverification_candidate(
-        dispatcher.registry.tasks[task_id], "stale"
-    ) is True
+        dispatcher.registry.tasks[task_id], "ready"
+    ) is False
 
     initiative_path = root / "registry/initiatives/main.json"
     initiative = json.loads(initiative_path.read_text())
@@ -175,7 +175,7 @@ def test_claim_rechecks_fresh_initiative_plan_before_reverification(
         )
 
 
-def test_frontier_projects_ready_stale_task_as_reverification_candidate(
+def test_frontier_projects_reopened_verified_task_as_ready(
     registry_factory, tmp_path, monkeypatch
 ):
     root = registry_factory(1)
@@ -196,8 +196,8 @@ def test_frontier_projects_ready_stale_task_as_reverification_candidate(
         if card["task_id"] == task_id
     )
 
-    assert card["effective_state"] == "stale"
-    assert card["reverification_candidate"] is True
+    assert card["effective_state"] == "ready"
+    assert card["reverification_candidate"] is False
     assert card["structurally_eligible"] is True
     assert card["claim_eligible"] is True
     assert card["projected_lane"] == "now"
@@ -356,7 +356,7 @@ def test_receipt_drift_does_not_globally_block_independent_ready_task(
     dispatcher = Dispatcher(registry, store, enforce_runtime_gate=True)
 
     runtime_truth = dispatcher._runtime_execution_truth()
-    assert runtime_truth["runtime_status"] == "blocked"
+    assert runtime_truth["runtime_status"] != "blocked"
     assert runtime_truth["execution_blocked"] is False
     assert "receipt-drift" not in runtime_truth["blocker_codes"]
 

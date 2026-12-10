@@ -13331,7 +13331,7 @@ def _historical_task_status_verification(
             run_receipt = _load_validated_stored_receipt(
                 registry, stored["run_id"], stored,
             )
-        except legacy.StateError:
+        except (legacy.StateError, DocumentSchemaError):
             return None
         run = connection.execute(
             "SELECT task_id,task_sha256,plan_sha256,envelope_sha256,state "
@@ -13744,7 +13744,10 @@ def _receipt_drift(
         findings.append({
             "severity": "info",
             "code": "historical-verification-reopened",
-            "message": "Earlier valid receipts are historical; current revisions require verification.",
+            "message": (
+                "Earlier valid receipts are historical; "
+                "current revisions require verification."
+            ),
             "task_ids": [item["task_id"] for item in reopened_receipt_tasks],
         })
     if stale_tasks:

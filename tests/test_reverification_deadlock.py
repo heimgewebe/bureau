@@ -8,6 +8,7 @@ import pytest
 
 from bureau.core import Dispatcher, NoEligibleTask, Registry, StateStore
 from bureau.frontier import build_frontier_projection
+from bureau.status_projection import status_projection
 from bureau.v2 import _complete_run_after_typed_evaluation as complete_run
 from bureau.v2 import task_revision_sha256
 
@@ -367,3 +368,29 @@ def test_receipt_drift_does_not_globally_block_independent_ready_task(
     )
     assert intent["status"] == "claim-intent"
     assert intent["intent"]["task_id"] == independent_task_id
+
+
+def test_malformed_historical_receipt_remains_stale_and_visible(
+    registry_factory, tmp_path, monkeypatch
+):
+    root = registry_factory(1)
+    _init_clean_origin_main(root)
+    registry, store, task_id, status_before = _complete_then_revise_verified_task(
+        root, tmp_path, monkeypatch
+    )
+    # Corrupt only the isolated fixture, preserving the historical row identity.
+    with store.connect() as connection:
+        connection.execute(
+            "UPDATE receipts SET receipt_json=? WHERE receipt_sha256=?",
+            ("{}", status_before["receipt_sha256"]),
+        )
+        connection.commit()
+
+    dispatcher = Dispatcher(registry, store, enforce_runtime_gate=True)
+    with store.connect() as connection:
+        overlays = store.overlays(connection, dispatcher.registry)
+    assert overlays[task_id] == "stale"
+    report = status_projection(root, state_root=store.state_root)
+    assert report["healthy"] is False
+    item = next(item for item in report["tasks"] if item["task_id"] == task_id)
+    assert item["effective_state"] == "stale"

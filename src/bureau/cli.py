@@ -2334,7 +2334,9 @@ def main(argv: list[str] | None = None) -> int:
                 from .v2 import record_native_pr_writer_retirement
 
                 if not args.expected_head or not args.retirement_sha256:
-                    raise StateError("native PR retirement requires exact head and evidence binding")
+                    raise StateError(
+                        "native PR retirement requires exact head and evidence binding"
+                    )
                 value = record_native_pr_writer_retirement(
                     registry, store, args.run_id, args.retire_published_pr,
                     args.expected_head, args.retirement_sha256,

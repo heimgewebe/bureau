@@ -7455,11 +7455,13 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
     )["status"] == "confirmed"
     assert close()["reason"] == "pr-verification-merge-pending"
     assert store.receipt(run_id) is None
-    with store.immediate() as connection:
-        with pytest.raises(sqlite3.IntegrityError, match="exact PR merge observation required"):
-            connection.execute(
-                "UPDATE runs SET state='succeeded' WHERE run_id=?", (run_id,),
-            )
+    with (
+        store.immediate() as connection,
+        pytest.raises(sqlite3.IntegrityError, match="exact PR merge observation required"),
+    ):
+        connection.execute(
+            "UPDATE runs SET state='succeeded' WHERE run_id=?", (run_id,),
+        )
     with pytest.raises(bureau_v2.RunStateConflict, match="exact primary merged"):
         complete_run(registry, store, run_id, evidence)
 

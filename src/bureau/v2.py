@@ -9478,7 +9478,8 @@ def coordinated_claim_status(
         )
         observed = _historical_pickup_lease_status(intent, resource_db=resource_db)
         if confirmed:
-            uri = runtime_refresh._validate_resource_database_path(resource_db).as_uri() + "?mode=ro"
+            resource_path = runtime_refresh._validate_resource_database_path(resource_db)
+            uri = resource_path.as_uri() + "?mode=ro"
             with sqlite3.connect(uri, uri=True) as resources:
                 owner_present = resources.execute(
                     "SELECT 1 FROM leases WHERE owner_id=? LIMIT 1",

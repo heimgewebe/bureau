@@ -7162,6 +7162,77 @@ def test_coordinated_claim_commit_binds_live_lease_and_terminal_release(
     assert "resources" not in released["lease"]
 
 
+@pytest.mark.parametrize(
+    ("state", "external_id", "journal", "blocked"),
+    [
+        ("succeeded", "heimgewebe/example#7", "legacy", False),
+        ("succeeded", "heimgewebe/example#7@" + "a" * 40, "legacy", False),
+        ("verifying", "heimgewebe/example#7", "legacy", True),
+        ("running", "heimgewebe/example#7", "legacy", True),
+        ("succeeded", "github-pr:heimgewebe/example#7@" + "a" * 40, "legacy", True),
+        ("succeeded", "heimgewebe/example#7", "writer_retired", True),
+        ("succeeded", "heimgewebe/example#7", "publication", True),
+        ("succeeded", "heimgewebe/example#7", "retirement_sha256", True),
+        ("succeeded", "heimgewebe/example#7", "missing", True),
+        ("succeeded", "heimgewebe/example#7", "mismatch", True),
+        ("succeeded", "heimgewebe/example#7", "malformed", True),
+        ("succeeded", "heimgewebe/example#7", "duplicate", True),
+    ],
+)
+def test_schema6_pr_binding_compatibility(tmp_path, state, external_id, journal, blocked):
+    store = StateStore(tmp_path / "bureau.sqlite3")
+    now = legacy.utc_now()
+    # Historical generic PR bindings predate native writer retirement.
+    # Seed only this isolated fixture; opening it must never rewrite the run.
+    with store.immediate() as connection:
+        connection.execute(
+            "INSERT INTO workers(worker_id,kind,capabilities_json,heartbeat_at) "
+            "VALUES (?,?,?,?)",
+            ("legacy-worker", "interactive-agent", "[]", now),
+        )
+        connection.execute(
+            "INSERT INTO runs(run_id,task_id,worker_id,attempt,state,task_sha256,"
+            "envelope_json,envelope_sha256,external_system,external_id,"
+            "created_at,updated_at,heartbeat_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("legacy-run", "LEGACY-TASK", "legacy-worker", 1, state, "a" * 64,
+             "{}", "b" * 64, "github-pr", external_id, now, now, now),
+        )
+        binding = {"system": "github-pr", "external_id": external_id}
+        if journal in {"writer_retired", "publication", "retirement_sha256"}:
+            binding[journal] = True
+        elif journal == "mismatch":
+            binding["external_id"] = "heimgewebe/other#8"
+        raw = "{" if journal == "malformed" else json.dumps(binding)
+        if journal != "missing":
+            for _ in range(2 if journal == "duplicate" else 1):
+                connection.execute(
+                    "INSERT INTO events(run_id,event_type,payload_json,created_at) "
+                    "VALUES (?,?,?,?)",
+                    ("legacy-run", "external-bound", raw, now),
+                )
+
+    def snapshot():
+        with store.connect() as connection:
+            return (
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                [tuple(row) for row in connection.execute("SELECT * FROM runs")],
+                [tuple(row) for row in connection.execute("SELECT * FROM events")],
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                    "AND name='bureau_pr_verification_state_fence_v1'"
+                ).fetchone(),
+            )
+
+    before = snapshot()
+    assert before[0] == 6 and before[3] is None
+    if blocked:
+        with pytest.raises(RuntimeError, match="PR verification run exists without its schema fence"):
+            StateStore(store.path)
+    else:
+        StateStore(store.path)
+    assert snapshot() == before
+
+
 def _pr_handoff_fixture(
     registry_factory, tmp_path, monkeypatch, *, task_count=1, max_active=20,
 ):

@@ -25,6 +25,7 @@ from .v2 import (
     _read_only_overlays,
     _read_only_state_rows,
     _runtime_state_db_path,
+    _workspace_github_api_json,
 )
 
 GITHUB_OBSERVATION_SCHEMA_VERSION = 1
@@ -299,6 +300,127 @@ def bind_pull_request(
         binding["notes"].append("candidates: " + ", ".join(sorted(candidates)))
         return binding
     return binding
+
+
+def observe_run_pr_publication(
+    run: dict[str, Any],
+    repository: str,
+    pull_request: int,
+    expected_head: str,
+    *,
+    base_ref: str = "main",
+) -> dict[str, Any]:
+    """Observe one exact published run PR, without inferring completion.
+
+    This is the publication fact for a native writer-to-verifier handoff.
+    The caller must obtain the run, repository and expected head from the
+    authoritative claim and checkout. Publication alone proves neither a
+    stopped writer nor lease release, CI, merge readiness or acceptance.
+    """
+    oid = re.compile(r"[0-9a-f]{40}")
+    digest = re.compile(r"[0-9a-f]{64}")
+    run_id = run.get("run_id")
+    task_id = run.get("task_id")
+    branch = run.get("workspace_branch")
+    if (
+        not isinstance(repository, str)
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
+        or type(pull_request) is not int
+        or pull_request <= 0
+        or not isinstance(expected_head, str)
+        or oid.fullmatch(expected_head) is None
+        or base_ref not in {"main", "master"}
+        or not all(isinstance(value, str) and value for value in (run_id, task_id, branch))
+        or branch == base_ref
+        or any(
+            not isinstance(run.get(key), str) or digest.fullmatch(run[key]) is None
+            for key in ("task_sha256", "plan_sha256", "envelope_sha256")
+        )
+    ):
+        raise OpenPullRequestObservationError("invalid run publication binding")
+
+    pr = _workspace_github_api_json(
+        f"repos/{repository}/pulls/{pull_request}",
+        diagnostic=f"cannot observe run publication {repository}#{pull_request}",
+    )
+    if not isinstance(pr, dict):
+        raise OpenPullRequestObservationError("invalid run publication observation")
+    head = pr.get("head")
+    base = pr.get("base")
+
+    def same_repository(ref: Any) -> bool:
+        repo = ref.get("repo") if isinstance(ref, dict) else None
+        name = repo.get("full_name") if isinstance(repo, dict) else None
+        return isinstance(name, str) and name.casefold() == repository.casefold()
+
+    if (
+        pr.get("number") != pull_request
+        or type(pr.get("number")) is not int
+        or pr.get("draft") is not False
+        or not isinstance(head, dict)
+        or not isinstance(base, dict)
+        or not same_repository(head)
+        or not same_repository(base)
+        or head.get("ref") != branch
+        or head.get("sha") != expected_head
+        or base.get("ref") != base_ref
+        or not isinstance(pr.get("body"), str)
+    ):
+        raise OpenPullRequestObservationError("run publication PR identity mismatch")
+    markers = extract_markers(pr["body"], labels=pr.get("labels"))
+    binding = bind_pull_request(
+        markers, branch,
+        known_task_ids={task_id},
+        runs_by_id={run_id: run},
+        runs_by_branch={branch: {task_id}},
+    )
+    if (
+        binding["binding"] != BINDING_BUREAU_RUN
+        or binding["run_id"] != run_id
+        or binding["task_id"] != task_id
+        or markers["tasks"] != [task_id]
+    ):
+        raise OpenPullRequestObservationError("run publication requires exact run and task markers")
+
+    merged_at = pr.get("merged_at")
+    merge_sha = pr.get("merge_commit_sha")
+    if pr.get("state") == "open" and pr.get("merged") is False and merged_at is None:
+        publication_state = "open"
+        merge_sha = None  # The open PR's synthetic test-merge commit is not a real merge.
+    elif (
+        pr.get("state") == "closed"
+        and pr.get("merged") is True
+        and isinstance(merged_at, str)
+        and bool(merged_at)
+        and isinstance(merge_sha, str)
+        and oid.fullmatch(merge_sha) is not None
+    ):
+        publication_state = "merged"
+    else:
+        raise OpenPullRequestObservationError("run publication is not open or proven merged")
+    return {
+        "schema_version": 1,
+        "kind": "bureau.run_pr_publication_observation",
+        "run_id": run_id,
+        "task_id": task_id,
+        "task_sha256": run["task_sha256"],
+        "plan_sha256": run["plan_sha256"],
+        "envelope_sha256": run["envelope_sha256"],
+        "repository": repository,
+        "pull_request": pull_request,
+        "head_ref": branch,
+        "head_sha": expected_head,
+        "base_ref": base_ref,
+        "publication_state": publication_state,
+        "merged_at": merged_at,
+        "merge_commit_sha": merge_sha,
+        "observed_at": _utc_now(),
+        "does_not_establish": [
+            "writer_stopped",
+            "lease_release_authority",
+            *OBSERVATION_DOES_NOT_ESTABLISH,
+        ],
+    }
 
 
 def github_pull_requests(

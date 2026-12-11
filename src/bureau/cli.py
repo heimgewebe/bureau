@@ -530,6 +530,11 @@ def parser() -> argparse.ArgumentParser:
     fail.add_argument("--error", required=True)
     handoff = sub.add_parser("handoff")
     handoff.add_argument("run_id")
+    handoff_effect = handoff.add_mutually_exclusive_group()
+    handoff_effect.add_argument("--retire-published-pr", type=int)
+    handoff_effect.add_argument("--confirm-pr-release", action="store_true")
+    handoff.add_argument("--expected-head")
+    handoff.add_argument("--retirement-sha256")
     workspace = sub.add_parser("workspace-create")
     workspace.add_argument("run_id")
     workspace.add_argument("--base-dir")
@@ -950,6 +955,11 @@ def _command_mutates(args: argparse.Namespace) -> bool:
         return bool(args.apply)
     if command == "task-no-run-closeout":
         return bool(args.apply)
+    if command == "handoff":
+        return bool(
+            getattr(args, "retire_published_pr", None) is not None
+            or getattr(args, "confirm_pr_release", False)
+        )
     # Fail closed for every command not explicitly proven read-only. This also
     # makes newly added commands mutation-gated until they are classified.
     return command not in _READ_ONLY_COMMANDS
@@ -957,7 +967,7 @@ def _command_mutates(args: argparse.Namespace) -> bool:
 
 def _command_effect_scope(args: argparse.Namespace) -> str:
     mutates = _command_mutates(args)
-    if args.command == "operator-task-ready" and mutates:
+    if args.command in {"operator-task-ready", "handoff"} and mutates:
         # This command changes only authoritative coordination StateStore state.
         # It never mutates Registry/Queue truth, so use the canonical state binding.
         return _COMMAND_EFFECT_COORDINATION_STATE_MUTATION
@@ -2320,7 +2330,25 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "fail":
             value = fail_run(store, args.run_id, args.error)
         elif args.command == "handoff":
-            value = grabowski_handoff(registry, store, args.run_id)
+            if args.retire_published_pr is not None:
+                from .v2 import record_native_pr_writer_retirement
+
+                if not args.expected_head or not args.retirement_sha256:
+                    raise StateError("native PR retirement requires exact head and evidence binding")
+                value = record_native_pr_writer_retirement(
+                    registry, store, args.run_id, args.retire_published_pr,
+                    args.expected_head, args.retirement_sha256,
+                )
+            elif args.confirm_pr_release:
+                from .v2 import reconcile_pr_handoff_release
+
+                if args.expected_head or args.retirement_sha256:
+                    raise StateError("native PR release confirmation derives its own binding")
+                value = reconcile_pr_handoff_release(store, args.run_id)
+            else:
+                if args.expected_head or args.retirement_sha256:
+                    raise StateError("PR retirement arguments require --retire-published-pr")
+                value = grabowski_handoff(registry, store, args.run_id)
         elif args.command == "workspace-create":
             base = Path(args.base_dir).expanduser() if args.base_dir else None
             value = create_workspace(registry, store, args.run_id, base)

@@ -7162,6 +7162,394 @@ def test_coordinated_claim_commit_binds_live_lease_and_terminal_release(
     assert "resources" not in released["lease"]
 
 
+def _pr_handoff_fixture(
+    registry_factory, tmp_path, monkeypatch, *, task_count=1, max_active=20,
+):
+    from bureau import github_observer
+
+    root = registry_factory(task_count, mode="write", max_active=max_active)
+    task_id = prepare_coordinated_registry(root)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    intent = dispatcher.claim_intent(
+        "operator", ("repository",), task_id=task_id,
+        base_dir=tmp_path / "worktrees", approved=True,
+    )["intent"]
+    binding, database = coordinated_lease_database(tmp_path / "leases", intent)
+    dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    run = bureau_v2.create_workspace(
+        registry, store, intent["run_id"], tmp_path / "worktrees"
+    )
+    head = git_output(Path(run["workspace_path"]), "rev-parse", "HEAD")
+    repository = "heimgewebe/example"
+    monkeypatch.setattr(bureau_v2, "_github_repository_for_path", lambda path: repository)
+    pr = {
+        "number": 7,
+        "state": "open",
+        "draft": False,
+        "merged": False,
+        "merged_at": None,
+        "head": {
+            "ref": run["workspace_branch"], "sha": head,
+            "repo": {"full_name": repository},
+        },
+        "base": {"ref": "main", "repo": {"full_name": repository}},
+        "body": f"Bureau-Run: {run['run_id']}\\nBureau-Task: {task_id}",
+    }
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", lambda *a, **k: pr)
+    return registry, store, dispatcher, run, intent, database, head, pr
+
+
+def _native_pr_release_fixture(intent):
+    # Isolated native coordinator receipt fixture, not production release authority.
+    return {
+        "run_id": intent["run_id"],
+        "owner_id": intent["lease_owner_id"],
+        "resource_keys": intent["required_resource_keys"],
+        "claim_intent_sha256": intent["intent_sha256"],
+        "release_confirmed": True,
+    }
+
+
+def test_pr_verification_handoff_preserves_run(registry_factory, tmp_path, monkeypatch):
+    registry, store, dispatcher, run, intent, database, head, _ = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    run_id = run["run_id"]
+    retirement_checks = []
+
+    def retired(current, envelope):
+        assert current["run_id"] == run_id
+        assert envelope["claim_intent"]["intent_sha256"] == intent["intent_sha256"]
+        retirement_checks.append(run_id)
+
+    def handoff():
+        return bureau_v2._record_pr_verification_handoff(
+            registry, store, run_id, 7, head,
+            verify_writer_retired=retired, resource_db=database,
+        )
+
+    result = handoff()
+    assert result["status"] == "recorded"
+    after = result["run"]
+    assert after["state"] == "verifying"
+    assert after["external_system"] == "github-pr"
+    assert after["external_state"] == "running"
+    assert after["reservations"] == run["reservations"]
+    assert result["release_confirmed"] is False
+    pending = coordinated_claim_status(store, run_id, resource_db=database)
+    assert pending["release"]["writer_retired"] is True
+    assert pending["release"]["confirmed"] is False
+    assert pending["lease"]["status"] == "pr-handoff-release-pending"
+    assert pending["blocking"] is False
+    assert handoff()["status"] == "already-recorded"
+
+    def confirm():
+        return bureau_v2._confirm_pr_handoff_owner_release(
+            store, run_id, resource_db=database,
+            verify_native_release=lambda *_: _native_pr_release_fixture(intent),
+        )
+
+    with pytest.raises(StateError, match="original owner still has resource rows"):
+        confirm()
+    assert store.run(run_id)["reservations"] == run["reservations"]
+    # Isolated fixture only: model a completed native CAS release, not expiry.
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM leases WHERE owner_id=?", (intent["lease_owner_id"],))
+    missing_readback = coordinated_claim_status(store, run_id, resource_db=database)
+    assert missing_readback["lease"]["status"] == "pr-handoff-release-pending"
+    assert missing_readback["release"]["confirmed"] is False
+    with pytest.raises(StateError, match="native release receipt mismatch"):
+        bureau_v2._confirm_pr_handoff_owner_release(
+            store, run_id, resource_db=database,
+            verify_native_release=lambda *_: {
+                **_native_pr_release_fixture(intent), "owner_id": "foreign-owner",
+            },
+        )
+    assert confirm()["status"] == "confirmed"
+    confirmed = coordinated_claim_status(store, run_id, resource_db=database)
+    assert confirmed["lease"]["status"] == "pr-handoff-release-confirmed"
+    assert confirmed["release"]["confirmed"] is True
+    assert confirmed["blocking"] is False
+    after = store.run(run_id)
+    assert after["reservations"] == []
+    assert confirm()["status"] == "already-confirmed"
+    for key in ("run_id", "worker_id", "attempt", "task_sha256", "plan_sha256",
+                "envelope_sha256"):
+        assert after[key] == run[key]
+    with store.connect() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM task_status WHERE task_id=?", (run["task_id"],)
+        ).fetchone() is None
+        assert connection.execute(
+            "SELECT 1 FROM receipts WHERE run_id=?", (run_id,)
+        ).fetchone() is None
+    assert handoff()["status"] == "already-recorded"
+    assert len(retirement_checks) == 1
+    assert store.replay_projection()["matches_current"] is True
+    assert any(
+        "active run for task" in reason
+        for reason in next(
+            item["reasons"] for item in dispatcher.frontier({"repository"}, advisory=True)
+            if item["task_id"] == run["task_id"]
+        )
+    )
+
+
+def test_pr_verification_handoff_releases_worker_slot_not_task_slot(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, _, run, intent, database, head, _ = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch, task_count=2, max_active=1,
+    )
+    run_id = run["run_id"]
+    # Recreate the old index in this isolated test DB, then exercise the
+    # native migration; no production state or lease is touched.
+    with store.immediate() as connection:
+        connection.execute("DROP INDEX one_active_run_per_worker")
+        connection.execute(
+            "CREATE UNIQUE INDEX one_active_run_per_worker ON runs(worker_id) "
+            "WHERE state IN ('assigned','running','verifying')"
+        )
+    store = StateStore(store.path)
+    dispatcher = Dispatcher(registry, store)
+    monkeypatch.setattr(dispatcher, "_open_pr_reservations", lambda **_: [])
+    other_task = next(task_id for task_id in registry.tasks if task_id != run["task_id"])
+
+    assert dispatcher.claim_next("operator", ("repository",))["run"]["run_id"] == run_id
+    bureau_v2._record_pr_verification_handoff(
+        registry, store, run_id, 7, head,
+        verify_writer_retired=lambda *_: None, resource_db=database,
+    )
+    assert store.run(run_id)["reservations"] == run["reservations"]
+    with pytest.raises(StateError, match="heartbeat precondition failed"):
+        store.heartbeat(run_id, "operator")
+    # Same task remains occupied, even when the writer has retired.
+    with store.connect() as connection:
+        index = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name='one_active_run_per_task'"
+        ).fetchone()
+        assert "github-pr" not in index["sql"]
+    frontier = dispatcher.frontier({"repository"}, advisory=True)
+    original = next(row for row in frontier if row["task_id"] == run["task_id"])
+    assert any("active run for task" in reason for reason in original["reasons"])
+
+    # Finish the native release in the fixture, preserving the original run.
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM leases WHERE owner_id=?", (intent["lease_owner_id"],))
+    bureau_v2._confirm_pr_handoff_owner_release(
+        store, run_id, resource_db=database,
+        verify_native_release=lambda *_: _native_pr_release_fixture(intent),
+    )
+    next_run = dispatcher.claim_next("operator", ("repository",))["run"]
+    assert next_run["task_id"] == other_task
+    assert next_run["worker_id"] == run["worker_id"]
+    assert next_run["run_id"] != run_id
+    assert store.run(run_id)["state"] == "verifying"
+    assert store.replay_projection()["matches_current"] is True
+    # Reopening must preserve the migrated index and both existing runs.
+    assert StateStore(store.path).run(next_run["run_id"])["state"] == "assigned"
+
+
+def test_pr_verification_handoff_requires_native_retirement(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, _, run, _, database, head, _ = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+
+    def still_writing(*_):
+        raise StateError("native writer still running")
+
+    with pytest.raises(StateError, match="native writer still running"):
+        bureau_v2._record_pr_verification_handoff(
+            registry, store, run["run_id"], 7, head,
+            verify_writer_retired=still_writing, resource_db=database,
+        )
+    assert store.run(run["run_id"]) == run
+    with pytest.raises(StateError, match="requires native writer handoff"):
+        store.bind(run["run_id"], "github-pr", "arbitrary")
+    with pytest.raises(StateError, match="requires native writer handoff"):
+        store.prepare_dispatch(run["run_id"], "github-pr")
+
+
+def test_pr_verification_handoff_native_reconcile_and_closeout(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, dispatcher, run, intent, database, head, pr = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    run_id = run["run_id"]
+    bureau_v2._record_pr_verification_handoff(
+        registry, store, run_id, 7, head,
+        verify_writer_retired=lambda *_: None, resource_db=database,
+    )
+
+    assert run_id in dispatcher.reconcile()["refreshed"]
+    assert store.run(run_id)["state"] == "verifying"
+    scope = f"test:{run['task_id']}:proof"
+    evidence = {
+        "proof": {
+            "schema_version": 1,
+            "kind": "bureau.acceptance_evidence",
+            "criterion_id": "proof",
+            "evidence_type": "manual_observation",
+            "source": {"authority": "manual", "reference": "fixture:production"},
+            "observed_at": legacy.utc_now(),
+            "revision": {
+                "task_sha256": run["task_sha256"],
+                "plan_sha256": run["plan_sha256"],
+                "observation_scope": scope,
+            },
+            "facts": {
+                "accepted": True, "observer": "fixture-observer",
+                "observation": "fixture function accepted",
+                "observation_scope": scope,
+            },
+        },
+    }
+
+    def close(evidence=evidence):
+        return closure_observer.reconcile_run(
+            registry, store, run_id, evidence,
+            authenticated_criterion_ids={"proof"},
+        )
+
+    assert close()["reason"] == "pr-verification-owner-release-pending"
+    assert store.receipt(run_id) is None
+    # A release reply may be lost after the real CAS. Keep the existing run and
+    # reservations pending until the native receipt can be read back.
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM leases WHERE owner_id=?", (intent["lease_owner_id"],))
+
+    def lost_release(*_):
+        raise StateError("native release readback unavailable")
+
+    with pytest.raises(StateError, match="native release readback unavailable"):
+        bureau_v2._confirm_pr_handoff_owner_release(
+            store, run_id, verify_native_release=lost_release, resource_db=database,
+        )
+    assert close()["reason"] == "pr-verification-owner-release-pending"
+    assert store.run(run_id)["state"] == "verifying"
+    assert bureau_v2._confirm_pr_handoff_owner_release(
+        store, run_id, resource_db=database,
+        verify_native_release=lambda *_: _native_pr_release_fixture(intent),
+    )["status"] == "confirmed"
+    assert close()["reason"] == "pr-verification-merge-pending"
+    assert store.receipt(run_id) is None
+    with pytest.raises(bureau_v2.RunStateConflict, match="exact primary merged"):
+        complete_run(registry, store, run_id, evidence)
+
+    pr["head"]["sha"] = "c" * 40
+    outcome = dispatcher.reconcile()
+    assert any(item["run_id"] == run_id for item in outcome["unobserved"])
+    assert store.run(run_id)["external_state"] == "unknown"
+    assert close()["reason"] == "pr-verification-observation-unavailable"
+    assert store.run(run_id)["state"] == "verifying"
+
+    pr["head"]["sha"] = head
+    pr["state"] = "closed"
+    assert any(item["run_id"] == run_id for item in dispatcher.reconcile()["unobserved"])
+    assert store.run(run_id)["state"] == "verifying"
+    pr.update(merged=True, merged_at=legacy.utc_now(), merge_commit_sha="b" * 40)
+    assert run_id in dispatcher.reconcile()["verifying"]
+    assert close({})["state"] == "open"
+    assert store.receipt(run_id) is None
+    result = close()
+    assert result["state"] == "terminalized"
+    assert store.run(run_id)["state"] == "succeeded"
+    assert verification_stamp(registry, store, run["task_id"])["receipt_sha256"] == (
+        result["completion"]["receipt"]["receipt_sha256"]
+    )
+    assert store.replay_projection()["matches_current"] is True
+
+
+def test_pr_verification_native_journal_and_atomic_receipt_recovery(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, _, run, intent, database, head, _ = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    run_id = run["run_id"]
+    journal = database.parent / "bureau-pickup" / run_id
+    journal.parent.mkdir(mode=0o700)
+    journal.mkdir(mode=0o700)
+    proof = {
+        "schema_version": 1,
+        "kind": "grabowski.bureau_pr_writer_retirement",
+        "identity": {
+            key: run[key] for key in (
+                "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256",
+                "envelope_sha256", "attempt", "workspace_path", "workspace_branch",
+            )
+        },
+        "owner_id": intent["lease_owner_id"],
+        "claim_intent_sha256": intent["intent_sha256"],
+        "resource_keys": intent["required_resource_keys"],
+        "pull_request": 7,
+        "head_sha": head,
+        "writer_kind": "direct-controller",
+        "checkout_blocking": False,
+        "blocking_counts": {"resource_leases": 0, "tasks": 0, "processes": 0},
+        "observed_at_unix": int(time.time()),
+    }
+
+    def retire(value):
+        digest = legacy.sha256_json(value)
+        evidence = journal / f"pr-retirement-{digest}.json"
+        evidence.write_text(legacy.canonical_json(value), encoding="utf-8")
+        evidence.chmod(0o600)
+        return bureau_v2.record_native_pr_writer_retirement(
+            registry, store, run_id, 7, head, digest, resource_db=database,
+        )
+
+    with pytest.raises(StateError, match="binding or liveness invalid"):
+        retire({**proof, "checkout_blocking": True})
+    assert store.run(run_id) == run
+    assert retire(proof)["status"] == "recorded"
+    assert retire(proof)["status"] == "already-recorded"
+    assert bureau_v2.reconcile_pr_handoff_release(
+        store, run_id, resource_db=database,
+    )["status"] == "release-pending"
+    release = coordinated_claim_status(store, run_id, resource_db=database)["release"]
+    envelope = bureau_v2._claim_bound_envelope(store, run_id, run["envelope_sha256"])
+    receipt = {
+        "schema_version": 1,
+        "kind": "grabowski.bureau_pr_owner_release",
+        **_native_pr_release_fixture(intent),
+        "publication_sha256": legacy.sha256_json(release["publication"]),
+        "released": envelope["lease_binding"]["lease_snapshots"],
+        "released_at_unix": int(time.time()),
+    }
+    receipt["receipt_sha256"] = legacy.sha256_json(receipt)
+    # Isolated fixture for the Resource transaction's atomic output;
+    # the Grabowski Resource regression independently executes that CAS.
+    receipt_key = "bureau-pr-owner-release-v1:" + run_id
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM leases WHERE owner_id=?", (intent["lease_owner_id"],))
+        connection.execute(
+            "INSERT INTO metadata VALUES (?, ?)",
+            (receipt_key, legacy.canonical_json({**receipt, "receipt_sha256": "0" * 64})),
+        )
+    with pytest.raises(StateError, match="receipt binding drift"):
+        bureau_v2.reconcile_pr_handoff_release(store, run_id, resource_db=database)
+    assert store.run(run_id)["reservations"] == run["reservations"]
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE metadata SET value=? WHERE key=?",
+            (legacy.canonical_json(receipt), receipt_key),
+        )
+    assert bureau_v2.reconcile_pr_handoff_release(
+        store, run_id, resource_db=database,
+    )["status"] == "confirmed"
+    assert bureau_v2.reconcile_pr_handoff_release(
+        store, run_id, resource_db=database,
+    )["status"] == "already-confirmed"
+    assert store.run(run_id)["reservations"] == []
+    assert store.run(run_id)["state"] == "verifying"
+    assert store.receipt(run_id) is None
+    assert store.replay_projection()["matches_current"] is True
+
+
 def test_coordinated_claim_missing_lease_never_creates_run(registry_factory, tmp_path, monkeypatch):
     root = registry_factory(1, mode="write")
     task_id = prepare_coordinated_registry(root)

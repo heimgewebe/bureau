@@ -56,6 +56,13 @@ from .state_root_artifacts import (
 )
 
 SCHEMA_VERSION = 6
+PR_VERIFICATION_SYSTEM = "github-pr"
+# A native PR binding means the writer is retired, not that acceptance passed.
+# The separate per-task unique index and resource reservations stay intact.
+_WORKER_ACTIVE_SQL = (
+    "state IN ('assigned','running','verifying') "
+    "AND NOT (state='verifying' AND external_system IS 'github-pr')"
+)
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "orphaned"}
 EVIDENCE_TYPES: dict[str, type | tuple[type, ...]] = {
     "object": dict,
@@ -4860,10 +4867,22 @@ class StateStore:
                     ON events(run_id,event_type,event_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_task
                     ON runs(task_id) WHERE state IN ('assigned','running','verifying');
-                CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_worker
-                    ON runs(worker_id) WHERE state IN ('assigned','running','verifying');
                 """
             )
+            # executescript ends its preceding transaction. Serialize the
+            # index replacement and remaining migrations together.
+            connection.execute("BEGIN IMMEDIATE")
+            index = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND name='one_active_run_per_worker'"
+            ).fetchone()
+            expected_index = (
+                "CREATE UNIQUE INDEX one_active_run_per_worker ON runs(worker_id) WHERE "
+                + _WORKER_ACTIVE_SQL
+            )
+            if index is None or index["sql"] != expected_index:
+                connection.execute("DROP INDEX IF EXISTS one_active_run_per_worker")
+                connection.execute(expected_index)
             self._add_column(connection, "runs", "plan_sha256 TEXT NOT NULL DEFAULT ''")
             self._add_column(connection, "runs", "dispatch_request_id TEXT")
             self._add_column(connection, "runs", "external_state TEXT")
@@ -5893,6 +5912,8 @@ class StateStore:
             ]
 
     def bind(self, run_id: str, system: str, external_id: str) -> dict[str, Any]:
+        if system == PR_VERIFICATION_SYSTEM:
+            raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
         with self.immediate() as connection:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -5920,6 +5941,8 @@ class StateStore:
         return self.public_run(row)
 
     def prepare_dispatch(self, run_id: str, system: str) -> dict[str, Any]:
+        if system == PR_VERIFICATION_SYSTEM:
+            raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
         with self.immediate() as connection:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -5993,7 +6016,6 @@ class StateStore:
                 and (now - legacy.parse_time(row["heartbeat_at"])).total_seconds()
                 > stale_after
             )
-
         from .bound_activity import _heartbeat_projection_from_row
 
         for previous in rows:
@@ -6085,6 +6107,7 @@ class StateStore:
                 f"""
                 UPDATE runs SET heartbeat_at=?,updated_at=?
                 WHERE run_id=? AND state IN ({active_placeholders}){owner_clause}
+                AND NOT (state='verifying' AND external_system IS 'github-pr')
                 """,
                 parameters,
             )
@@ -6541,6 +6564,10 @@ class Dispatcher(legacy.Dispatcher):
             for row in runs
             if self.registry.tasks.get(row["task_id"])
             and self.registry.tasks[row["task_id"]].initiative == task.initiative
+            and not (
+                row["state"] == "verifying"
+                and row["external_system"] == PR_VERIFICATION_SYSTEM
+            )
         )
         if active_for_initiative >= initiative.max_active_tasks:
             result.append(f"initiative parallel limit {initiative.max_active_tasks} reached")
@@ -6887,9 +6914,8 @@ class Dispatcher(legacy.Dispatcher):
         continuation = None
         with self.store.connect() as connection:
             current_rows = connection.execute(
-                "SELECT * FROM runs WHERE worker_id=? "
-                "AND state IN ('assigned','running','verifying') "
-                "ORDER BY created_at",
+                "SELECT * FROM runs WHERE worker_id=? AND " + _WORKER_ACTIVE_SQL
+                + " ORDER BY created_at",
                 (worker_id,),
             ).fetchall()
             if current_rows:
@@ -7312,8 +7338,7 @@ class Dispatcher(legacy.Dispatcher):
                     duplicate, intent, resource_db=resource_db
                 )
             current_rows = connection.execute(
-                "SELECT * FROM runs WHERE worker_id=? "
-                "AND state IN ('assigned','running','verifying')",
+                "SELECT * FROM runs WHERE worker_id=? AND " + _WORKER_ACTIVE_SQL,
                 (intent["worker_id"],),
             ).fetchall()
             if current_rows:
@@ -7689,9 +7714,8 @@ class Dispatcher(legacy.Dispatcher):
         with self.store.immediate() as connection:
             current_rows = connection.execute(
                 (
-                    "SELECT * FROM runs WHERE worker_id=? "
-                    "AND state IN ('assigned','running','verifying') "
-                    "ORDER BY created_at"
+                    "SELECT * FROM runs WHERE worker_id=? AND " + _WORKER_ACTIVE_SQL
+                    + " ORDER BY created_at"
                 ),
                 (worker_id,),
             ).fetchall()
@@ -7990,7 +8014,6 @@ class Dispatcher(legacy.Dispatcher):
                 raise legacy.StateError(f"orphan resume {label} is invalid")
         if not expected_updated_at:
             raise legacy.StateError("orphan resume expected_updated_at is required")
-
         runtime_truth = self._runtime_execution_truth()
         runtime_stop = self._runtime_execution_stop(
             command="orphan-resume", runtime_truth=runtime_truth
@@ -8041,8 +8064,7 @@ class Dispatcher(legacy.Dispatcher):
             ).fetchone() is not None:
                 raise legacy.StateError("orphan resume requires released run reservations")
             if connection.execute(
-                "SELECT 1 FROM runs WHERE worker_id=? "
-                "AND state IN ('assigned','running','verifying') LIMIT 1",
+                "SELECT 1 FROM runs WHERE worker_id=? AND " + _WORKER_ACTIVE_SQL + " LIMIT 1",
                 (worker_id,),
             ).fetchone() is not None:
                 raise legacy.StateError("orphan resume worker already owns an active run")
@@ -8322,6 +8344,47 @@ class Dispatcher(legacy.Dispatcher):
                     connection.execute("DELETE FROM reservations WHERE run_id=?", (row["run_id"],))
                     self.store.event(connection, "run-orphaned", {}, row["run_id"])
                     orphaned.append(row["run_id"])
+                    continue
+
+                if row["external_system"] == PR_VERIFICATION_SYSTEM:
+                    # PR observation is not external execution. Keep the same
+                    # verification run even on a closed/unmerged PR or outage.
+                    try:
+                        publication = _observe_bound_run_pr(self.store.public_run(row))
+                    except (legacy.StateError, OpenPullRequestObservationError) as exc:
+                        unobserved.append({
+                            "run_id": row["run_id"],
+                            "system": PR_VERIFICATION_SYSTEM,
+                            "reason": f"PR verification observation unavailable: {exc}",
+                        })
+                        if row["external_state"] != "unknown":
+                            connection.execute(
+                                "UPDATE runs SET external_state='unknown',updated_at=? "
+                                "WHERE run_id=?", (legacy.utc_now(), row["run_id"]),
+                            )
+                            self.store.event(connection, "run-heartbeat", {
+                                "source": "pr-verification-observation",
+                                "external_state": "unknown",
+                            }, row["run_id"])
+                        continue
+                    external_state = (
+                        "succeeded" if publication["publication_state"] == "merged"
+                        else "running"
+                    )
+                    observed_at = legacy.utc_now()
+                    connection.execute(
+                        "UPDATE runs SET external_state=?,external_observed_at=?,updated_at=? "
+                        "WHERE run_id=?",
+                        (external_state, observed_at, observed_at, row["run_id"]),
+                    )
+                    self.store.event(connection, "run-heartbeat", {
+                        "source": "pr-verification-observation",
+                        "external_state": external_state,
+                        "publication": publication,
+                    }, row["run_id"])
+                    (verifying if external_state == "succeeded" else refreshed).append(
+                        row["run_id"]
+                    )
                     continue
 
                 adapter = self.adapters.get(row["external_system"])
@@ -9387,15 +9450,46 @@ def coordinated_claim_status(
     if not isinstance(intent, dict):
         return {"status": "uncoordinated", "run": run}
     _validate_coordinated_claim_intent(intent)
-    lease_status = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
+    release = coordinated_lease_release_projection(envelope)
+    if run.get("state") == "verifying" and run.get("external_system") == PR_VERIFICATION_SYSTEM:
+        with store.connect() as connection:
+            publication = _pr_handoff_publication(connection, run)
+            confirmed = _pr_handoff_release_confirmed(connection, run)
+        release.update(
+            writer_retired=True,
+            publication=publication,
+            release_after="authoritative Bureau PR writer-retirement readback",
+            confirmed=confirmed,
+        )
+        observed = _historical_pickup_lease_status(intent, resource_db=resource_db)
+        if confirmed:
+            uri = runtime_refresh._validate_resource_database_path(resource_db).as_uri() + "?mode=ro"
+            with sqlite3.connect(uri, uri=True) as resources:
+                owner_present = resources.execute(
+                    "SELECT 1 FROM leases WHERE owner_id=? LIMIT 1",
+                    (intent["lease_owner_id"],),
+                ).fetchone() is not None
+            lease_status = {
+                "status": "pr-handoff-release-drift" if owner_present
+                else "pr-handoff-release-confirmed",
+                "observed": observed,
+            }
+        else:
+            lease_status = {"status": "pr-handoff-release-pending", "observed": observed}
+    else:
+        lease_status = _coordinated_live_lease_status(
+            run["state"], intent, resource_db=resource_db,
+        )
     return {
         "status": "coordinated",
         "run": run,
         "claim_intent_sha256": intent["intent_sha256"],
         "stored_lease_binding": binding,
         "lease": lease_status,
-        "release": coordinated_lease_release_projection(envelope),
-        "blocking": lease_status["status"] == "active-binding-drift",
+        "release": release,
+        "blocking": lease_status["status"] in {
+            "active-binding-drift", "pr-handoff-release-drift",
+        },
     }
 
 
@@ -9950,7 +10044,6 @@ def _repository_identity_rebind_closeout_evolution_matches(
         return False
     if len(mutation_by_revision) != len(mutation_rows):
         return False
-
     task_spec_event_rows = connection.execute(
         "SELECT event_id,run_id,event_schema_version,payload_json FROM events "
         "WHERE event_type=? AND CASE WHEN json_valid(payload_json) "
@@ -10178,9 +10271,9 @@ def _historical_orphaned_closeout_precondition_reason(
     active_states = tuple(sorted(legacy.ACTIVE_STATES))
     placeholders = ",".join("?" for _ in active_states)
     active_owner = connection.execute(
-        f"SELECT run_id FROM runs WHERE worker_id=? AND run_id<>? "
-        f"AND state IN ({placeholders}) LIMIT 1",
-        (worker_id, run_row["run_id"], *active_states),
+        "SELECT run_id FROM runs WHERE worker_id=? AND run_id<>? AND "
+        + _WORKER_ACTIVE_SQL + " LIMIT 1",
+        (worker_id, run_row["run_id"]),
     ).fetchone()
     if active_owner is not None:
         return "historical worker identity currently owns an active run"
@@ -10264,6 +10357,7 @@ def _complete_run_after_typed_evaluation(
     evidence: dict[str, Any],
     *,
     historical_orphaned_repository_rebind: bool = False,
+    pr_publication: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write a typed-evaluation-authorized close under one authoritative CAS.
 
@@ -10331,6 +10425,24 @@ def _complete_run_after_typed_evaluation(
                     },
                 )
             run = store.public_run(run_row)
+            if run.get("external_system") == PR_VERIFICATION_SYSTEM:
+                if not _merged_pr_publication_matches(run, pr_publication):
+                    raise RunStateConflict(
+                        "pr-verification-merge-unproven",
+                        "PR handoff requires an exact primary merged observation",
+                        run_id=run_id,
+                    )
+                if (
+                    not _pr_handoff_release_confirmed(connection, run)
+                    or connection.execute(
+                        "SELECT 1 FROM reservations WHERE run_id=? LIMIT 1", (run_id,)
+                    ).fetchone()
+                ):
+                    raise RunStateConflict(
+                        "pr-verification-reservations-retained",
+                        "PR handoff writer reservations are not released",
+                        run_id=run_id,
+                    )
             envelope = json.loads(run_row["envelope_json"])
             criteria = [
                 item if isinstance(item, dict) else {"id": f"criterion-{index}"}
@@ -10507,6 +10619,14 @@ def _complete_run_after_typed_evaluation(
                     (now, run_id, *active_states),
                 )
                 connection.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
+            if run.get("external_system") == PR_VERIFICATION_SYSTEM:
+                connection.execute(
+                    "UPDATE runs SET external_state='succeeded',external_observed_at=? "
+                    "WHERE run_id=?", (now, run_id),
+                )
+                store.event(connection, "external-succeeded", {
+                    "state": "succeeded", "publication": pr_publication,
+                }, run_id)
             store.event(connection, "run-completed", {"receipt_sha256": receipt_sha}, run_id)
             readback = connection.execute(
                 "SELECT state FROM runs WHERE run_id=?", (run_id,)
@@ -10661,6 +10781,509 @@ def complete_run(
         "current": _receipt_binds_current_revision(registry, replay_receipt),
         "lease_release": coordinated_lease_release_projection(envelope),
     }
+
+
+# This binding is reserved for the native publication handoff, not generic
+# external dispatch. The existing verifying state remains non-terminal.
+def _observe_bound_run_pr(run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the immutable external binding through the existing PR observer."""
+    from .github_observer import observe_run_pr_publication
+
+    external_id = run.get("external_id")
+    match = re.fullmatch(
+        r"github-pr:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40})",
+        external_id if isinstance(external_id, str) else "",
+    )
+    if (
+        run.get("state") != "verifying"
+        or run.get("external_system") != PR_VERIFICATION_SYSTEM
+        or match is None
+    ):
+        raise legacy.StateError("invalid PR verification binding")
+    repository, number, head_sha = match.groups()
+    return observe_run_pr_publication(run, repository, int(number), head_sha)
+
+
+def _merged_pr_publication_matches(
+    run: dict[str, Any], publication: dict[str, Any] | None
+) -> bool:
+    """Bind the primary observation to the exact active run at completion CAS."""
+    if not isinstance(publication, dict):
+        return False
+    return (
+        publication.get("kind") == "bureau.run_pr_publication_observation"
+        and publication.get("publication_state") == "merged"
+        and isinstance(publication.get("merge_commit_sha"), str)
+        and _GIT_OID_RE.fullmatch(publication["merge_commit_sha"]) is not None
+        and bool(publication.get("merged_at"))
+        and all(publication.get(field) == run.get(field) for field in (
+            "run_id", "task_id", "task_sha256", "plan_sha256", "envelope_sha256"
+        ))
+        and publication.get("head_ref") == run.get("workspace_branch")
+        and publication.get("base_ref") == "main"
+        and run.get("state") == "verifying"
+        and run.get("external_id") == (
+            f"github-pr:{publication.get('repository')}#"
+            f"{publication.get('pull_request')}@{publication.get('head_sha')}"
+        )
+    )
+
+
+def _pr_handoff_publication(
+    connection: sqlite3.Connection, run: dict[str, Any],
+) -> dict[str, Any]:
+    """Recover the immutable writer-retirement binding from the existing event journal."""
+    rows = connection.execute(
+        "SELECT payload_json FROM events WHERE run_id=? AND event_type='external-bound' "
+        "ORDER BY event_id", (run["run_id"],),
+    ).fetchall()
+    facts = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        if payload.get("system") == PR_VERIFICATION_SYSTEM:
+            facts.append(payload)
+    if len(facts) != 1:
+        raise legacy.StateError("PR handoff retirement binding is missing or ambiguous")
+    fact = facts[0]
+    publication = fact.get("publication")
+    if (
+        fact.get("writer_retired") is not True
+        or fact.get("external_id") != run.get("external_id")
+        or not isinstance(publication, dict)
+        or publication.get("kind") != "bureau.run_pr_publication_observation"
+        or any(publication.get(key) != run.get(key) for key in (
+            "run_id", "task_id", "task_sha256", "plan_sha256", "envelope_sha256"
+        ))
+        or publication.get("head_ref") != run.get("workspace_branch")
+        or run.get("external_id") != (
+            f"github-pr:{publication.get('repository')}#"
+            f"{publication.get('pull_request')}@{publication.get('head_sha')}"
+        )
+    ):
+        raise legacy.StateError("PR handoff retirement binding drift")
+    return publication
+
+
+def _pr_handoff_release_confirmed(
+    connection: sqlite3.Connection, run: dict[str, Any],
+) -> bool:
+    _pr_handoff_publication(connection, run)
+    rows = connection.execute(
+        "SELECT payload_json FROM events WHERE run_id=? AND event_type='run-heartbeat' "
+        "ORDER BY event_id", (run["run_id"],),
+    )
+    matches = [
+        payload for row in rows
+        if (payload := json.loads(row["payload_json"])).get("source")
+        == "pr-verification-owner-release"
+    ]
+    if not matches:
+        return False
+    if len(matches) != 1:
+        raise legacy.StateError("PR handoff release binding is ambiguous")
+    fact = matches[0]
+    if (
+        fact.get("external_id") != run.get("external_id")
+        or fact.get("envelope_sha256") != run.get("envelope_sha256")
+        or not isinstance(fact.get("release_receipt_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", fact["release_receipt_sha256"]) is None
+    ):
+        raise legacy.StateError("PR handoff release binding drift")
+    return True
+
+
+def pr_handoff_release_confirmed(store: StateStore, run: dict[str, Any]) -> bool:
+    with store.connect() as connection:
+        return _pr_handoff_release_confirmed(connection, run)
+
+
+def _record_pr_verification_handoff(
+    registry: Registry,
+    store: StateStore,
+    run_id: str,
+    pull_request: int,
+    expected_head: str,
+    *,
+    verify_writer_retired: Callable[[dict[str, Any], dict[str, Any]], str | None],
+    resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
+) -> dict[str, Any]:
+    """Persist native writer retirement before original lease release.
+
+    The native coordinator must prove actual retirement under its writer
+    barrier. This is not a serialized caller assertion or a public CLI.
+    Keep the run and its reservations until the same coordinator confirms
+    its exact owner-CAS release. A lost reply can replay the immutable binding.
+    """
+    from .github_observer import observe_run_pr_publication
+
+    run = store.run(run_id)
+    envelope = _claim_bound_envelope(store, run_id, run["envelope_sha256"])
+    intent = envelope.get("claim_intent")
+    binding = envelope.get("lease_binding")
+    if (
+        not isinstance(intent, dict)
+        or not isinstance(binding, dict)
+        or not intent.get("required_resource_keys")
+        or intent.get("run_id") != run_id
+        or intent.get("task_id") != run["task_id"]
+        or binding.get("owner_id") != intent.get("lease_owner_id")
+        or binding.get("resource_keys") != intent.get("required_resource_keys")
+        or binding.get("resource_db") != str(resource_db.resolve())
+    ):
+        raise legacy.StateError("PR handoff requires an exact coordinated claim")
+    _validate_coordinated_claim_intent(intent)
+    task = envelope.get("task")
+    execution = task.get("execution") if isinstance(task, dict) else None
+    repository_path = execution.get("working_repository") if isinstance(execution, dict) else None
+    if (
+        not isinstance(repository_path, str)
+        or not isinstance(run.get("workspace_path"), str)
+        or not isinstance(run.get("workspace_branch"), str)
+    ):
+        raise legacy.StateError("PR handoff requires a claim-bound workspace")
+    workspace = Path(run["workspace_path"])
+    repository = _github_repository_for_path(Path(repository_path))
+    if not repository or _github_repository_for_path(workspace) != repository:
+        raise legacy.StateError("PR handoff workspace repository mismatch")
+    external_id = f"github-pr:{repository}#{pull_request}@{expected_head}"
+    if run.get("external_system") == PR_VERIFICATION_SYSTEM:
+        with store.connect() as connection:
+            publication = _pr_handoff_publication(connection, run)
+            confirmed = _pr_handoff_release_confirmed(connection, run)
+        if run.get("external_id") != external_id or run["state"] != "verifying":
+            raise legacy.StateError("PR handoff replay target mismatch")
+        return {
+            "status": "already-recorded", "run": run, "publication": publication,
+            "release_confirmed": confirmed,
+        }
+    checkout = _own_pr_convergence_observation(workspace, run["workspace_branch"])
+    if checkout["head"] != expected_head:
+        raise legacy.StateError("PR handoff checkout head mismatch")
+    publication = observe_run_pr_publication(run, repository, pull_request, expected_head)
+    if run["state"] not in legacy.ACTIVE_STATES:
+        raise legacy.StateError("PR handoff run is not active")
+    if run.get("external_system") is not None and (
+        run.get("external_system") != PR_VERIFICATION_SYSTEM
+        or run.get("external_id") != external_id
+        or run["state"] != "verifying"
+    ):
+        raise legacy.StateError("PR handoff conflicts with existing external binding")
+
+    # The native caller retains its writer-retirement barrier across this
+    # callback and the transaction. An exception leaves Bureau unchanged.
+    retirement_sha256 = verify_writer_retired(run, envelope)
+    with store.immediate() as connection:
+        row = connection.execute(
+            "SELECT * FROM runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if row is None or store.public_run(row) != {
+            key: value for key, value in run.items() if key != "reservations"
+        }:
+            raise legacy.StateError("PR handoff run changed before commit")
+        revision = _close_revision(registry, connection, run["task_id"], run_id=run_id)
+        if (
+            not _close_revision_task_matches_claim_baseline(
+                connection, revision, task, expected_task_sha256=run["task_sha256"]
+            )
+            or revision.plan_sha256 != run["plan_sha256"]
+        ):
+            raise legacy.StateError("PR handoff task or plan revision changed")
+        if _own_pr_convergence_observation(workspace, run["workspace_branch"]) != checkout:
+            raise legacy.StateError("PR handoff checkout changed")
+        lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
+        if lease.get("status") != "active-bound":
+            raise legacy.StateError("PR handoff requires the original live owner binding")
+        now = legacy.utc_now()
+        connection.execute(
+            "UPDATE runs SET state='verifying',external_system=?,external_id=?,"
+            "external_state=?,external_observed_at=?,updated_at=?,heartbeat_at=? "
+            "WHERE run_id=?",
+            (
+                PR_VERIFICATION_SYSTEM, external_id,
+                "succeeded" if publication["publication_state"] == "merged" else "running",
+                now, now, now, run_id,
+            ),
+        )
+        store.event(
+            connection, "external-bound",
+            {"system": PR_VERIFICATION_SYSTEM, "external_id": external_id,
+             "writer_retired": True, "publication": publication,
+             "retirement_sha256": retirement_sha256}, run_id,
+        )
+    return {
+        "status": "recorded",
+        "run": store.run(run_id),
+        "publication": publication,
+        "release_confirmed": False,
+        "does_not_establish": ["lease_release", "task_verification", "runtime_correctness"],
+    }
+
+
+def record_native_pr_writer_retirement(
+    registry: Registry,
+    store: StateStore,
+    run_id: str,
+    pull_request: int,
+    expected_head: str,
+    retirement_sha256: str,
+    *,
+    resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
+) -> dict[str, Any]:
+    """Consume only the existing pickup coordinator's exact direct-writer proof.
+
+    The native caller holds the pickup run lock and derives positive
+    checkout/task/process/lease observations itself. External/scoped
+    executor retirement is not inferred from a missing heartbeat.
+    """
+    if (
+        re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}", run_id) is None
+        or re.fullmatch(r"[0-9a-f]{64}", retirement_sha256) is None
+    ):
+        raise legacy.StateError("native PR retirement identity invalid")
+    resource_path = runtime_refresh._validate_resource_database_path(resource_db)
+    journal = resource_path.parent / "bureau-pickup" / run_id
+    receipt_path = journal / f"pr-retirement-{retirement_sha256}.json"
+
+    def verify(run: dict[str, Any], envelope: dict[str, Any]) -> str:
+        # The private, digest-named pickup journal is the native evidence
+        # transport, never an arbitrary caller-supplied path or boolean.
+        for directory in (journal.parent, journal):
+            observed = directory.lstat()
+            if (
+                directory.resolve() != directory
+                or not stat.S_ISDIR(observed.st_mode)
+                or observed.st_uid != os.getuid()
+                or stat.S_IMODE(observed.st_mode) != 0o700
+            ):
+                raise legacy.StateError("native PR retirement journal unsafe")
+        descriptor = os.open(
+            receipt_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+        with os.fdopen(descriptor, "rb") as stream:
+            observed = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(observed.st_mode)
+                or observed.st_uid != os.getuid()
+                or stat.S_IMODE(observed.st_mode) != 0o600
+                or observed.st_nlink != 1
+                or observed.st_size > 262144
+            ):
+                raise legacy.StateError("native PR retirement evidence unsafe")
+            raw = stream.read(262145)
+        if len(raw) != observed.st_size or hashlib.sha256(raw).hexdigest() != retirement_sha256:
+            raise legacy.StateError("native PR retirement evidence digest mismatch")
+        try:
+            proof = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise legacy.StateError("native PR retirement evidence invalid") from exc
+        intent = envelope["claim_intent"]
+        task = envelope["task"]
+        identity = {
+            key: run[key] for key in (
+                "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256",
+                "envelope_sha256", "attempt", "workspace_path", "workspace_branch",
+            )
+        }
+        expected = {
+            "schema_version": 1,
+            "kind": "grabowski.bureau_pr_writer_retirement",
+            "identity": identity,
+            "owner_id": intent["lease_owner_id"],
+            "claim_intent_sha256": intent["intent_sha256"],
+            "resource_keys": intent["required_resource_keys"],
+            "pull_request": pull_request,
+            "head_sha": expected_head,
+            "writer_kind": "direct-controller",
+        }
+        if (
+            not isinstance(proof, dict)
+            or any(proof.get(key) != value for key, value in expected.items())
+            or task.get("execution", {}).get("mode") != "interactive-agent"
+            or run["state"] not in {"assigned", "running"}
+            or any(run.get(key) is not None for key in (
+                "external_system", "external_id", "external_state", "external_observed_at",
+            ))
+            or proof.get("checkout_blocking") is not False
+            or proof.get("blocking_counts") != {
+                "resource_leases": 0, "tasks": 0, "processes": 0,
+            }
+            or type(proof.get("observed_at_unix")) is not int
+            or not 0 <= datetime.now(timezone.utc).timestamp() - proof["observed_at_unix"] <= 120
+        ):
+            raise legacy.StateError("native PR retirement proof binding or liveness invalid")
+        return retirement_sha256
+
+    return _record_pr_verification_handoff(
+        registry, store, run_id, pull_request, expected_head,
+        verify_writer_retired=verify, resource_db=resource_db,
+    )
+
+
+def _native_pr_owner_release_receipt(
+    run: dict[str, Any],
+    envelope: dict[str, Any],
+    publication: dict[str, Any],
+    *,
+    resource_db: Path,
+) -> dict[str, Any] | None:
+    """Read the exact immutable proof atomically committed by the Resource writer."""
+    intent = envelope.get("claim_intent")
+    binding = envelope.get("lease_binding")
+    if not isinstance(intent, dict) or not isinstance(binding, dict):
+        raise legacy.StateError("native PR owner release lacks coordinated binding")
+    _validate_coordinated_claim_intent(intent)
+    resource_path = runtime_refresh._validate_resource_database_path(resource_db)
+    owner = intent["lease_owner_id"]
+    keys = intent["required_resource_keys"]
+    if (
+        owner != f"bureau-run:{run['run_id']}"
+        or binding.get("resource_db") != str(resource_path)
+        or binding.get("owner_id") != owner
+    ):
+        raise legacy.StateError("native PR owner release resource identity mismatch")
+    with sqlite3.connect(resource_path.as_uri() + "?mode=ro", uri=True) as connection:
+        row = connection.execute(
+            "SELECT value FROM metadata WHERE key=?",
+            ("bureau-pr-owner-release-v1:" + run["run_id"],),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        receipt = json.loads(row[0])
+        material = dict(receipt)
+        digest = material.pop("receipt_sha256")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise legacy.StateError("native PR owner release receipt invalid") from exc
+    expected = {
+        "schema_version": 1,
+        "kind": "grabowski.bureau_pr_owner_release",
+        "run_id": run["run_id"],
+        "owner_id": owner,
+        "claim_intent_sha256": intent["intent_sha256"],
+        "publication_sha256": legacy.sha256_json(publication),
+        "resource_keys": keys,
+        "release_confirmed": True,
+    }
+    if (
+        legacy.sha256_json(material) != digest
+        or any(receipt.get(key) != value for key, value in expected.items())
+        or type(receipt.get("released_at_unix")) is not int
+    ):
+        raise legacy.StateError("native PR owner release receipt binding drift")
+    original = binding.get("lease_snapshots")
+    released = receipt.get("released")
+    if (
+        not isinstance(original, list) or not isinstance(released, list)
+        or not all(isinstance(item, dict) for item in original + released)
+        or [item.get("resource_key") for item in original] != keys
+        or [item.get("resource_key") for item in released] != keys
+    ):
+        raise legacy.StateError("native PR owner release snapshots incomplete")
+    for before, after in zip(original, released, strict=True):
+        if (
+            after.get("owner_id") != owner
+            or any(after.get(key) != before.get(key) for key in (
+                "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
+            ))
+            or any(type(after.get(key)) is not int or type(before.get(key)) is not int
+                   or after[key] < before[key]
+                   for key in ("updated_at_unix", "expires_at_unix"))
+        ):
+            raise legacy.StateError("native PR owner release original lineage drift")
+    return receipt
+
+
+def reconcile_pr_handoff_release(
+    store: StateStore,
+    run_id: str,
+    *,
+    resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
+) -> dict[str, Any]:
+    """Converge the existing verification run from the primary Resource receipt."""
+    run = store.run(run_id)
+    if run.get("state") != "verifying" or run.get("external_system") != PR_VERIFICATION_SYSTEM:
+        raise legacy.StateError("PR handoff release reconciliation requires a verification run")
+    with store.connect() as connection:
+        publication = _pr_handoff_publication(connection, run)
+        if _pr_handoff_release_confirmed(connection, run):
+            return {"status": "already-confirmed", "run": run}
+    envelope = _claim_bound_envelope(store, run_id, run["envelope_sha256"])
+    receipt = _native_pr_owner_release_receipt(
+        run, envelope, publication, resource_db=resource_db,
+    )
+    if receipt is None:
+        return {"status": "release-pending", "run": run}
+    return _confirm_pr_handoff_owner_release(
+        store, run_id, resource_db=resource_db,
+        verify_native_release=lambda *_: receipt,
+    )
+
+
+def _confirm_pr_handoff_owner_release(
+    store: StateStore,
+    run_id: str,
+    *,
+    verify_native_release: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+    resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
+) -> dict[str, Any]:
+    """Confirm the native coordinator's exact owner-CAS release, not lease expiry.
+
+    The release verifier belongs to the existing native pickup coordinator.
+    It must read the authoritative bound release receipt, not accept a caller
+    assertion. Missing rows alone never authorize this transition.
+    """
+    run = store.run(run_id)
+    if run.get("state") != "verifying" or run.get("external_system") != PR_VERIFICATION_SYSTEM:
+        raise legacy.StateError("PR handoff release requires a verifying publication run")
+    envelope = _claim_bound_envelope(store, run_id, run["envelope_sha256"])
+    intent = envelope.get("claim_intent")
+    binding = envelope.get("lease_binding")
+    if not isinstance(intent, dict) or not isinstance(binding, dict):
+        raise legacy.StateError("PR handoff release requires a coordinated claim")
+    _validate_coordinated_claim_intent(intent)
+    if binding.get("resource_db") != str(resource_db.resolve()):
+        raise legacy.StateError("PR handoff release resource store mismatch")
+    with store.connect() as connection:
+        _pr_handoff_publication(connection, run)
+        if _pr_handoff_release_confirmed(connection, run):
+            return {"status": "already-confirmed", "run": run}
+    receipt = verify_native_release(run, envelope)
+    keys = intent["required_resource_keys"]
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("owner_id") != intent["lease_owner_id"]
+        or receipt.get("resource_keys") != keys
+        or receipt.get("claim_intent_sha256") != intent["intent_sha256"]
+        or receipt.get("run_id") != run_id
+        or receipt.get("release_confirmed") is not True
+    ):
+        raise legacy.StateError("PR handoff native release receipt mismatch")
+    digest = legacy.sha256_json(receipt)
+    # The existing resource writer barrier orders the final readback before
+    # the StateStore CAS. No lease row is written or removed by Bureau here.
+    with _runtime_closeout_resource_write_barrier(resource_db, run_id=run_id) as resources:
+        if resources.execute(
+            "SELECT 1 FROM leases WHERE owner_id=? LIMIT 1", (intent["lease_owner_id"],)
+        ).fetchone():
+            raise legacy.StateError("PR handoff original owner still has resource rows")
+        with store.immediate() as connection:
+            row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None or store.public_run(row) != {
+                key: value for key, value in run.items() if key != "reservations"
+            }:
+                raise legacy.StateError("PR handoff release run changed before commit")
+            _pr_handoff_publication(connection, run)
+            if _pr_handoff_release_confirmed(connection, run):
+                return {"status": "already-confirmed", "run": run}
+            connection.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
+            store.event(connection, "run-heartbeat", {
+                "source": "pr-verification-owner-release",
+                "external_id": run["external_id"],
+                "envelope_sha256": run["envelope_sha256"],
+                "release_receipt_sha256": digest,
+            }, run_id)
+    return {"status": "confirmed", "run": store.run(run_id),
+            "release_receipt_sha256": digest}
 
 
 def fail_run(store: StateStore, run_id: str, error: str, state: str = "failed") -> dict[str, Any]:

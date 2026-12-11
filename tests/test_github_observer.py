@@ -4,6 +4,8 @@ import json
 import stat
 from pathlib import Path
 
+import pytest
+
 from bureau.cli import main
 from bureau.github_observer import (
     BINDING_AMBIGUOUS,
@@ -19,6 +21,7 @@ from bureau.github_observer import (
     github_pull_requests,
     observation_is_stale,
     observe_pull_requests,
+    observe_run_pr_publication,
     summarize_checks,
 )
 
@@ -71,6 +74,102 @@ def observe(pull_requests, tmp_path: Path, **kwargs):
         state_db=tmp_path / "missing.sqlite3",
         **kwargs,
     )
+
+
+def _publication_fixture():
+    run = {
+        "run_id": "BUR-RUN-test",
+        "task_id": "TASK-1",
+        "workspace_branch": "bureau/task-1/test",
+        "task_sha256": "1" * 64,
+        "plan_sha256": "2" * 64,
+        "envelope_sha256": "3" * 64,
+    }
+    repo = "heimgewebe/bureau"
+    pr = {
+        "number": 7,
+        "state": "open",
+        "draft": False,
+        "merged": False,
+        "merged_at": None,
+        "merge_commit_sha": "b" * 40,
+        "head": {"ref": run["workspace_branch"], "sha": "a" * 40,
+                 "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo}},
+        "body": "Bureau-Run: BUR-RUN-test\\nBureau-Task: TASK-1",
+    }
+    return run, repo, pr
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_exact_run_pr_publication_is_observation_only(monkeypatch, merged):
+    from bureau import github_observer
+
+    run, repo, pr = _publication_fixture()
+    if merged:
+        pr.update(state="closed", merged=True, merged_at="2026-12-11T00:00:00Z")
+    endpoints = []
+
+    def observe(endpoint, *, diagnostic):
+        endpoints.append(endpoint)
+        return pr
+
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", observe)
+    fact = observe_run_pr_publication(run, repo, 7, "a" * 40)
+    assert endpoints == [f"repos/{repo}/pulls/7"]
+    assert fact["publication_state"] == ("merged" if merged else "open")
+    assert fact["merge_commit_sha"] == ("b" * 40 if merged else None)
+    for key in ("run_id", "task_id", "task_sha256", "plan_sha256", "envelope_sha256"):
+        assert fact[key] == run[key]
+    assert "writer_stopped" in fact["does_not_establish"]
+    assert "lease_release_authority" in fact["does_not_establish"]
+    assert "task_completion" in fact["does_not_establish"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"number": 8},
+        {"draft": True},
+        {"state": "closed"},
+        {"state": "closed", "merged": True, "merged_at": "2026-12-11T00:00:00Z",
+         "merge_commit_sha": None},
+        {"body": "Bureau-Task: TASK-1"},
+        {"body": "Bureau-Run: foreign\\nBureau-Task: TASK-1"},
+        {"body": "Bureau-Run: BUR-RUN-test\\nBureau-Task: foreign"},
+        {"body": "Bureau-Run: BUR-RUN-test\\nBureau-Run: other\\nBureau-Task: TASK-1"},
+        {"head": {"ref": "bureau/task-1/test", "sha": "c" * 40,
+                  "repo": {"full_name": "heimgewebe/bureau"}}},
+        {"head": {"ref": "bureau/task-1/test", "sha": "a" * 40,
+                  "repo": {"full_name": "foreign/bureau"}}},
+        {"head": {"ref": "other", "sha": "a" * 40,
+                  "repo": {"full_name": "heimgewebe/bureau"}}},
+        {"base": {"ref": "other", "repo": {"full_name": "heimgewebe/bureau"}}},
+    ],
+)
+def test_run_pr_publication_rejects_ambiguous_or_wrong_identity(monkeypatch, change):
+    from bureau import github_observer
+    from bureau.v2 import OpenPullRequestObservationError
+
+    run, repo, pr = _publication_fixture()
+    pr.update(change)
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", lambda *a, **k: pr)
+    with pytest.raises(OpenPullRequestObservationError):
+        observe_run_pr_publication(run, repo, 7, "a" * 40)
+
+
+def test_run_pr_publication_rejects_missing_revision_before_network(monkeypatch):
+    from bureau import github_observer
+    from bureau.v2 import OpenPullRequestObservationError
+
+    run, repo, _ = _publication_fixture()
+    del run["envelope_sha256"]
+    monkeypatch.setattr(
+        github_observer, "_workspace_github_api_json",
+        lambda *a, **k: pytest.fail("invalid local binding must not observe GitHub"),
+    )
+    with pytest.raises(OpenPullRequestObservationError):
+        observe_run_pr_publication(run, repo, 7, "a" * 40)
 
 
 def fake_gh(tmp_path: Path, script: str) -> str:

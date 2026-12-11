@@ -123,3 +123,17 @@ def test_proposal_and_review_are_coordination_state_mutations() -> None:
         args = bureau_cli._parse_arguments(argv)
         assert bureau_cli._command_mutates(args) is True
         assert bureau_cli._command_effect_scope(args) == COORDINATION_STATE_MUTATION
+
+
+def test_pr_retirement_handoff_is_coordination_state_mutation() -> None:
+    run = "BUR-RUN-20261211T060000Z-0123456789"
+    ordinary = bureau_cli._parse_arguments(["handoff", run])
+    assert bureau_cli._command_effect_scope(ordinary) == "read_only"
+    for extra in (
+        ["--retire-published-pr", "7", "--expected-head", "a" * 40,
+         "--retirement-sha256", "b" * 64],
+        ["--confirm-pr-release"],
+    ):
+        args = bureau_cli._parse_arguments(["handoff", run, *extra])
+        assert bureau_cli._command_mutates(args)
+        assert bureau_cli._command_effect_scope(args) == COORDINATION_STATE_MUTATION

@@ -55,7 +55,10 @@ from .state_root_artifacts import (
     reviewed_plan_directory_valid,
 )
 
-SCHEMA_VERSION = 6
+# Version 7 is needed only once the new PR verification lifecycle is used.
+# An installation without such runs remains compatible with version 6.
+BASE_SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 PR_VERIFICATION_SYSTEM = "github-pr"
 # A native PR binding means the writer is retired, not that acceptance passed.
 # The separate per-task unique index and resource reservations stay intact.
@@ -4872,6 +4875,9 @@ class StateStore:
             # executescript ends its preceding transaction. Serialize the
             # index replacement and remaining migrations together.
             connection.execute("BEGIN IMMEDIATE")
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current_version > SCHEMA_VERSION:
+                raise RuntimeError(f"unsupported Bureau state schema {current_version}")
             index = connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type='index' "
                 "AND name='one_active_run_per_worker'"
@@ -4911,7 +4917,16 @@ class StateStore:
             self._ensure_projection_baseline(
                 connection, allow_create=current_version < 4
             )
-            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if current_version == SCHEMA_VERSION:
+                _require_pr_verification_state_fence(connection)
+            elif connection.execute(
+                "SELECT 1 FROM runs WHERE external_system=? LIMIT 1",
+                (PR_VERIFICATION_SYSTEM,),
+            ).fetchone():
+                raise RuntimeError("PR verification run exists without its schema fence")
+            connection.execute(
+                f"PRAGMA user_version={max(BASE_SCHEMA_VERSION, current_version)}"
+            )
             connection.commit()
         except Exception:
             connection.rollback()
@@ -10585,6 +10600,16 @@ def _complete_run_after_typed_evaluation(
                     now,
                 ),
             )
+            if run.get("external_system") == PR_VERIFICATION_SYSTEM:
+                # The exact merge fact and typed receipt are part of the same
+                # transaction. The native trigger excludes an old closer.
+                connection.execute(
+                    "UPDATE runs SET external_state='succeeded',external_observed_at=? "
+                    "WHERE run_id=?", (now, run_id),
+                )
+                store._insert_event(connection, "external-succeeded", {
+                    "state": "succeeded", "publication": pr_publication,
+                }, run_id)
             if historical_orphaned_repository_rebind:
                 historical_update = connection.execute(
                     "UPDATE runs SET state='succeeded',error=NULL,updated_at=? "
@@ -10619,14 +10644,6 @@ def _complete_run_after_typed_evaluation(
                     (now, run_id, *active_states),
                 )
                 connection.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
-            if run.get("external_system") == PR_VERIFICATION_SYSTEM:
-                connection.execute(
-                    "UPDATE runs SET external_state='succeeded',external_observed_at=? "
-                    "WHERE run_id=?", (now, run_id),
-                )
-                store.event(connection, "external-succeeded", {
-                    "state": "succeeded", "publication": pr_publication,
-                }, run_id)
             store.event(connection, "run-completed", {"receipt_sha256": receipt_sha}, run_id)
             readback = connection.execute(
                 "SELECT state FROM runs WHERE run_id=?", (run_id,)
@@ -10785,6 +10802,69 @@ def complete_run(
 
 # This binding is reserved for the native publication handoff, not generic
 # external dispatch. The existing verifying state remains non-terminal.
+def _pr_verification_state_fence_sql() -> str:
+    # Version 7 prevents a legacy process from opening this StateStore after
+    # the first handoff. This invariant also protects a previously opened
+    # connection from the old generic successful-close or writer-rebind path.
+    return """
+        CREATE TRIGGER bureau_pr_verification_state_fence_v1
+        BEFORE UPDATE ON runs
+        WHEN OLD.state='verifying' AND OLD.external_system='github-pr'
+        BEGIN
+            SELECT CASE WHEN NEW.external_system IS NOT OLD.external_system
+                OR NEW.external_id IS NOT OLD.external_id
+                OR NEW.worker_id IS NOT OLD.worker_id
+                OR NEW.task_id IS NOT OLD.task_id
+                OR NEW.task_sha256 IS NOT OLD.task_sha256
+                OR NEW.plan_sha256 IS NOT OLD.plan_sha256
+                OR NEW.envelope_sha256 IS NOT OLD.envelope_sha256
+                OR NEW.heartbeat_at IS NOT OLD.heartbeat_at
+                OR NEW.state IN ('assigned','running')
+                THEN RAISE(ABORT, 'retired PR writer cannot resume') END;
+            SELECT CASE WHEN NEW.state IN ('succeeded','failed','cancelled','orphaned')
+                AND NOT EXISTS (
+                    SELECT 1 FROM events
+                    WHERE run_id=OLD.run_id AND event_type='run-heartbeat'
+                    AND json_extract(payload_json,'$.source')='pr-verification-owner-release'
+                    AND json_extract(payload_json,'$.external_id')=OLD.external_id
+                    AND json_extract(payload_json,'$.envelope_sha256')=OLD.envelope_sha256
+                ) THEN RAISE(ABORT, 'PR owner release is not confirmed') END;
+            SELECT CASE WHEN NEW.state='succeeded' AND NOT EXISTS (
+                SELECT 1 FROM events
+                WHERE run_id=OLD.run_id AND event_type='external-succeeded'
+                AND json_extract(payload_json,'$.publication.kind')=
+                    'bureau.run_pr_publication_observation'
+                AND json_extract(payload_json,'$.publication.publication_state')='merged'
+                AND json_extract(payload_json,'$.publication.run_id')=OLD.run_id
+                AND json_extract(payload_json,'$.publication.task_sha256')=OLD.task_sha256
+                AND json_extract(payload_json,'$.publication.plan_sha256')=OLD.plan_sha256
+                AND json_extract(payload_json,'$.publication.envelope_sha256')=OLD.envelope_sha256
+                AND ('github-pr:' || json_extract(payload_json,'$.publication.repository')
+                    || '#' || json_extract(payload_json,'$.publication.pull_request')
+                    || '@' || json_extract(payload_json,'$.publication.head_sha'))=OLD.external_id
+                AND length(json_extract(payload_json,'$.publication.merge_commit_sha'))=40
+            ) THEN RAISE(ABORT, 'exact PR merge observation required') END;
+        END
+    """
+
+
+def _require_pr_verification_state_fence(
+    connection: sqlite3.Connection, *, install: bool = False,
+) -> None:
+    name = "bureau_pr_verification_state_fence_v1"
+    expected = _pr_verification_state_fence_sql()
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+    ).fetchone()
+    if row is None and install:
+        connection.execute(expected)
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+        ).fetchone()
+    if row is None or " ".join(row["sql"].split()) != " ".join(expected.split()):
+        raise legacy.StateError("PR verification StateStore fence missing or drifted")
+
+
 def _observe_bound_run_pr(run: dict[str, Any]) -> dict[str, Any]:
     """Resolve the immutable external binding through the existing PR observer."""
     from .github_observer import observe_run_pr_publication
@@ -10993,6 +11073,8 @@ def _record_pr_verification_handoff(
         lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
         if lease.get("status") != "active-bound":
             raise legacy.StateError("PR handoff requires the original live owner binding")
+        _require_pr_verification_state_fence(connection, install=True)
+        connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         now = legacy.utc_now()
         connection.execute(
             "UPDATE runs SET state='verifying',external_system=?,external_id=?,"

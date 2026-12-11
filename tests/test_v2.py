@@ -7379,11 +7379,30 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
         registry_factory, tmp_path, monkeypatch
     )
     run_id = run["run_id"]
+    assert store.integrity()["schema_version"] == 6
     bureau_v2._record_pr_verification_handoff(
         registry, store, run_id, 7, head,
         verify_writer_retired=lambda *_: None, resource_db=database,
     )
 
+    assert store.integrity()["schema_version"] == 7
+    # The existing schema-6 admission rejects a new verification lifecycle.
+    with monkeypatch.context() as legacy_runtime:
+        legacy_runtime.setattr(bureau_v2, "SCHEMA_VERSION", 6)
+        with pytest.raises(RuntimeError, match="unsupported Bureau state schema 7"):
+            StateStore(store.path)
+    # Even a connection which was already open before the migration cannot
+    # rebind the retired writer or discard its pending release.
+    with store.immediate() as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="retired PR writer cannot resume"):
+            connection.execute(
+                "UPDATE runs SET state='running' WHERE run_id=?", (run_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="PR owner release is not confirmed"):
+            connection.execute(
+                "UPDATE runs SET state='failed' WHERE run_id=?", (run_id,),
+            )
+    assert StateStore(store.path).integrity()["schema_version"] == 7
     assert run_id in dispatcher.reconcile()["refreshed"]
     assert store.run(run_id)["state"] == "verifying"
     scope = f"test:{run['task_id']}:proof"
@@ -7436,6 +7455,11 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
     )["status"] == "confirmed"
     assert close()["reason"] == "pr-verification-merge-pending"
     assert store.receipt(run_id) is None
+    with store.immediate() as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="exact PR merge observation required"):
+            connection.execute(
+                "UPDATE runs SET state='succeeded' WHERE run_id=?", (run_id,),
+            )
     with pytest.raises(bureau_v2.RunStateConflict, match="exact primary merged"):
         complete_run(registry, store, run_id, evidence)
 

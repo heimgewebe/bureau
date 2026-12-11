@@ -25,11 +25,16 @@ from bureau.acceptance import (
 )
 from bureau.v2 import (
     ORPHANED_STALE_WORKER_ERROR,
+    PR_VERIFICATION_SYSTEM,
     TERMINAL_STATES,
+    OpenPullRequestObservationError,
     RunStateConflict,
     StateStore,
     _complete_run_after_typed_evaluation,
     _load_validated_stored_receipt,
+    _observe_bound_run_pr,
+    pr_handoff_release_confirmed,
+    reconcile_pr_handoff_release,
 )
 
 ACTIVE_CLOSEOUT_STATES = {"assigned", "running", "verifying"}
@@ -205,7 +210,7 @@ def evaluate_run(
         now=now,
         authenticated_criterion_ids=authenticated_criterion_ids,
     )
-    return {
+    result = {
         "schema_version": 1,
         "kind": "bureau.closeout_observation",
         "run_id": run_id,
@@ -214,6 +219,25 @@ def evaluate_run(
         "mutated": False,
         "evaluation": evaluation,
     }
+    # Reuse the primary publication observer only when acceptance would
+    # otherwise allow completion. A passing functional criterion is not a
+    # substitute for observing the exact published PR's real merge.
+    if result["state"] == "ready_to_terminalize" and (
+        run.get("external_system") == PR_VERIFICATION_SYSTEM
+    ):
+        try:
+            if not pr_handoff_release_confirmed(store, run):
+                result.update(state="open", reason="pr-verification-owner-release-pending")
+                return result
+            publication = _observe_bound_run_pr(run)
+        except (legacy.StateError, OpenPullRequestObservationError) as exc:
+            result.update(state="open", reason="pr-verification-observation-unavailable",
+                          detail=str(exc))
+        else:
+            result["pr_publication"] = publication
+            if publication["publication_state"] != "merged":
+                result.update(state="open", reason="pr-verification-merge-pending")
+    return result
 
 
 def reconcile_run(
@@ -234,7 +258,7 @@ def reconcile_run(
         now=now,
         authenticated_criterion_ids=authenticated_criterion_ids,
     )
-    if observed["state"] == "already_terminal":
+    if observed["state"] != "ready_to_terminalize":
         return observed
     evaluation = observed.get("evaluation")
     if not isinstance(evaluation, dict) or evaluation.get("automatic_terminalization") is not True:
@@ -254,7 +278,13 @@ def reconcile_run(
             completion_evidence[str(criterion_id)] = copied
         else:
             completion_evidence[str(criterion_id)] = item
-    completed = completion(registry, store, run_id, completion_evidence)
+    if "pr_publication" in observed:
+        completed = completion(
+            registry, store, run_id, completion_evidence,
+            pr_publication=observed["pr_publication"],
+        )
+    else:
+        completed = completion(registry, store, run_id, completion_evidence)
     return {
         **observed,
         "state": "terminalized",
@@ -2218,6 +2248,8 @@ def reconcile_state_evidence(
 
     def provider(run: dict[str, Any], envelope: dict[str, Any]) -> Mapping[str, Any]:
         runtime_cache.clear()
+        if run.get("external_system") == PR_VERIFICATION_SYSTEM:
+            reconcile_pr_handoff_release(store, str(run["run_id"]))
         evidence = load_state_evidence_bundle(store, run, envelope)
         return _add_runtime_containment_evidence(run, envelope, evidence, read_runtime)
 

@@ -4919,10 +4919,7 @@ class StateStore:
             )
             if current_version == SCHEMA_VERSION:
                 _require_pr_verification_state_fence(connection)
-            elif connection.execute(
-                "SELECT 1 FROM runs WHERE external_system=? LIMIT 1",
-                (PR_VERIFICATION_SYSTEM,),
-            ).fetchone():
+            elif _unfenced_pr_verification_exists(connection):
                 raise RuntimeError("PR verification run exists without its schema fence")
             connection.execute(
                 f"PRAGMA user_version={max(BASE_SCHEMA_VERSION, current_version)}"
@@ -10864,6 +10861,42 @@ def _require_pr_verification_state_fence(
         ).fetchone()
     if row is None or " ".join(row["sql"].split()) != " ".join(expected.split()):
         raise legacy.StateError("PR verification StateStore fence missing or drifted")
+
+
+def _unfenced_pr_verification_exists(connection: sqlite3.Connection) -> bool:
+    """Distinguish terminal legacy PR bindings from native writer retirement."""
+    for run in connection.execute(
+        "SELECT run_id,state,external_id FROM runs WHERE external_system=?",
+        (PR_VERIFICATION_SYSTEM,),
+    ):
+        external_id = run["external_id"]
+        # Native handoffs reserve the prefixed identity. Active or ambiguous
+        # legacy bindings must not enter the new worker-slot semantics unfenced.
+        if (
+            run["state"] not in TERMINAL_STATES
+            or not isinstance(external_id, str)
+            or not external_id.strip()
+            or external_id.startswith("github-pr:")
+        ):
+            return True
+        bindings = connection.execute(
+            "SELECT payload_json FROM events WHERE run_id=? AND event_type='external-bound'",
+            (run["run_id"],),
+        ).fetchall()
+        if len(bindings) != 1:
+            return True
+        try:
+            binding = json.loads(bindings[0]["payload_json"])
+        except (TypeError, ValueError):
+            return True
+        if (
+            not isinstance(binding, dict)
+            or binding.get("system") != PR_VERIFICATION_SYSTEM
+            or binding.get("external_id") != external_id
+            or any(key in binding for key in ("writer_retired", "publication", "retirement_sha256"))
+        ):
+            return True
+    return False
 
 
 def _observe_bound_run_pr(run: dict[str, Any]) -> dict[str, Any]:

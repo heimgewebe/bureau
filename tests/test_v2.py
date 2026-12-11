@@ -7226,7 +7226,9 @@ def test_schema6_pr_binding_compatibility(tmp_path, state, external_id, journal,
     before = snapshot()
     assert before[0] == 6 and before[3] is None
     if blocked:
-        with pytest.raises(RuntimeError, match="PR verification run exists without its schema fence"):
+        with pytest.raises(
+            RuntimeError, match="PR verification run exists without its schema fence"
+        ):
             StateStore(store.path)
     else:
         StateStore(store.path)

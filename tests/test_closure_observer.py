@@ -1414,8 +1414,17 @@ def test_pr1907_real_production_reconcile_requires_four_manual_attestations(
             reviewer="pr1907-independent-reviewer",
         )
 
+    decoded = []
+    original = closure_observer._manual_authentication_record
+
+    def counted(row):
+        decoded.append(row["event_id"])
+        return original(row)
+
+    monkeypatch.setattr(closure_observer, "_manual_authentication_record", counted)
     completed = reconcile_state_evidence(registry, store, now=NOW, github=github)
 
+    assert len(decoded) == len(set(decoded)) == 4
     assert completed["terminalized_count"] == 1
     assert completed["observations"][0]["state"] == "terminalized"
     assert completed["observations"][0]["evaluation"]["state"] == PASSED
@@ -2861,3 +2870,120 @@ def test_exact_runtime_git_ancestry_and_origin(tmp_path):
     git("remote", "set-url", "origin", "https://example.invalid/github.com/heimgewebe/grabowski.git")
     with pytest.raises(ValueError, match="repository origin unavailable"):
         closure_observer._git_runtime_contains(tmp_path, required, observed)
+
+
+def _run_pr_criteria():
+    config = {"binding": "run_pr", "repository": "heimgewebe/test", "base_ref": "main"}
+    return [
+        {**github_merge_criterion(), "verifier_config": config},
+        {
+            **github_merge_criterion(),
+            "id": "ci",
+            "verifier": "required_ci_green",
+            "verifier_config": {**config, "required_checks": ["validate"]},
+        },
+    ]
+
+
+def test_run_pr_intake_is_exact_and_direct_closeout_cannot_bind(registry_factory):
+    from bureau.acceptance import AcceptanceContractError, validate_acceptance_contract
+
+    root = registry_factory(1)
+    path = root / "registry/tasks/BUR-TEST-001-T001.json"
+    task = json.loads(path.read_text())
+    task["execution"]["working_repository"] = "/tmp/test"
+    task["acceptance"] = _run_pr_criteria()
+    path.write_text(json.dumps(task))
+    Registry.load(root)
+    validate_acceptance_contract(task)
+    with pytest.raises(StateError, match="released native PR"):
+        closure_observer.observe_prs(task["acceptance"], NOW)
+    with pytest.raises(AcceptanceContractError):
+        validate_acceptance_contract({**task, "execution": {}})
+    for change in (
+        {"pull_request": 7},
+        {"head_sha": "c" * 40},
+        {"binding": "latest"},
+        {"base_ref": "other"},
+        {"repository": "else/where"},
+        {"required_checks": []},
+        {"required_checks": ["ci", "ci"]},
+    ):
+        altered = copy.deepcopy(task)
+        altered["acceptance"][1]["verifier_config"].update(change)
+        with pytest.raises(AcceptanceContractError):
+            validate_acceptance_contract(altered)
+
+
+def test_run_pr_retains_manual_gate_and_rechecks_merge_and_ci(tmp_path, monkeypatch):
+    criteria = [*_run_pr_criteria(), manual_criterion()]
+    store = FakeStore(tmp_path, state="verifying", criteria=criteria)
+    store._envelope["task"]["execution"] = {"working_repository": "/tmp/test"}
+    store._run["envelope_sha256"] = legacy.sha256_json(store._envelope)
+    store._path.write_text(json.dumps(store._envelope))
+    manual = manual_evidence()
+    args = {"now": NOW, "authenticated_criterion_ids": {"manual"}}
+
+    def check():
+        return evaluate_run(store, "RUN-1", manual, **args)
+
+    assert check()["reason"] == "native-pr-handoff-required"
+    store._run.update(
+        external_system="github-pr",
+        workspace_branch="work",
+        external_id="github-pr:heimgewebe/test#7@" + "c" * 40,
+    )
+    released = False
+    monkeypatch.setattr(closure_observer, "pr_handoff_release_confirmed", lambda *_: released)
+    assert check()["reason"] == "pr-verification-owner-release-pending"
+    released = True
+    assert evaluate_run(store, "RUN-1", {}, **args)["reason"] == "other-acceptance-evidence-pending"
+    supplied = evaluate_run(store, "RUN-1", {**manual, "merge": {}}, **args)
+    assert supplied["reason"] == "run-pr-caller-evidence-forbidden"
+    publication = {
+        **store._run,
+        "kind": "bureau.run_pr_publication_observation",
+        "publication_state": "merged",
+        "merged_at": NOW,
+        "merge_commit_sha": "d" * 40,
+        "head_ref": "work",
+        "head_sha": "c" * 40,
+        "base_ref": "main",
+        "repository": "heimgewebe/test",
+        "pull_request": 7,
+    }
+    monkeypatch.setattr(closure_observer, "_observe_bound_run_pr", lambda _: publication)
+    calls = []
+    detail = {**merged_pr_detail(), "url": "https://github.com/heimgewebe/test/pull/7"}
+    monkeypatch.setattr(
+        closure_observer.runtime_refresh, "gh_json", lambda argv: calls.append(argv) or detail
+    )
+    assert check()["state"] == "open"
+    detail["statusCheckRollup"] = [{"name": "validate", "conclusion": "SUCCESS"}]
+    for key, value in (
+        ("headRefOid", "e" * 40),
+        ("baseRefName", "other"),
+        ("mergeCommit", {"oid": "f" * 40}),
+        ("url", "https://github.com/other/r/pull/7"),
+        ("statusCheckRollup", [{"name": "validate", "conclusion": "FAILURE"}]),
+    ):
+        original = detail[key]
+        detail[key] = value
+        assert check()["state"] == "open"
+        detail[key] = original
+
+    written = {}
+
+    def capture(registry, store, run_id, evidence, *, pr_publication):
+        assert pr_publication == publication
+        written.update(evidence)
+        return {}
+
+    calls.clear()
+    result = reconcile_run(None, store, "RUN-1", manual, completion=capture, **args)
+    assert result["state"] == "terminalized"
+    assert len(calls) == 1
+    assert written["merge"]["revision"]["merge_commit_sha"] == "d" * 40
+    assert written["ci"]["_source_authentication"]["source_reference"] == publication["external_id"]
+    assert written["manual"] == manual["manual"]
+    assert store._envelope["task"]["acceptance"] == [*_run_pr_criteria(), manual_criterion()]

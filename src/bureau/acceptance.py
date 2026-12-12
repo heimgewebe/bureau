@@ -181,7 +181,13 @@ def _criterion_verifier_config(
     if not isinstance(raw, Mapping):
         return None
     contract = VERIFIER_CONTRACTS.get(verifier)
-    if contract is None or set(raw) != set(contract["config_fields"]):
+    if contract is None:
+        return None
+    run_pr = verifier in {"code_merged", "required_ci_green"} and raw.get("binding") == "run_pr"
+    fields = set(contract["config_fields"])
+    if run_pr:
+        fields = (fields - {"pull_request", "head_sha"}) | {"binding"}
+    if set(raw) != fields:
         return None
 
     def nonempty(field: str) -> str | None:
@@ -194,53 +200,30 @@ def _criterion_verifier_config(
             return None
         return value
 
-    if verifier == "code_merged":
-        repo = repository()
-        pull_request = raw.get("pull_request")
-        head_sha = raw.get("head_sha")
-        base_ref = nonempty("base_ref")
-        if (
-            repo is None
-            or not isinstance(pull_request, int)
-            or isinstance(pull_request, bool)
-            or pull_request < 1
-            or not _sha(head_sha)
-            or base_ref is None
+    if verifier in {"code_merged", "required_ci_green"}:
+        if repository() is None or not nonempty("base_ref"):
+            return None
+        if run_pr:
+            if raw["base_ref"] != "main":  # Native PR handoff's protected base.
+                return None
+        elif (
+            type(raw["pull_request"]) is not int
+            or raw["pull_request"] < 1
+            or not _sha(raw["head_sha"])
         ):
             return None
-        return {
-            "repository": repo,
-            "pull_request": pull_request,
-            "head_sha": head_sha,
-            "base_ref": base_ref,
-        }
-
-    if verifier == "required_ci_green":
-        repo = repository()
-        pull_request = raw.get("pull_request")
-        head_sha = raw.get("head_sha")
-        base_ref = nonempty("base_ref")
-        required_checks = raw.get("required_checks")
-        if (
-            repo is None
-            or not isinstance(pull_request, int)
-            or isinstance(pull_request, bool)
-            or pull_request < 1
-            or not _sha(head_sha)
-            or base_ref is None
-            or not isinstance(required_checks, list)
-            or not required_checks
-            or any(not isinstance(name, str) or not name.strip() for name in required_checks)
-            or len(set(required_checks)) != len(required_checks)
-        ):
-            return None
-        return {
-            "repository": repo,
-            "pull_request": pull_request,
-            "head_sha": head_sha,
-            "base_ref": base_ref,
-            "required_checks": list(required_checks),
-        }
+        config = dict(raw)
+        if verifier == "required_ci_green":
+            checks = raw.get("required_checks")
+            if (
+                not isinstance(checks, list)
+                or not checks
+                or any(not isinstance(name, str) or not name.strip() for name in checks)
+                or len(set(checks)) != len(checks)
+            ):
+                return None
+            config["required_checks"] = list(checks)
+        return config
 
     if verifier == "deployment_complete":
         value = nonempty("deployment_revision")
@@ -299,6 +282,9 @@ def criterion_contract(criterion: Mapping[str, Any]) -> dict[str, Any] | None:
         "evidence_type": "object",
         "verifier_config": verifier_config,
         **contract,
+        "config_fields": tuple(sorted(verifier_config))
+        if verifier_config.get("binding") == "run_pr"
+        else contract["config_fields"],
     }
 
 
@@ -372,6 +358,7 @@ def validate_acceptance_contract(task: Mapping[str, Any]) -> None:
         )
         raise AcceptanceContractError(diagnostics)
 
+    run_repository = None
     seen_ids: dict[str, int] = {}
     for index, raw_criterion in enumerate(criteria):
         criterion_path = f"$.acceptance[{index}]"
@@ -556,6 +543,26 @@ def validate_acceptance_contract(task: Mapping[str, Any]) -> None:
                 )
             )
             criterion_has_error = True
+
+        if not criterion_has_error and verifier_config.get("binding") == "run_pr":
+            execution = task.get("execution")
+            repo = verifier_config["repository"]
+            if (
+                not isinstance(execution, Mapping)
+                or not execution.get("working_repository")
+                or (run_repository is not None and run_repository != repo)
+            ):
+                diagnostics.append(
+                    _acceptance_diagnostic(
+                        task_id=task_id,
+                        criterion_id=criterion_id,
+                        path=f"{criterion_path}.verifier_config",
+                        code="verifier-config-mismatch",
+                        message="run_pr requires a working repository and one publication target",
+                        invalid_fields=("verifier_config.repository",),
+                    )
+                )
+            run_repository = repo
 
         if not criterion_has_error and criterion_contract(raw_criterion) is None:
             diagnostics.append(
@@ -782,6 +789,8 @@ def _revision_valid(
     config = contract.get("verifier_config")
     if not isinstance(config, Mapping):
         return False, "verifier-config-invalid"
+    if config.get("binding") == "run_pr":
+        return False, "native-pr-handoff-required"
     target_bindings: dict[str, tuple[tuple[str, str], ...]] = {
         "code_merged": (("head_sha", "head_sha"), ("base_ref", "base_ref")),
         "required_ci_green": (("head_sha", "head_sha"), ("base_ref", "base_ref")),

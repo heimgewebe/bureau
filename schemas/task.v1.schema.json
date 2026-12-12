@@ -559,6 +559,9 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "binding": {
+                "const": "run_pr"
+              },
               "deployment_revision": {
                 "minLength": 1,
                 "type": "string"

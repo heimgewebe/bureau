@@ -107,10 +107,12 @@ def _json_value_with_identity(value: Any) -> Any:
 
 def emit(value: Any, as_json: bool) -> None:
     if as_json:
+        brief = isinstance(value, dict) and value.get("projection") == "brief"
         print(
             json.dumps(
                 _json_value_with_identity(value),
-                indent=2,
+                indent=None if brief else 2,
+                separators=(",", ":") if brief else None,
                 ensure_ascii=False,
                 sort_keys=True,
             )
@@ -1010,12 +1012,14 @@ def _brief_work(result: dict[str, Any], store: StateStore, limit: int) -> dict[s
         keys = ",".join("?" for _ in cards)
         with store.connect() as connection:
             rows = connection.execute(
-                f"SELECT task_id, run_id, state FROM runs WHERE task_id IN ({keys}) "
+                "SELECT task_id, run_id, state, external_system, substr(error, 1, 19), "
+                "count(*) OVER (PARTITION BY task_id, task_sha256, plan_sha256) "
+                f"FROM runs WHERE task_id IN ({keys}) "
                 "ORDER BY created_at DESC, run_id DESC",
                 tuple(cards),
             )
-            for task_id, run_id, state in rows:
-                history.setdefault(task_id, (run_id, state))
+            for task_id, *row in rows:
+                history.setdefault(task_id, row)
     queues: dict[str, list] = {
         k: []
         for k in (
@@ -1023,28 +1027,46 @@ def _brief_work(result: dict[str, Any], store: StateStore, limit: int) -> dict[s
             "continue",
             "check_existing",
             "check_new",
+            "check_handoff",
             "decide",
             "wait",
         )
     }
     for task_id, card in cards.items():
-        run_id, state = history.get(task_id, (None, None))
+        run_id, state, external, marker, attempts = history.get(task_id, (None,) * 5)
         entry = {"task_id": task_id, "title": card["title"]}
         if run_id:
             entry.update(last_run=run_id, last_state=state)
+            if attempts > 1:
+                entry["last_revision_runs"] = attempts
         if state in ACTIVE_STATES:
             action = "verify" if state == "verifying" else "continue"
-            entry["next"] = "inspect bound run; do not claim"
+            entry["next"] = (
+                "check bound PR release, merge and unmet criteria"
+                if external == "github-pr"
+                else "inspect bound run without claiming"
+            )
+        elif card.get("blocking_child_task_ids"):
+            action = "wait"
+            entry["reason"] = "blocking child"
+            entry["child"] = card["blocking_child_task_ids"][0]
         elif card.get("advisory_only") or card["eligible"]:
             if card["effective_state"] == "planned":
-                action = "decide"
+                action, entry["next"] = "decide", "review plan"
+            elif state == "orphaned":
+                action, entry["next"] = "decide", "check original owner and recovery before pickup"
+            elif state == "failed" and marker == "PR_HANDOFF_PENDING:":
+                # A historical marker routes inspection. It cannot prove a current wait.
+                action = "check_handoff"
+                entry["next"] = "check existing publication and outstanding observations"
+            elif state == "failed" and (marker or "").startswith("PARTIAL:"):
+                action = "check_existing"
+                entry["next"] = "inspect partial work and remaining criteria before pickup"
             else:
                 action = "check_existing" if run_id else "check_new"
-            entry["next"] = (
-                "review plan"
-                if action == "decide"
-                else ("check prior evidence and live scope" if run_id else "check live scope")
-            )
+                entry["next"] = (
+                    "check prior evidence and live scope" if run_id else "check live scope"
+                )
             if card.get("missing_capabilities"):
                 entry["missing"] = card["missing_capabilities"]
         else:

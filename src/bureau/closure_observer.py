@@ -19,6 +19,7 @@ from bureau.acceptance import (
     EVIDENCE_KIND,
     PASSED,
     AcceptanceContractError,
+    _now,
     criterion_contract,
     evaluate_acceptance,
     validate_acceptance_contract,
@@ -32,6 +33,7 @@ from bureau.v2 import (
     StateStore,
     _complete_run_after_typed_evaluation,
     _load_validated_stored_receipt,
+    _merged_pr_publication_matches,
     _observe_bound_run_pr,
     pr_handoff_release_confirmed,
     reconcile_pr_handoff_release,
@@ -150,6 +152,22 @@ def _invalid_acceptance_observation(
     }
 
 
+def _bind_run_pr(criteria, publication):
+    """Resolve a copy only from the released run's exact primary publication."""
+    bound = []
+    for criterion in criteria:
+        config = criterion["verifier_config"]
+        if (
+            config["repository"] != publication["repository"]
+            or config["base_ref"] != publication["base_ref"]
+        ):
+            raise legacy.StateError("run PR differs from frozen repository or base")
+        target = {key: value for key, value in config.items() if key != "binding"}
+        target.update(pull_request=publication["pull_request"], head_sha=publication["head_sha"])
+        bound.append({**criterion, "verifier_config": target})
+    return bound
+
+
 def evaluate_run(
     store: StateStore,
     run_id: str,
@@ -200,6 +218,49 @@ def evaluate_run(
     criteria = task.get("acceptance")
     if not isinstance(criteria, list):
         criteria = []
+    late = [c for c in criteria if c["verifier_config"].get("binding") == "run_pr"]
+    publication = None
+    generated = {}
+    if late:
+        pending = {
+            "schema_version": 1, "kind": "bureau.closeout_observation",
+            "run_id": run_id, "task_id": run["task_id"], "state": "open", "mutated": False,
+        }
+        if any(c["id"] in evidence for c in late):
+            return {**pending, "reason": "run-pr-caller-evidence-forbidden"}
+        if run.get("state") != "verifying" or run.get("external_system") != PR_VERIFICATION_SYSTEM:
+            return {**pending, "reason": "native-pr-handoff-required"}
+        # No recurring GitHub reads while unrelated evidence is outstanding.
+        other = {c["id"] for c in criteria if c not in late}
+        if other - set(authenticated_criterion_ids or ()) or other - set(evidence):
+            return {**pending, "reason": "other-acceptance-evidence-pending"}
+        try:
+            if not pr_handoff_release_confirmed(store, run):
+                return {**pending, "reason": "pr-verification-owner-release-pending"}
+            publication = _observe_bound_run_pr(run)
+            if not _merged_pr_publication_matches(run, publication):
+                return {**pending, "reason": "pr-verification-merge-pending"}
+            bound = _bind_run_pr(late, publication)
+            observations = observe_prs(bound, _now(now).isoformat().replace("+00:00", "Z"))
+            detail, _ = observations[publication["repository"], publication["pull_request"]]
+            merge = detail.get("mergeCommit")
+            if (
+                detail.get("state") != "MERGED" or not detail.get("mergedAt")
+                or not isinstance(merge, Mapping)
+                or merge.get("oid") != publication["merge_commit_sha"]
+            ):
+                return {**pending, "reason": "pr-verification-merge-drift"}
+            generated, bindings = github_acceptance(
+                bound, observations, run["task_sha256"], run["plan_sha256"]
+            )
+        except (legacy.StateError, OpenPullRequestObservationError) as exc:
+            return {
+                **pending, "reason": "pr-verification-observation-unavailable", "detail": str(exc)
+            }
+        resolved = {c["id"]: c for c in bound}
+        criteria = [resolved.get(c["id"], c) for c in criteria]
+        evidence = {**evidence, **generated}
+        authenticated_criterion_ids = set(authenticated_criterion_ids or ()) | set(bindings)
     evaluation = evaluate_acceptance(
         criteria,
         evidence,
@@ -219,6 +280,14 @@ def evaluate_run(
         "mutated": False,
         "evaluation": evaluation,
     }
+    if publication is not None:
+        if result["state"] == "ready_to_terminalize":
+            result["pr_publication"] = publication
+            result["run_pr_evidence"] = {
+                key: {**item, "_source_authentication": bindings[key]}
+                for key, item in generated.items()
+            }
+        return result
     # Reuse the primary publication observer only when acceptance would
     # otherwise allow completion. A passing functional criterion is not a
     # substitute for observing the exact published PR's real merge.
@@ -278,6 +347,7 @@ def reconcile_run(
             completion_evidence[str(criterion_id)] = copied
         else:
             completion_evidence[str(criterion_id)] = item
+    completion_evidence.update(observed.pop("run_pr_evidence", {}))
     if "pr_publication" in observed:
         completed = completion(
             registry, store, run_id, completion_evidence,
@@ -1723,6 +1793,98 @@ def record_manual_acceptance_authentication(
     }
 
 
+def observe_prs(criteria: list[dict[str, Any]], observed_at: str) -> dict:
+    """One read per frozen GitHub target, before taking the SQLite writer lock."""
+    observations = {}
+    for criterion in criteria:
+        contract = criterion_contract(criterion) if isinstance(criterion, Mapping) else None
+        if not contract or contract["verifier"] not in {"code_merged", "required_ci_green"}:
+            continue
+        config = contract["verifier_config"]
+        if config.get("binding") == "run_pr":
+            raise legacy.StateError("run_pr requires a released native PR handoff")
+        target = (config["repository"], config["pull_request"])
+        if target in observations:
+            continue
+        try:
+            detail = runtime_refresh._runtime_refresh_pr_detail(runtime_refresh.gh_json, *target)
+        except runtime_refresh.RuntimeRefreshError as exc:
+            raise legacy.StateError(f"GitHub observation unavailable: {exc.code}") from exc
+        url = f"https://github.com/{target[0]}/pull/{target[1]}"
+        if (
+            not isinstance(detail, Mapping)
+            or detail.get("number") != target[1]
+            or str(detail.get("url")).casefold() != url.casefold()
+        ):
+            raise legacy.StateError("GitHub PR observation missing or mismatched")
+        observations[target] = (detail, observed_at)
+    return observations
+
+
+def github_acceptance(criteria, observations, task_sha256, plan_hash):
+    """Derive technical evidence only from the native observer, never from bundle prose."""
+    items, bindings = {}, {}
+    for criterion in criteria:
+        key = criterion["id"]
+        contract = criterion_contract(criterion)
+        if contract is None or contract["verifier"] not in {"code_merged", "required_ci_green"}:
+            raise legacy.StateError(f"unsupported GitHub verifier for {key}")
+        config = contract["verifier_config"]
+        if config.get("binding") == "run_pr":
+            raise legacy.StateError("run_pr requires a released native PR handoff")
+        repo, number = config["repository"], config["pull_request"]
+        observation = observations.get((repo, number))
+        if observation is None:
+            raise legacy.StateError("GitHub target changed before validation")
+        detail, observed_at = observation
+        identity = {"head_sha": config["head_sha"], "base_ref": config["base_ref"]}
+        revision = {"task_sha256": task_sha256, "plan_sha256": plan_hash, **identity}
+        verifier = contract["verifier"]
+        if verifier == "code_merged":
+            commit = detail.get("mergeCommit")
+            revision["merge_commit_sha"] = (
+                commit.get("oid") if isinstance(commit, Mapping) else None
+            )
+            facts = {
+                **identity,
+                "merge_commit_sha": revision["merge_commit_sha"],
+                "merged": detail.get("state") == "MERGED" and bool(detail.get("mergedAt")),
+            }
+        else:
+            required = config["required_checks"]
+            summary = runtime_refresh.summarize_required_checks(
+                detail.get("statusCheckRollup"), required
+            )
+            facts = {
+                **identity,
+                "complete": True,
+                "required_checks": required,
+                "checks": [{"name": name, "state": summary[name]["state"]} for name in required],
+            }
+        ref = _github_source_reference(repo, number, identity["head_sha"])
+        item = {
+            "schema_version": 1,
+            "kind": "bureau.acceptance_evidence",
+            "criterion_id": key,
+            "evidence_type": verifier,
+            "observed_at": observed_at,
+            "source": {"authority": "github", "reference": ref},
+            "revision": revision,
+            "facts": facts,
+        }
+        if not _github_evidence_matches_live(criterion, item, detail):
+            raise legacy.StateError(f"GitHub live binding mismatch for {key}")
+        items[key] = item
+        bindings[key] = {
+            "authority": "github",
+            "observer": "runtime_refresh.gh_json",
+            "source_reference": ref,
+            "criterion_id": key,
+            "live_observation_sha256": legacy.sha256_json(facts),
+        }
+    return items, bindings
+
+
 def _github_source_reference(repository: str, pull_request: int, head_sha: str) -> str:
     return f"github-pr:{repository}#{pull_request}@{head_sha}"
 
@@ -2018,6 +2180,7 @@ def authenticate_state_evidence(
     if not isinstance(criteria, list):
         return {}
     authenticated: dict[str, dict[str, Any]] = {}
+    manual_records: list[dict[str, Any]] | None = None
     cache: dict[tuple[str, int], Mapping[str, Any] | None] = {}
     for criterion in criteria:
         if not isinstance(criterion, Mapping):
@@ -2046,8 +2209,7 @@ def authenticate_state_evidence(
                 "evidence_sha256": evidence_sha256,
                 "authority": "manual",
             }
-            matches: list[Mapping[str, Any]] = []
-            if store is not None:
+            if store is not None and manual_records is None:
                 with store.connect() as connection:
                     rows = connection.execute(
                         "SELECT event_id,run_id,event_type,event_schema_version,"
@@ -2063,12 +2225,15 @@ def authenticate_state_evidence(
                     raise legacy.StateError(
                         "manual acceptance authentication journal bound exceeded"
                     )
-                for row in rows:
-                    record = _manual_authentication_record(row)
-                    if all(record.get(key) == value for key, value in expected_payload.items()):
-                        matches.append(record)
-            if matches:
-                authenticated[criterion_id] = dict(matches[-1])
+                # Validate each journal entry once per reconciliation. Match each
+                # item independently, preserving the original oldest-match rule.
+                manual_records = [_manual_authentication_record(row) for row in rows]
+            match = next((
+                record for record in reversed(manual_records or [])
+                if all(record.get(key) == value for key, value in expected_payload.items())
+            ), None)
+            if match:
+                authenticated[criterion_id] = dict(match)
                 continue
             unavailable = EvidenceAdapterUnavailable(
                 authority="manual",

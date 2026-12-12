@@ -28,3 +28,13 @@ For work already coordinated by Bureau:
 Preserve existing valid TaskSpecs, claims and reservations until their regular termination
 or migration. A direct lane never overrides a foreign reservation or authorizes destructive
 cleanup. Independent work may proceed without a global queue or repository-wide serial gate.
+
+For new TaskSpecs separate technical facts from semantic or client observations. Use
+`code_merged` and `required_ci_green` for GitHub facts. If the task itself will publish
+through a coordinated native PR handoff, set `verifier_config` to
+`{"repository":"owner/repo","base_ref":"main","binding":"run_pr"}` and include
+`required_checks` for CI. Freeze the exact required check names at intake. Bureau
+derives PR number and head only from the released run and observes the real merge.
+Supply no bundle items for these criteria. For known PRs and direct work keep the
+explicit `pull_request` and `head_sha` instead of `binding`. Keep functional acceptance
+independent. Never infer it from a merge, a CI result or an earlier run's progress text.

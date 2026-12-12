@@ -20,3 +20,34 @@ def test_brief_is_bounded_read_only_and_preserves_uncertainty(registry_factory, 
     assert (
         cli._command_effect_scope(cli.parser().parse_args(["what-now", "--brief"])) == "read_only"
     )
+
+
+def test_brief_distinguishes_history_from_live_blockers(registry_factory, tmp_path, capsys):
+    import json
+
+    from bureau.v2 import fail_run
+
+    registry = Registry.load(registry_factory(task_count=3))
+    store = StateStore(tmp_path / "bureau.sqlite3", tmp_path)
+    dispatcher = Dispatcher(registry, store)
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    fail_run(store, run["run_id"], "PR_HANDOFF_PENDING: private details")
+    result = dispatcher.what_now(set(), compact=True, limit=128)
+    card = {
+        "task_id": run["task_id"],
+        "title": "existing",
+        "eligible": True,
+        "effective_state": "ready",
+    }
+    result.update(ranked_eligible=[card], advisory_candidates=[], blocked=[])
+    brief = cli._brief_work(result, store, 4)
+    assert brief["items"][0]["action"] == "check_handoff"
+    assert "private details" not in str(brief)
+    cli.emit(brief, True)
+    encoded = capsys.readouterr().out
+    assert len(encoded.splitlines()) == 1
+    decoded = json.loads(encoded)
+    assert decoded.get("result", decoded)["items"] == brief["items"]
+    card["blocking_child_task_ids"] = ["child"]
+    wait = cli._brief_work(result, store, 4)["items"][0]
+    assert wait["action"] == "wait" and wait["child"] == "child"

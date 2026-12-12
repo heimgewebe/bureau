@@ -4,7 +4,7 @@ The default path proves that no run exists. An evidence bundle may opt in
 with ``allow_terminal_failed_runs: true`` or ``allow_terminal_orphaned_runs: true``.
 Only canonical, fully released coordinated orphans are eligible. Preview and receipt bind every
 authoritative run row by run id and SHA-256, in run-id order. Those failures
-are not successes: only fresh direct manual acceptance can verify a ready
+are not successes: only fresh direct acceptance can verify a ready
 TaskSpec. No historical
 run, workspace or reservation is mutated. Preview is read-only and apply is
 CAS-bound to the exact preview; the original no-run receipt remains unchanged.
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import legacy, runtime_refresh, state_events, task_specs
+from . import closure_observer, legacy, runtime_refresh, state_events, task_specs
 from .acceptance import (
     PASSED,
     AcceptanceContractError,
@@ -197,6 +197,118 @@ def _validate_bundle_binding(
             f"; missing={missing}; extra={extra}"
         )
     return evidence
+
+
+def _combined_bundle(path: Path, reuse: tuple[Path, ...]) -> tuple[dict[str, Any], str]:
+    """Reuse only explicitly selected, disjoint parts of the same evidence bundle."""
+    bundle, digest = _load_bundle(path)
+    if not reuse:
+        return bundle, digest
+    if len(reuse) > 32:
+        raise legacy.StateError("too many evidence parts")
+    header = {k: v for k, v in bundle.items() if k != "evidence"}
+    evidence = bundle.get("evidence")
+    if not isinstance(evidence, dict):
+        raise legacy.StateError("task no-run closeout evidence must be an object")
+    for part in reuse:
+        other, _ = _load_bundle(part)
+        items = other.pop("evidence", None)
+        if legacy.sha256_json(other) != legacy.sha256_json(header) or not isinstance(items, dict):
+            raise legacy.StateError("reused evidence bundle binding mismatch")
+        if evidence.keys() & items.keys():
+            raise legacy.StateError("duplicate criteria in reused evidence")
+        evidence.update(items)
+        if len(runtime_refresh.canonical_bytes(bundle)) > MAX_EVIDENCE_BUNDLE_BYTES:
+            raise legacy.StateError("combined evidence exceeds size limit")
+    return bundle, legacy.sha256_json(bundle)
+
+
+def _observe_prs(criteria: list[dict[str, Any]], now: str | None) -> dict:
+    """One read per frozen GitHub target, before taking the SQLite writer lock."""
+    observations = {}
+    for criterion in criteria:
+        contract = criterion_contract(criterion) if isinstance(criterion, Mapping) else None
+        if not contract or contract["verifier"] not in {"code_merged", "required_ci_green"}:
+            continue
+        config = contract["verifier_config"]
+        target = (config["repository"], config["pull_request"])
+        if target in observations:
+            continue
+        try:
+            detail = runtime_refresh._runtime_refresh_pr_detail(runtime_refresh.gh_json, *target)
+        except runtime_refresh.RuntimeRefreshError as exc:
+            raise legacy.StateError(f"GitHub observation unavailable: {exc.code}") from exc
+        url = f"https://github.com/{target[0]}/pull/{target[1]}"
+        if (
+            not isinstance(detail, Mapping)
+            or detail.get("number") != target[1]
+            or str(detail.get("url")).casefold() != url.casefold()
+        ):
+            raise legacy.StateError("GitHub PR observation missing or mismatched")
+        observations[target] = (detail, _utc_now(now))
+    return observations
+
+
+def _github_acceptance(criteria, observations, task_sha256, plan_hash):
+    """Derive technical evidence only from the native observer, never from bundle prose."""
+    items, bindings = {}, {}
+    for criterion in criteria:
+        key = criterion["id"]
+        contract = criterion_contract(criterion)
+        if contract is None or contract["verifier"] not in {"code_merged", "required_ci_green"}:
+            raise legacy.StateError(f"unsupported no-run verifier for {key}")
+        config = contract["verifier_config"]
+        repo, number = config["repository"], config["pull_request"]
+        observation = observations.get((repo, number))
+        if observation is None:
+            raise legacy.StateError("GitHub target changed before validation")
+        detail, observed_at = observation
+        identity = {"head_sha": config["head_sha"], "base_ref": config["base_ref"]}
+        revision = {"task_sha256": task_sha256, "plan_sha256": plan_hash, **identity}
+        verifier = contract["verifier"]
+        if verifier == "code_merged":
+            commit = detail.get("mergeCommit")
+            revision["merge_commit_sha"] = (
+                commit.get("oid") if isinstance(commit, Mapping) else None
+            )
+            facts = {
+                **identity,
+                "merge_commit_sha": revision["merge_commit_sha"],
+                "merged": detail.get("state") == "MERGED" and bool(detail.get("mergedAt")),
+            }
+        else:
+            required = config["required_checks"]
+            summary = runtime_refresh.summarize_required_checks(
+                detail.get("statusCheckRollup"), required
+            )
+            facts = {
+                **identity,
+                "complete": True,
+                "required_checks": required,
+                "checks": [{"name": name, "state": summary[name]["state"]} for name in required],
+            }
+        ref = closure_observer._github_source_reference(repo, number, identity["head_sha"])
+        item = {
+            "schema_version": 1,
+            "kind": "bureau.acceptance_evidence",
+            "criterion_id": key,
+            "evidence_type": verifier,
+            "observed_at": observed_at,
+            "source": {"authority": "github", "reference": ref},
+            "revision": revision,
+            "facts": facts,
+        }
+        if not closure_observer._github_evidence_matches_live(criterion, item, detail):
+            raise legacy.StateError(f"GitHub live binding mismatch for {key}")
+        items[key] = item
+        bindings[key] = {
+            "authority": "github",
+            "observer": "runtime_refresh.gh_json",
+            "source_reference": ref,
+            "criterion_id": key,
+            "live_observation_sha256": legacy.sha256_json(facts),
+        }
+    return items, bindings
 
 
 def _manual_authentications(
@@ -403,6 +515,9 @@ def _preview_from_connection(
     evidence_path: Path,
     reviewer: str,
     now: str | None,
+    observations: dict | None,
+    reuse: tuple[Path, ...],
+    progress: bool = False,
 ) -> dict[str, Any]:
     effective, authority, revisions = _authoritative_task_registry_from_connection(
         registry, connection
@@ -425,7 +540,7 @@ def _preview_from_connection(
         raise legacy.StateError(
             f"task no-run closeout requires ready state; observed {task.state!r}"
         )
-    bundle, bundle_sha256 = _load_bundle(evidence_path)
+    bundle, bundle_sha256 = _combined_bundle(evidence_path, reuse)
     allow_failed = bundle.get("allow_terminal_failed_runs", False)
     if type(allow_failed) is not bool:
         raise legacy.StateError("terminal failed history opt-in must be a boolean")
@@ -456,14 +571,29 @@ def _preview_from_connection(
     criterion_ids = [str(item["id"]) for item in criteria]
     stable_task_sha256 = task_revision_sha256(task.raw)
     current_plan_sha256 = plan_sha256(effective, task.initiative)
+    technical = [c for c in criteria if c.get("verifier") != "manual_observation"]
+    manual = [c for c in criteria if c.get("verifier") == "manual_observation"]
+    supplied = bundle.get("evidence")
+    if not isinstance(supplied, dict) or set(supplied) - {c["id"] for c in manual}:
+        raise legacy.StateError(
+            "criterion set mismatch: supplied evidence supports only manual_observation"
+        )
+    present = [c for c in manual if c["id"] in supplied] if progress else manual
     evidence = _validate_bundle_binding(
         bundle,
         task_id=task_id,
         task_sha256=stable_task_sha256,
         plan_sha256_value=current_plan_sha256,
-        criterion_ids=criterion_ids,
+        criterion_ids=[c["id"] for c in present],
     )
-    authentications = _manual_authentications(criteria, evidence, reviewer)
+    authentications = _manual_authentications(present, evidence, reviewer)
+    if observations is None:  # Read-only preview. Apply always supplies a pre-lock snapshot.
+        observations = _observe_prs(technical, now)
+    generated, github_bindings = _github_acceptance(
+        technical, observations, stable_task_sha256, current_plan_sha256
+    )
+    authentications.update(github_bindings)
+    evidence = {**evidence, **generated}
     evaluated = evaluate_acceptance(
         criteria,
         evidence,
@@ -475,6 +605,22 @@ def _preview_from_connection(
         authenticated_criterion_ids=set(authentications),
     )
     evaluation = _normalized_evaluation(evaluated)
+    if progress:
+        for item in evaluation["criteria"]:
+            if latest_failure and item.get("state") == PASSED:
+                observed = datetime.fromisoformat(
+                    _utc_now(item["observed_at"]).replace("Z", "+00:00")
+                )
+                if observed < latest_failure:
+                    item.update(state="unknown", reason="pre-dates-last-failure")
+        return {
+            "task_id": task_id,
+            "status": "observation-only",
+            "criteria": evaluation["criteria"],
+            "cross_criterion_revision": evaluation["cross_criterion_revision"],
+            "last_terminal_failure": latest_failure.isoformat() if latest_failure else None,
+            "does_not_establish": ["verification", "apply authority", "claim authority"],
+        }
     if evaluation.get("state") != PASSED:
         reasons = [
             f"{item.get('criterion_id')}:{item.get('reason')}"
@@ -543,6 +689,9 @@ def _preview_from_connection(
         "authority_kind": authority.get("kind"),
         "does_not_establish": list(_DOES_NOT_ESTABLISH),
     }
+    if github_bindings:
+        # Bind stable live facts. Fresh observation times are recorded in the receipt.
+        preview_basis["github_bindings_sha256"] = legacy.sha256_json(github_bindings)
     preview_basis.update(_history_fields(history))
     preview_sha256 = legacy.sha256_json(preview_basis)
     return {
@@ -553,6 +702,7 @@ def _preview_from_connection(
         "evaluation": evaluation,
         "authentications": authentications,
         "bundle": bundle,
+        "generated_evidence": generated,
         "existing_verification": dict(existing_verification) if replaying else None,
     }
 
@@ -565,6 +715,8 @@ def preview_task_no_run_closeout(
     *,
     reviewer: str,
     now: str | None = None,
+    reuse: tuple[Path, ...] = (),
+    progress: bool = False,
 ) -> dict[str, Any]:
     reviewer_value = _reviewer(reviewer)
     with store.connect() as connection:
@@ -574,12 +726,12 @@ def preview_task_no_run_closeout(
             task_id=task_id,
             evidence_path=evidence_path,
             reviewer=reviewer_value,
-            now=now,
+            now=now, observations=None, reuse=reuse, progress=progress,
         )
     return {
         key: value
         for key, value in preview.items()
-        if key not in {"bundle", "existing_verification"}
+        if key not in {"bundle", "generated_evidence", "existing_verification"}
     }
 
 
@@ -607,6 +759,9 @@ def _receipt(
         "authentications": authentications,
         "does_not_establish": list(_DOES_NOT_ESTABLISH),
     }
+    if preview["generated_evidence"]:
+        receipt["generated_evidence"] = preview["generated_evidence"]
+        receipt["github_bindings_sha256"] = preview["github_bindings_sha256"]
     for key in ("terminal_failed_runs", "terminal_orphaned_runs"):
         if key in preview:
             receipt["no_run_proven"] = False
@@ -907,21 +1062,26 @@ def apply_task_no_run_closeout(
     reviewer: str,
     expected_preview_sha256: str,
     now: str | None = None,
+    reuse: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     reviewer_value = _reviewer(reviewer)
     if len(expected_preview_sha256) != 64 or any(
         char not in "0123456789abcdef" for char in expected_preview_sha256
     ):
         raise legacy.StateError("task no-run closeout expected preview sha256 is invalid")
-    closed_at = _utc_now(now)
+    with store.connect() as connection:
+        current = task_specs.get_current(connection, task_id)
+    criteria = current["spec"].get("acceptance", []) if current else []
+    observations = _observe_prs(criteria, now)
     with store.immediate() as connection:
+        closed_at = _utc_now(now)
         preview = _preview_from_connection(
             registry,
             connection,
             task_id=task_id,
             evidence_path=evidence_path,
             reviewer=reviewer_value,
-            now=closed_at,
+            now=closed_at, observations=observations, reuse=reuse,
         )
         if preview["preview_sha256"] != expected_preview_sha256:
             raise legacy.StateError("task no-run closeout preview changed before apply")

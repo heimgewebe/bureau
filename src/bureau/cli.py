@@ -320,6 +320,9 @@ def parser() -> argparse.ArgumentParser:
     what_now.add_argument("--resource")
     what_now.add_argument("--limit", type=int, default=5)
     what_now.add_argument("--compact", action="store_true")
+    what_now.add_argument(
+        "--brief", action="store_true", help="Deduplicate advice and show existing work first."
+    )
     repo_balls = sub.add_parser("repo-balls")
     repo_balls.add_argument("--capability", action="append", default=[])
     repo_scan = sub.add_parser("repo-scan")
@@ -517,7 +520,16 @@ def parser() -> argparse.ArgumentParser:
     task_no_run_closeout.add_argument("task_id")
     task_no_run_closeout.add_argument("--evidence", required=True)
     task_no_run_closeout.add_argument("--reviewer", required=True)
-    task_no_run_closeout.add_argument("--apply", action="store_true")
+    task_no_run_closeout.add_argument(
+        "--reuse-evidence", action="append", default=[], metavar="PATH",
+        help="Reuse disjoint manual criteria with identical revision and history flags.",
+    )
+    closeout_mode = task_no_run_closeout.add_mutually_exclusive_group()
+    closeout_mode.add_argument("--apply", action="store_true")
+    closeout_mode.add_argument(
+        "--progress", action="store_true",
+        help="Show incomplete criteria without issuing an apply token. Merge and CI are read live.",
+    )
     task_no_run_closeout.add_argument("--expected-preview-sha256")
     runtime_closeout_prepare_parser = sub.add_parser("runtime-closeout-prepare")
     runtime_closeout_prepare_parser.add_argument("run_id")
@@ -986,6 +998,84 @@ def _canonical_coordination_state_binding(
         runtime_identity=runtime_identity,
     )
 
+
+def _brief_work(result: dict[str, Any], store: StateStore, limit: int) -> dict[str, Any]:
+    """Rank existing work within the bounded advisory, without granting claim authority."""
+    cards = {}
+    for group in ("ranked_eligible", "advisory_candidates", "blocked"):
+        for card in result[group]:
+            cards.setdefault(card["task_id"], card)
+    history = {}
+    if cards:
+        keys = ",".join("?" for _ in cards)
+        with store.connect() as connection:
+            rows = connection.execute(
+                f"SELECT task_id, run_id, state FROM runs WHERE task_id IN ({keys}) "
+                "ORDER BY created_at DESC, run_id DESC",
+                tuple(cards),
+            )
+            for task_id, run_id, state in rows:
+                history.setdefault(task_id, (run_id, state))
+    queues: dict[str, list] = {
+        k: []
+        for k in (
+            "verify",
+            "continue",
+            "check_existing",
+            "check_new",
+            "decide",
+            "wait",
+        )
+    }
+    for task_id, card in cards.items():
+        run_id, state = history.get(task_id, (None, None))
+        entry = {"task_id": task_id, "title": card["title"]}
+        if run_id:
+            entry.update(last_run=run_id, last_state=state)
+        if state in ACTIVE_STATES:
+            action = "verify" if state == "verifying" else "continue"
+            entry["next"] = "inspect bound run; do not claim"
+        elif card.get("advisory_only") or card["eligible"]:
+            if card["effective_state"] == "planned":
+                action = "decide"
+            else:
+                action = "check_existing" if run_id else "check_new"
+            entry["next"] = (
+                "review plan"
+                if action == "decide"
+                else ("check prior evidence and live scope" if run_id else "check live scope")
+            )
+            if card.get("missing_capabilities"):
+                entry["missing"] = card["missing_capabilities"]
+        else:
+            action = "wait"
+            entry["reason"] = (card.get("blocker_reasons") or ["not eligible"])[0]
+        queues[action].append(entry)
+    # Keep one representative per action before filling spare slots in frontier order.
+    ordered = [
+        {"action": action, **entries[index]}
+        for index in range(min(max(limit, 0), len(cards)))
+        for action, entries in queues.items()
+        if index < len(entries)
+    ]
+    return {
+        "schema_version": 1,
+        "projection": "brief",
+        "advisory_only": True,
+        "pr_scope": result["open_pr_observation"]["status"],
+        "lifecycle": result["lifecycle"].get("status", "observed"),
+        "sample_counts": {k: len(v) for k, v in queues.items() if v},
+        "sample_truncated": result["blocker_summary"]["blocked_truncated"]
+        or result["advisory_candidate_count"] > len(result["advisory_candidates"])
+        or result["runtime_truth"]["eligible_task_count"] > len(result["ranked_eligible"]),
+        "items": ordered[: max(limit, 0)],
+        "does_not_establish": [
+            "claim authority",
+            "writer liveness",
+            "acceptance",
+            "PR nonconflict",
+        ],
+    }
 
 
 def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1959,6 +2049,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         elif args.command == "task-no-run-closeout":
             evidence_path = Path(args.evidence).expanduser()
+            reuse = tuple(Path(part).expanduser() for part in args.reuse_evidence)
             if args.apply:
                 if not args.expected_preview_sha256:
                     raise StateError(
@@ -1969,6 +2060,7 @@ def main(argv: list[str] | None = None) -> int:
                     store,
                     args.task_id,
                     evidence_path,
+                    reuse=reuse,
                     reviewer=args.reviewer,
                     expected_preview_sha256=args.expected_preview_sha256,
                 )
@@ -1978,7 +2070,9 @@ def main(argv: list[str] | None = None) -> int:
                     store,
                     args.task_id,
                     evidence_path,
+                    reuse=reuse,
                     reviewer=args.reviewer,
+                    progress=args.progress,
                 )
         elif args.command == "close-ready":
             value = close_ready_initiatives(registry, store)
@@ -1993,9 +2087,11 @@ def main(argv: list[str] | None = None) -> int:
             value = dispatcher.what_now(
                 set(args.capability),
                 resource=args.resource,
-                limit=args.limit,
-                compact=args.compact,
+                limit=128 if args.brief else args.limit,
+                compact=args.compact or args.brief,
             )
+            if args.brief:
+                value = _brief_work(value, store, args.limit)
         elif args.command == "repo-balls":
             value = dispatcher.repo_balls(set(args.capability))
         elif args.command == "repo-scan":

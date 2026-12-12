@@ -1043,7 +1043,7 @@ def test_preview_rejects_whitespace_padded_reviewer_identity(
         )
 
 
-def test_preview_rejects_non_manual_acceptance(registry_factory, tmp_path: Path) -> None:
+def test_rejects_caller_supplied_github_acceptance(registry_factory, tmp_path: Path) -> None:
     _, registry, store, task_id = _setup(registry_factory, tmp_path)
     current = _current_spec(store, task_id)
     assert current is not None
@@ -1219,3 +1219,174 @@ def test_reopened_no_run_verification_is_historical_not_current(
             (receipt["receipt_sha256"], "b" * 64, task_id),
         )
     assert status_projection(root, state_root=store.state_root)["healthy"] is False
+
+
+def _mixed_target(registry_factory, tmp_path, monkeypatch):
+    # Reduced gh pr view 2530 (validate run 48933070355), with its actual merge identity.
+    detail = {
+        "baseRefName": "main",
+        "headRefOid": "5dc9c06019ab32c991c8fa0d2ef31b363a227e3d",
+        "isDraft": False,
+        "mergeCommit": {"oid": "19a58d56b16bd30b8b78c6f9cdc0b143c1af78f2"},
+        "mergedAt": "2026-12-12T05:18:29Z",
+        "number": 2530,
+        "state": "MERGED",
+        "statusCheckRollup": [
+            {"name": "validate (3.10)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"name": "validate (3.12)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        ],
+        "url": "https://github.com/heimgewebe/bureau/pull/2530",
+    }
+    _, registry, store, task_id = _setup(registry_factory, tmp_path)
+    current = _current_spec(store, task_id)
+    spec = current["spec"]
+    target = {
+        "repository": "heimgewebe/bureau",
+        "pull_request": detail["number"],
+        "head_sha": detail["headRefOid"],
+        "base_ref": detail["baseRefName"],
+    }
+    spec["acceptance"].extend(
+        [
+            {
+                "id": "merged",
+                "assertion": "Exact PR merged",
+                "evidence_type": "object",
+                "verifier": "code_merged",
+                "verifier_config": target,
+            },
+            {
+                "id": "green",
+                "assertion": "Both checks green",
+                "evidence_type": "object",
+                "verifier": "required_ci_green",
+                "verifier_config": {
+                    **target,
+                    "required_checks": ["validate (3.10)", "validate (3.12)"],
+                },
+            },
+        ]
+    )
+    with store.immediate() as connection:
+        task_specs.put(
+            connection,
+            spec,
+            idempotency_key="mixed-criteria",
+            expected_revision=current["revision"],
+            source="test",
+        )
+    evidence = _evidence_path(tmp_path, registry, store, task_id)
+    evidence.write_text(evidence.read_text().replace(OBSERVED_AT, "2026-12-12T09:59:00Z"))
+    reads = []
+
+    def github(args):
+        assert args[:5] == ["pr", "view", "2530", "--repo", "heimgewebe/bureau"]
+        reads.append(args)
+        return detail
+
+    monkeypatch.setattr(runtime_refresh, "gh_json", github)
+    return (registry, store, task_id, evidence), reads, detail
+
+
+def test_mixed_closeout_one_read_per_target_and_fresh_apply(
+    registry_factory, tmp_path, monkeypatch
+):
+    args, reads, detail = _mixed_target(registry_factory, tmp_path, monkeypatch)
+    now = "2026-12-12T10:00:00Z"
+    preview = preview_task_no_run_closeout(*args, reviewer=REVIEWER, now=now)
+    assert len(reads) == 1
+    assert set(preview["authentications"]) >= {"merged", "green"}
+    digest = preview["preview_sha256"]
+    result = apply_task_no_run_closeout(
+        *args, reviewer=REVIEWER, now="2026-12-12T10:00:01Z", expected_preview_sha256=digest
+    )
+    assert len(reads) == 2
+    receipt = result["verification"]["receipt"]
+    generated = receipt["generated_evidence"]
+    assert generated["merged"]["facts"]["merge_commit_sha"] == detail["mergeCommit"]["oid"]
+    assert set(receipt["evidence"]).isdisjoint(generated)
+    assert result["status"] == "verified"
+    again = apply_task_no_run_closeout(
+        *args, reviewer=REVIEWER, now="2026-12-12T10:00:02Z", expected_preview_sha256=digest
+    )
+    assert again["idempotent"] and again["receipt_sha256"] == result["receipt_sha256"]
+
+
+@pytest.mark.parametrize("change", ["head", "merge", "missing", "failed", "provider", "foreign"])
+def test_mixed_closeout_rejects_drift(registry_factory, tmp_path, monkeypatch, change):
+    args, _, detail = _mixed_target(registry_factory, tmp_path, monkeypatch)
+    now = "2026-12-12T10:00:00Z"
+    preview = preview_task_no_run_closeout(*args, reviewer=REVIEWER, now=now)
+    if change == "head":
+        detail["headRefOid"] = "b" * 40
+    elif change == "foreign":
+        detail["url"] = "https://github.com/other/bureau/pull/2530"
+    elif change == "merge":
+        detail["mergeCommit"]["oid"] = "a" * 40
+    elif change == "missing":
+        detail["statusCheckRollup"].pop()
+    elif change == "failed":
+        detail["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+    else:
+        monkeypatch.setattr(runtime_refresh, "gh_json", lambda _args: None)
+    with pytest.raises(StateError):
+        apply_task_no_run_closeout(
+            *args, reviewer=REVIEWER, now=now, expected_preview_sha256=preview["preview_sha256"]
+        )
+    assert _current_spec(args[1], args[2])["spec"]["state"] == "ready"
+
+
+def test_reuse_disjoint_only_and_no_partial_authority(registry_factory, tmp_path):
+    _, registry, store, task_id = _setup(registry_factory, tmp_path)
+    current = _current_spec(store, task_id)
+    spec = current["spec"]
+    spec["acceptance"].append(
+        {
+            **spec["acceptance"][0],
+            "id": "second",
+            "verifier_config": {"observation_scope": "independent-second"},
+        }
+    )
+    with store.immediate() as connection:
+        task_specs.put(
+            connection,
+            spec,
+            idempotency_key="two-parts",
+            expected_revision=current["revision"],
+            source="test",
+        )
+    path = _evidence_path(tmp_path, registry, store, task_id)
+    original = json.loads(path.read_text())
+    first = next(iter(original["evidence"].values()))
+    second = {
+        **first,
+        "criterion_id": "second",
+        "revision": {**first["revision"], "observation_scope": "independent-second"},
+        "facts": {**first["facts"], "observation_scope": "independent-second"},
+        "source": {"authority": "manual", "reference": "direct-work:second"},
+    }
+    part = tmp_path / "second.json"
+    part.write_text(json.dumps({**original, "evidence": {"second": second}}))
+    full = tmp_path / "complete.json"
+    full.write_text(
+        json.dumps({**original, "evidence": {**original["evidence"], "second": second}})
+    )
+    args = (registry, store, task_id)
+    kwargs = {"reviewer": REVIEWER, "now": NOW}
+    progress = preview_task_no_run_closeout(*args, path, **kwargs, progress=True)
+    assert progress["status"] == "observation-only"
+    assert "preview_sha256" not in progress
+    with pytest.raises(StateError, match="criterion set mismatch"):
+        preview_task_no_run_closeout(*args, path, **kwargs)
+    normal = preview_task_no_run_closeout(*args, full, **kwargs)
+    combined = preview_task_no_run_closeout(*args, path, **kwargs, reuse=(part,))
+    assert combined["preview_sha256"] == normal["preview_sha256"]
+    with pytest.raises(StateError, match="duplicate"):
+        preview_task_no_run_closeout(*args, path, **kwargs, reuse=(path,))
+    part.write_text(
+        json.dumps({**original, "evidence": {"second": second}, "plan_sha256": "0" * 64})
+    )
+    with pytest.raises(StateError, match="binding mismatch"):
+        apply_task_no_run_closeout(
+            *args, path, **kwargs, reuse=(part,), expected_preview_sha256=combined["preview_sha256"]
+        )

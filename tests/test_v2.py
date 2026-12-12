@@ -7569,7 +7569,8 @@ def test_pr_verification_native_journal_and_atomic_receipt_recovery(
         registry_factory, tmp_path, monkeypatch
     )
     run_id = run["run_id"]
-    journal = database.parent / "bureau-pickup" / run_id
+    journal = database.parent / "bureau-pickup" / "runs" / run_id
+    journal.parent.parent.mkdir(mode=0o700)
     journal.parent.mkdir(mode=0o700)
     journal.mkdir(mode=0o700)
     proof = {
@@ -7600,6 +7601,15 @@ def test_pr_verification_native_journal_and_atomic_receipt_recovery(
         return bureau_v2.record_native_pr_writer_retirement(
             registry, store, run_id, 7, head, digest, resource_db=database,
         )
+
+    for directory in (journal.parent.parent, journal.parent, journal):
+        directory.chmod(0o755)
+        try:
+            with pytest.raises(StateError, match="native PR retirement journal unsafe"):
+                retire(proof)
+            assert store.run(run_id) == run
+        finally:
+            directory.chmod(0o700)
 
     with pytest.raises(StateError, match="binding or liveness invalid"):
         retire({**proof, "checkout_blocking": True})

@@ -11157,13 +11157,13 @@ def record_native_pr_writer_retirement(
     ):
         raise legacy.StateError("native PR retirement identity invalid")
     resource_path = runtime_refresh._validate_resource_database_path(resource_db)
-    journal = resource_path.parent / "bureau-pickup" / run_id
+    journal = resource_path.parent / "bureau-pickup" / "runs" / run_id
     receipt_path = journal / f"pr-retirement-{retirement_sha256}.json"
 
     def verify(run: dict[str, Any], envelope: dict[str, Any]) -> str:
         # The private, digest-named pickup journal is the native evidence
         # transport, never an arbitrary caller-supplied path or boolean.
-        for directory in (journal.parent, journal):
+        for directory in (journal.parent.parent, journal.parent, journal):
             observed = directory.lstat()
             if (
                 directory.resolve() != directory

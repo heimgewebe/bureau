@@ -1354,8 +1354,8 @@ def retire_terminal_evidence_bundles(registry: Any, store: StateStore) -> dict[s
     the narrow historical runtime-closeout corridor still consumes that exact
     authenticated bundle. Other unsuccessful runs retain their producer bundle
     when the existing journal contains a manual attestation: its digest alone
-    cannot reconstruct the authenticated source item. Safely classifiable JSON entries whose filename names no
-    authoritative run are moved to a content-addressed quarantine. Malformed,
+    cannot reconstruct the authenticated source item. Safely classifiable JSON entries
+    whose filename names no authoritative run are moved to a content-addressed quarantine. Malformed,
     unsafe, and nonterminal entries remain preserved in place.
     """
 
@@ -1780,7 +1780,9 @@ def record_manual_acceptance_progress(
                 source.get(field) != run.get(field)
                 for field in ("task_id", "task_sha256", "plan_sha256")
             ):
-                raise legacy.StateError("prior evidence requires an unsuccessful identical revision")
+                raise legacy.StateError(
+                    "prior evidence requires an unsuccessful identical revision"
+                )
             source_evidence = load_state_evidence_bundle(store, source, source_envelope)
             item = source_evidence.get(criterion_id)
             if not isinstance(item, Mapping):

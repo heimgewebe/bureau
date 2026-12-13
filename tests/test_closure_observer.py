@@ -15,9 +15,9 @@ from bureau.acceptance import EVIDENCE_KIND, PASSED, UNKNOWN
 from bureau.closure_observer import (
     EVIDENCE_BUNDLE_KIND,
     EvidenceAdapterUnavailable,
-    manual_acceptance_progress,
     authenticate_state_evidence,
     evaluate_run,
+    manual_acceptance_progress,
     reconcile_run,
     reconcile_runs,
     reconcile_state_evidence,

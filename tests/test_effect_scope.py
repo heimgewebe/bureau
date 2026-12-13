@@ -175,7 +175,7 @@ def test_scope_amendment_preview_and_apply_effects() -> None:
         ["--scope-amendment-preview"],
         ["--scope-amendment-apply", digest],
         bound,
-        bound + ["--scope-amendment-apply", ""],
+        [*bound, "--scope-amendment-apply", ""],
     ):
         args = bureau_cli.parser().parse_args(base + flags)
         try:

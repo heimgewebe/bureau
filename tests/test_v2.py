@@ -6396,7 +6396,7 @@ def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
             with sqlite3.connect(database) as target:
                 target.execute("DELETE FROM leases")
                 target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
-    with pytest.raises(StateError, match="scope amendment|orphan resume lease"):
+    with pytest.raises(StateError, match=r"scope amendment|orphan resume lease"):
         dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
     assert store.run(orphaned["run_id"]) == orphaned
 

@@ -76,11 +76,19 @@ StateStore CAS protect the transition. The prior envelope is retained in
 the native run event; the current envelope is the successor. The original
 claim issuance remains historical and unchanged.
 
-This core is not an alternative production entrypoint. CLI effect routing
-and the Grabowski acquisition/recovery journal must support the same
-successor before a live amended run can be resumed. A TaskSpec change
-alone is not a scope grant, and ordinary orphan-resume continues to require
-the original unchanged revision and scope.
+The native `orphan-resume` CLI exposes `--scope-amendment-preview`
+and `--scope-amendment-apply PREVIEW_SHA256` as mutually exclusive modes.
+Both require `--approve-scope-amendment`, `--scope-approval-source`,
+`--expected-task-spec-sha256` and `--expected-workspace-head`, in addition
+to the original exact run snapshot arguments. Preview is read-only;
+apply is a coordination-state mutation. Incomplete scope arguments fail
+closed rather than falling back to an ordinary resume.
+
+The Grabowski acquisition/recovery journal must support the same successor
+before a live amended run can be resumed. A TaskSpec change alone is not
+a scope grant, and ordinary orphan-resume continues to require the original
+unchanged revision and scope. The retired PR writer fence is unchanged;
+post-PR verification effects require their own regular scoped admission.
 
 
 An explicitly unbound, exact-run activity heartbeat is historical liveness evidence,

@@ -11,8 +11,10 @@ from typing import Any
 from .adapters import AdapterRegistry
 from .approval import ApprovalRequired
 from .closure_observer import (
+    manual_acceptance_progress,
     reconcile_state_evidence,
     record_manual_acceptance_authentication,
+    record_manual_acceptance_progress,
 )
 from .core import (
     ACTIVE_STATES,
@@ -472,6 +474,7 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("runs")
     run = sub.add_parser("run")
     run.add_argument("run_id")
+    run.add_argument("--progress", action="store_true")
     bind = sub.add_parser("bind")
     bind.add_argument("run_id")
     bind.add_argument("--system", required=True)
@@ -513,6 +516,14 @@ def parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--stale-after", type=int, default=900)
     reconcile.add_argument("--periodic-runs-only", action="store_true",
                            help="Only retire expired unbound coordinated assignments")
+    acceptance_record = sub.add_parser("acceptance-record")
+    acceptance_record.add_argument("run_id")
+    acceptance_record.add_argument("criterion_id")
+    acceptance_record.add_argument("--worker-id", required=True)
+    evidence_source = acceptance_record.add_mutually_exclusive_group(required=True)
+    evidence_source.add_argument("--evidence")
+    evidence_source.add_argument("--reuse-from", metavar="PRIOR_RUN_ID")
+    acceptance_record.add_argument("--expected-existing-sha256")
     acceptance_authenticate = sub.add_parser("acceptance-authenticate")
     acceptance_authenticate.add_argument("run_id")
     acceptance_authenticate.add_argument("criterion_id")
@@ -2339,6 +2350,8 @@ def main(argv: list[str] | None = None) -> int:
             value = _runs_with_heartbeat_projections(store, store.list_runs())
         elif args.command == "run":
             value = _runs_with_heartbeat_projections(store, [store.run(args.run_id)])[0]
+            if args.progress:
+                value["acceptance_progress"] = manual_acceptance_progress(store, args.run_id)
         elif args.command == "bind":
             value = store.bind(args.run_id, args.system, args.external_id)
         elif args.command == "heartbeat":
@@ -2425,6 +2438,20 @@ def main(argv: list[str] | None = None) -> int:
                 "acceptance_closeout": acceptance_closeout,
                 "merged_task_intake": merged_task_intake,
             }
+        elif args.command == "acceptance-record":
+            from .closure_observer import MAX_EVIDENCE_BUNDLE_BYTES
+
+            item = None
+            if args.evidence:
+                evidence_path = Path(args.evidence)
+                if evidence_path.stat().st_size > MAX_EVIDENCE_BUNDLE_BYTES:
+                    raise StateError("manual progress evidence exceeds size limit")
+                item = json.loads(evidence_path.read_text(encoding="utf-8"))
+            value = record_manual_acceptance_progress(
+                store, args.run_id, args.criterion_id, worker_id=args.worker_id,
+                item=item, reuse_from=args.reuse_from,
+                expected_existing_sha256=args.expected_existing_sha256,
+            )
         elif args.command == "acceptance-authenticate":
             value = record_manual_acceptance_authentication(
                 store,

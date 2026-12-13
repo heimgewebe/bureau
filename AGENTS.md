@@ -25,6 +25,21 @@ For work already coordinated by Bureau:
 13. AI or local model output is advisory; it cannot establish operational truth or authority.
 14. Do not add a Bureau secretary, scout, queue assistant or daemon.
 
+For a running task, persist each completed manual criterion immediately with
+`bureau acceptance-record RUN CRITERION --worker-id WORKER --evidence ITEM.json`.
+The item is staged in the existing run-bound evidence bundle. Its receipt is not
+acceptance: have an independent observer authenticate the exact digest through
+`acceptance-authenticate` while the run is still active. Do not postpone all
+evidence until a final failure message. Disjoint items are preserved; changing a
+criterion requires its previous digest. Failed/cancelled runs with journal
+attestations retain their source bundle. A later active worker can stage the
+exact, still-valid original item with `--reuse-from PRIOR_RUN_ID` on an
+identical task and plan revision. Use the existing `bureau run RUN --progress` readback
+for exact current and reusable criteria, rather than mining old error text.
+This preserves the source identity and requires
+the existing independent current-run authentication; it never reclaims a run,
+transfers leases, or infers acceptance from a partial report.
+
 Preserve existing valid TaskSpecs, claims and reservations until their regular termination
 or migration. A direct lane never overrides a foreign reservation or authorizes destructive
 cleanup. Independent work may proceed without a global queue or repository-wide serial gate.

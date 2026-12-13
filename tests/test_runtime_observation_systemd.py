@@ -160,6 +160,16 @@ def test_timers_reference_their_services_and_persist() -> None:
         ("heartbeat_race", False),
         ("metadata_drift", False),
         ("unavailable_db", False),
+        ("bound_expired", True),
+        ("bound_expired_removed", True),
+        ("bound_fresh_heartbeat", False),
+        ("bound_still_live", False),
+        ("bound_renewed", False),
+        ("bound_foreign", False),
+        ("bound_drift", False),
+        ("bound_external", False),
+        ("bound_heartbeat_race", False),
+        ("bound_metadata_drift", False),
     ],
 )
 def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
@@ -190,7 +200,26 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
     marker = workspace / "preserve-test.txt"
     marker.write_text("unchanged")
     actual_now = datetime.now(timezone.utc)
+    bound = case.startswith("bound_")
+    case = case.removeprefix("bound_")
     future = actual_now if case == "still_live" else actual_now + timedelta(hours=2)
+    heartbeat_at = future if case == "fresh_heartbeat" else actual_now - timedelta(hours=1)
+    if bound:
+        from bureau import bound_activity
+
+        run = store.run(run_id)
+        with monkeypatch.context() as activity_clock:
+            activity_clock.setattr(bound_activity, "utc_now", lambda: heartbeat_at.isoformat())
+            bound_activity.bound_activity_heartbeat(
+                store, root, run_id, activity_id="periodic-exact-unbound-test",
+                task_id=task_id, worker_id=run["worker_id"],
+                task_sha256=run["task_sha256"], plan_sha256=run["plan_sha256"],
+                envelope_sha256=run["envelope_sha256"], external_unbound=True,
+            )
+        assert (
+            bound_activity.run_heartbeat_projection(store, run_id)["status"]
+            == "valid-bound-activity"
+        )
 
     class TestClock(datetime):
         @classmethod
@@ -198,11 +227,12 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
             return future.astimezone(tz) if tz else future.replace(tzinfo=None)
 
     with store.immediate() as connection:
-        connection.execute(
-            "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
-            ((future if case == "fresh_heartbeat" else actual_now - timedelta(hours=1))
-             .isoformat(), run_id),
-        )
+        if not bound or case == "drift":
+            row_heartbeat = heartbeat_at - timedelta(seconds=1) if bound else heartbeat_at
+            connection.execute(
+                "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
+                (row_heartbeat.isoformat(), run_id),
+            )
         if case == "uncertain_dispatch":
             connection.execute(
                 "UPDATE runs SET external_state='dispatch-uncertain' WHERE run_id=?", (run_id,)

@@ -57,6 +57,15 @@ Any exception requires a separate initiative or task with explicit acceptance cr
 
 ## Narrow orphan recovery
 
+An explicitly unbound, exact-run activity heartbeat is historical liveness evidence,
+not an indefinite reservation. Periodic reconciliation may orphan that assignment
+only when the bound heartbeat is valid and stale, the run has no external
+executor, and the original coordinated lease expiry proof passes under the
+existing resource writer barrier and StateStore CAS. Fresh activity, ambiguous
+or drifted binding, live or renewed leases, and external executors remain
+protected. This changes neither the original run identity nor the TaskSpec,
+envelope or workspace; it does not authorize completion or a new writer.
+
 `orphaned` remains terminal by default. `orphan-resume` is an explicit recovery operation only for a coordinated interactive run that Bureau's own reconciliation marked `orphaned` with `stale worker without external executor` while no external executor was bound. It does not make generic failed, cancelled or orphaned runs resumable.
 
 The operation is compare-and-swap bound to the exact current run snapshot: worker, `updated_at`, task digest, plan digest and envelope digest must still match. The original coordinated claim envelope must be intact, the current TaskSpec and initiative plan must be unchanged, no run reservation may remain, the worker may own no other active run, and an already-created workspace must still have the recorded path and branch. Normal current eligibility, dependency, open-PR conflict and resource-scope checks run again before any state write.

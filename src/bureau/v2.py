@@ -6048,7 +6048,21 @@ class StateStore:
                             )
                             continue
                         heartbeat = _heartbeat_projection_from_row(connection, row)
-                        if heartbeat.get("status") != "normal":
+                        # A verified, explicitly unbound activity is a heartbeat,
+                        # not perpetual execution authority. The row is already
+                        # stale and has no external executor; the exact original
+                        # lease expiry proof below remains mandatory under the
+                        # existing resource writer barrier.
+                        stale_unbound_activity = (
+                            heartbeat.get("status") == "valid-bound-activity"
+                            and heartbeat.get("evidence_source") == "exact-run-binding"
+                            and heartbeat.get("heartbeat_at") == row["heartbeat_at"]
+                            and heartbeat.get("rebind_required") is False
+                            and heartbeat.get("fail_closed") is False
+                            and heartbeat.get("observed_state") is None
+                            and heartbeat.get("observed_at") is None
+                        )
+                        if heartbeat.get("status") != "normal" and not stale_unbound_activity:
                             result["preserved"].append(
                                 {"run_id": run_id, "reason": "bound-or-unclear-activity"}
                             )

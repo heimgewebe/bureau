@@ -216,7 +216,10 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
                 task_sha256=run["task_sha256"], plan_sha256=run["plan_sha256"],
                 envelope_sha256=run["envelope_sha256"], external_unbound=True,
             )
-        assert bound_activity.run_heartbeat_projection(store, run_id)["status"] == "valid-bound-activity"
+        assert (
+            bound_activity.run_heartbeat_projection(store, run_id)["status"]
+            == "valid-bound-activity"
+        )
 
     class TestClock(datetime):
         @classmethod

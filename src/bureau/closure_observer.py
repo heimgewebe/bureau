@@ -22,6 +22,7 @@ from bureau.acceptance import (
     _now,
     criterion_contract,
     evaluate_acceptance,
+    evaluate_criterion,
     validate_acceptance_contract,
 )
 from bureau.v2 import (
@@ -667,7 +668,7 @@ def _evidence_quarantine_directory(store: StateStore, *, create: bool = True) ->
 
 
 def _read_unknown_run_evidence_entry(
-    entry: Any,
+    entry: Any, *, label: str = "unknown-run acceptance evidence",
 ) -> tuple[bytes, Mapping[str, Any], str, tuple[int, int, int]]:
     flags = (
         os.O_RDONLY
@@ -679,32 +680,43 @@ def _read_unknown_run_evidence_entry(
         descriptor = os.open(entry, flags)
     except OSError as exc:
         raise ValueError(
-            f"unknown-run acceptance evidence is unreadable: {type(exc).__name__}: {exc}"
+            f"{label} is unreadable: {type(exc).__name__}: {exc}"
         ) from exc
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(
-                "unknown-run acceptance evidence must be a regular non-symlink file"
+                f"{label} must be a regular non-symlink file"
             )
         if metadata.st_size > MAX_EVIDENCE_BUNDLE_BYTES:
-            raise ValueError("unknown-run acceptance evidence exceeds size limit")
+            raise ValueError(f"{label} exceeds size limit")
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
             payload = handle.read(MAX_EVIDENCE_BUNDLE_BYTES + 1)
     finally:
         os.close(descriptor)
     if len(payload) > MAX_EVIDENCE_BUNDLE_BYTES:
-        raise ValueError("unknown-run acceptance evidence exceeds size limit")
+        raise ValueError(f"{label} exceeds size limit")
     try:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(
-            f"unknown-run acceptance evidence is unreadable: {type(exc).__name__}: {exc}"
+            f"{label} is unreadable: {type(exc).__name__}: {exc}"
         ) from exc
     if not isinstance(value, Mapping):
-        raise ValueError("unknown-run acceptance evidence must be a JSON object")
+        raise ValueError(f"{label} must be a JSON object")
     identity = (metadata.st_dev, metadata.st_ino, metadata.st_nlink)
     return payload, value, hashlib.sha256(payload).hexdigest(), identity
+
+
+def read_manual_progress_item(path: Any) -> Mapping[str, Any]:
+    """Bounded regular-file read using the existing evidence reader."""
+    try:
+        _, value, _, _ = _read_unknown_run_evidence_entry(
+            path, label="manual progress evidence"
+        )
+    except (OSError, ValueError) as exc:
+        raise legacy.StateError(str(exc)) from exc
+    return value
 
 
 def _quarantine_transaction_manifest(
@@ -1351,9 +1363,13 @@ def retire_terminal_evidence_bundles(registry: Any, store: StateStore) -> dict[s
     producer bundles may be retired after the claim-bound envelope and bundle
     bindings validate. The canonical stale-worker orphan is preserved because
     the narrow historical runtime-closeout corridor still consumes that exact
-    authenticated bundle. Safely classifiable JSON entries whose filename names no
-    authoritative run are moved to a content-addressed quarantine. Malformed,
-    unsafe, and nonterminal entries remain preserved in place.
+    authenticated bundle. Failed and cancelled runs retain their producer bundle
+    when the existing journal contains a manual attestation: its digest alone
+    cannot reconstruct the authenticated source item. Retire those bundles only
+    after a schema- and digest-validated successful run of the identical revision.
+    Safely classifiable JSON entries whose filename names no authoritative run
+    are moved to a content-addressed quarantine. Malformed, unsafe, and nonterminal
+    entries remain preserved in place.
     """
 
     root = store.state_root / EVIDENCE_DIRECTORY
@@ -1447,6 +1463,33 @@ def retire_terminal_evidence_bundles(registry: Any, store: StateStore) -> dict[s
                 ):
                     if receipt.get(field) != run.get(field):
                         raise ValueError(f"stored receipt binding mismatch: {field}")
+            elif state in {"failed", "cancelled"}:
+                # The journal is the authority; the producer bundle supplies its
+                # original bytes. Preserve conservatively even if a later read
+                # discovers a mismatch. Never reconstruct evidence from a hash.
+                with store.connect() as connection:
+                    attested = connection.execute(
+                        "SELECT 1 FROM events WHERE run_id=? AND event_type=? LIMIT 1",
+                        (run_id, state_events.MANUAL_ACCEPTANCE_AUTHENTICATION_EVENT_TYPE),
+                    ).fetchone()
+                    successor = connection.execute(
+                        "SELECT r.run_id, r.envelope_sha256, p.receipt_json, p.receipt_sha256 "
+                        "FROM runs r JOIN receipts p ON p.run_id=r.run_id "
+                        "WHERE r.task_id=? AND r.task_sha256=? AND r.plan_sha256=? "
+                        "AND r.state='succeeded' ORDER BY r.created_at DESC LIMIT 1",
+                        (run["task_id"], run["task_sha256"], run["plan_sha256"]),
+                    ).fetchone() if attested is not None else None
+                if attested is not None:
+                    if successor is None:
+                        result["preserved_count"] += 1
+                        continue
+                    receipt = _load_validated_stored_receipt(
+                        registry, successor["run_id"], successor,
+                    )
+                    if any(receipt.get(field) != run.get(field) for field in (
+                        "task_id", "task_sha256", "plan_sha256",
+                    )) or receipt.get("envelope_sha256") != successor["envelope_sha256"]:
+                        raise ValueError("successor receipt binding mismatch")
             entry.unlink()
         except Exception as exc:
             result["preserved_count"] += 1
@@ -1637,6 +1680,233 @@ def _validate_manual_evidence_item(
         raise legacy.StateError(
             f"manual evidence item {criterion_id!r} fact observation scope mismatch"
         )
+
+
+def _progress_run_envelope(
+    store: StateStore, connection: Any, run_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read both frozen envelope representations before using producer evidence."""
+    row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        raise legacy.StateError(f"unknown run {run_id}")
+    run = store.public_run(row)
+    try:
+        stored = json.loads(str(row["envelope_json"]))
+        envelope = _load_envelope(store, run_id, str(run["envelope_sha256"]))
+    except (OSError, TypeError, ValueError) as exc:
+        raise legacy.StateError(f"run {run_id} envelope unreadable: {exc}") from exc
+    if stored != envelope or legacy.sha256_json(stored) != run.get("envelope_sha256"):
+        raise legacy.StateError(f"run {run_id} envelope differs from authoritative state")
+    return run, envelope
+
+
+def manual_acceptance_progress(
+    store: StateStore, run_id: str, *, now: str | None = None
+) -> dict[str, Any]:
+    """Bounded, read-only selection of current and reusable original manual items."""
+    with store.connect() as connection:
+        run, envelope = _progress_run_envelope(store, connection, run_id)
+        task = envelope.get("task")
+        if not isinstance(task, Mapping):
+            raise legacy.StateError("run envelope task is invalid")
+        try:
+            validate_acceptance_contract(task)
+        except AcceptanceContractError as exc:
+            raise legacy.StateError(str(exc)) from exc
+        criteria = {
+            c["id"]: c for c in task.get("acceptance", [])
+            if (criterion_contract(c) or {}).get("verifier") == "manual_observation"
+        }
+        rows = connection.execute(
+            "SELECT r.run_id FROM runs r WHERE r.task_id=? AND r.task_sha256=? "
+            "AND r.plan_sha256=? AND r.run_id<>? AND r.state IN ('failed','cancelled') "
+            "AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=r.run_id "
+            "AND e.event_type=?) ORDER BY r.created_at DESC, r.run_id DESC LIMIT 33",
+            (run["task_id"], run["task_sha256"], run["plan_sha256"], run_id,
+             state_events.MANUAL_ACCEPTANCE_AUTHENTICATION_EVENT_TYPE),
+        ).fetchall() if criteria else []
+        sources = [run_id, *(str(row["run_id"]) for row in rows[:32])]
+    items: dict[str, dict[str, Any]] = {
+        key: {"current": None, "reusable_sources": []} for key in criteria
+    }
+    unavailable_sources: list[dict[str, Any]] = []
+    for source_id in sources:
+        try:
+            if source_id == run_id:
+                source, source_envelope = run, envelope
+            else:
+                with store.connect() as connection:
+                    source, source_envelope = _progress_run_envelope(
+                        store, connection, source_id
+                    )
+            evidence = load_state_evidence_bundle(store, source, source_envelope)
+            if source_id != run_id and not evidence:
+                unavailable_sources.append({"run_id": source_id, "reason": "source bundle absent"})
+                continue
+            manual = {key: evidence[key] for key in criteria if key in evidence}
+            unavailable: list[dict[str, Any]] = []
+            records = authenticate_state_evidence(
+                source, source_envelope, manual, store=store,
+                authentication_unavailable=unavailable,
+            )
+        except (legacy.StateError, OSError, ValueError, AcceptanceContractError) as exc:
+            if source_id == run_id:
+                raise legacy.StateError(f"current evidence unavailable: {exc}") from exc
+            unavailable_sources.append({"run_id": source_id, "reason": str(exc)})
+            continue
+        if unavailable and source_id != run_id:
+            unavailable_sources.append(
+                {"run_id": source_id, "reason": "authentication unavailable"}
+            )
+        for key, criterion in criteria.items():
+            item = manual.get(key)
+            evaluation = evaluate_criterion(
+                criterion, item, task_sha256=run["task_sha256"],
+                plan_sha256=run["plan_sha256"], now=now,
+                source_authenticated=key in records,
+            )
+            detail = {
+                "run_id": source["run_id"],
+                "state": evaluation["state"],
+                "reason": evaluation["reason"],
+                "evidence_sha256": legacy.sha256_json(item) if isinstance(item, Mapping) else None,
+                "event_id": records[key]["journal"]["event_id"] if key in records else None,
+            }
+            if source["run_id"] == run_id:
+                items[key]["current"] = detail
+            elif evaluation["state"] == PASSED:
+                # Deduplicate identical bytes, but do not choose between distinct
+                # observations or transfer a prior run's authentication.
+                existing = items[key]["reusable_sources"]
+                if not any(row["evidence_sha256"] == detail["evidence_sha256"] for row in existing):
+                    existing.append(detail)
+    return {
+        "schema_version": 1,
+        "kind": "bureau.manual_acceptance_progress",
+        "run_id": run_id,
+        "task_id": run["task_id"],
+        "task_sha256": run["task_sha256"],
+        "plan_sha256": run["plan_sha256"],
+        "criteria": items,
+        "prior_runs_scanned": min(len(rows), 32),
+        "prior_runs_truncated": len(rows) > 32,
+        "unavailable_sources": unavailable_sources,
+        "does_not_establish": ["current-run acceptance from prior sources", "claim authority"],
+    }
+
+
+def record_manual_acceptance_progress(
+    store: StateStore,
+    run_id: str,
+    criterion_id: str,
+    *,
+    worker_id: str,
+    item: Mapping[str, Any] | None = None,
+    reuse_from: str | None = None,
+    expected_existing_sha256: str | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Stage one producer item, without conferring acceptance or transferring authority.
+
+    Cooperating writers serialize with the StateStore writer lock. The existing
+    independent authentication command remains the only source of manual authority.
+    A prior unsuccessful run may supply exact, still-valid attested bytes, never
+    a new run's attestation. No terminal run or frozen envelope is modified.
+    """
+    if (item is None) == (reuse_from is None):
+        raise legacy.StateError("exactly one evidence item or prior run is required")
+    with store.immediate() as connection:
+        run, envelope = _progress_run_envelope(store, connection, run_id)
+        if run.get("state") not in ACTIVE_CLOSEOUT_STATES or run.get("worker_id") != worker_id:
+            raise legacy.StateError("manual progress requires the active producer's run")
+        task = envelope.get("task")
+        if not isinstance(task, Mapping):
+            raise legacy.StateError("run envelope task is invalid")
+        criterion, scope = _manual_criterion(task, criterion_id)
+        original = None
+        if reuse_from is not None:
+            source, source_envelope = _progress_run_envelope(store, connection, reuse_from)
+            if source.get("state") not in {"failed", "cancelled"} or any(
+                source.get(field) != run.get(field)
+                for field in ("task_id", "task_sha256", "plan_sha256")
+            ):
+                raise legacy.StateError(
+                    "prior evidence requires an unsuccessful identical revision"
+                )
+            try:
+                source_evidence = load_state_evidence_bundle(store, source, source_envelope)
+                item = source_evidence.get(criterion_id)
+                if not isinstance(item, Mapping):
+                    raise legacy.StateError("prior run has no exact criterion evidence")
+                unavailable: list[dict[str, Any]] = []
+                authenticated = authenticate_state_evidence(
+                    source, source_envelope, {criterion_id: item}, store=store,
+                    authentication_unavailable=unavailable,
+                )
+            except (OSError, ValueError, AcceptanceContractError) as exc:
+                raise legacy.StateError(f"prior evidence unavailable: {exc}") from exc
+            original = authenticated.get(criterion_id)
+            if original is None:
+                raise legacy.StateError("prior evidence has no matching original attestation")
+            evaluation = evaluate_criterion(
+                criterion, item, task_sha256=run["task_sha256"],
+                plan_sha256=run["plan_sha256"], now=now, source_authenticated=True,
+            )
+            if evaluation["state"] != PASSED:
+                raise legacy.StateError(
+                    f"prior evidence is not currently reusable: {evaluation['reason']}"
+                )
+        if not isinstance(item, Mapping):
+            raise legacy.StateError("manual progress evidence must be an object")
+        _validate_manual_evidence_item(
+            item, run=run, criterion_id=criterion_id, observation_scope=scope,
+        )
+        if "_source_authentication" in item:
+            raise legacy.StateError("producer evidence must not carry authentication claims")
+        try:
+            evidence = dict(load_state_evidence_bundle(store, run, envelope))
+        except (OSError, ValueError) as exc:
+            raise legacy.StateError(f"current evidence unavailable: {exc}") from exc
+        digest = legacy.sha256_json(item)
+        prior = evidence.get(criterion_id)
+        prior_digest = legacy.sha256_json(prior) if criterion_id in evidence else None
+        if prior_digest != digest:
+            if prior_digest != expected_existing_sha256:
+                raise legacy.StateError("manual progress existing criterion digest mismatch")
+            evidence[criterion_id] = dict(item)
+            bundle = {
+                "schema_version": 1,
+                "kind": EVIDENCE_BUNDLE_KIND,
+                **{field: run[field] for field in (
+                    "run_id", "task_id", "task_sha256", "plan_sha256"
+                )},
+                "evidence": evidence,
+            }
+            content = legacy.canonical_json(bundle) + "\n"
+            if len(content.encode("utf-8")) > MAX_EVIDENCE_BUNDLE_BYTES:
+                raise legacy.StateError("acceptance evidence bundle exceeds size limit")
+            try:
+                if _evidence_directory(store) is None:
+                    (store.state_root / EVIDENCE_DIRECTORY).mkdir(mode=0o700, exist_ok=True)
+                path = _evidence_bundle_path(store, run_id)
+                assert path is not None
+                legacy.atomic_write(path, content)
+                if load_state_evidence_bundle(store, run, envelope) != evidence:
+                    raise legacy.StateError("manual progress bundle readback mismatch")
+            except (OSError, ValueError) as exc:
+                raise legacy.StateError(f"manual progress write unavailable: {exc}") from exc
+        return {
+            "schema_version": 1,
+            "kind": "bureau.manual_acceptance_progress",
+            "status": "recorded",
+            "run_id": run_id,
+            "criterion_id": criterion_id,
+            "evidence_sha256": digest,
+            "idempotent": prior_digest == digest,
+            "source_run_id": reuse_from,
+            "source_event_id": original["journal"]["event_id"] if original else None,
+            "requires_independent_authentication": True,
+        }
 
 
 def record_manual_acceptance_authentication(

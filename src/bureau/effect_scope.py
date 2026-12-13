@@ -13,6 +13,7 @@ REGISTRY_MUTATION = "registry_mutation"
 _COORDINATION_STATE_MUTATION_COMMANDS = frozenset(
     {
         "acceptance-authenticate",
+        "acceptance-record",
         "bind",
         "claim-commit",
         "claim-intent",

@@ -57,6 +57,40 @@ Any exception requires a separate initiative or task with explicit acceptance cr
 
 ## Narrow orphan recovery
 
+### Explicit additive scope successor
+
+The native orphan-resume core also supports an explicitly selected scope
+amendment of a genuinely expired, coordinated orphan. Its preview derives
+the successor from the current authoritative, reviewed TaskSpec revision
+and the exact retained workspace head; it does not change run state.
+Only strictly additive, canonical tracked-file paths are admitted. The
+original plan, acceptance semantics, worker, run, attempt and workspace
+remain bound. Own-PR recovery and externally bound runs are not generalized
+by this transition.
+
+The caller must use the exact preview digest and acquire the complete new
+owner-bound lease generation before applying. Current PR nonconflict,
+TaskSpec ancestry, operator approval, workspace identity and all live
+leases are checked again. The existing resource writer barrier and
+StateStore CAS protect the transition. The prior envelope is retained in
+the native run event; the current envelope is the successor. The original
+claim issuance remains historical and unchanged.
+
+The native `orphan-resume` CLI exposes `--scope-amendment-preview`
+and `--scope-amendment-apply PREVIEW_SHA256` as mutually exclusive modes.
+Both require `--approve-scope-amendment`, `--scope-approval-source`,
+`--expected-task-spec-sha256` and `--expected-workspace-head`, in addition
+to the original exact run snapshot arguments. Preview is read-only;
+apply is a coordination-state mutation. Incomplete scope arguments fail
+closed rather than falling back to an ordinary resume.
+
+The Grabowski acquisition/recovery journal must support the same successor
+before a live amended run can be resumed. A TaskSpec change alone is not
+a scope grant, and ordinary orphan-resume continues to require the original
+unchanged revision and scope. The retired PR writer fence is unchanged;
+post-PR verification effects require their own regular scoped admission.
+
+
 An explicitly unbound, exact-run activity heartbeat is historical liveness evidence,
 not an indefinite reservation. Periodic reconciliation may orphan that assignment
 only when the bound heartbeat is valid and stale, the run has no external

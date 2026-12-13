@@ -658,6 +658,8 @@ def test_failed_manual_progress_retains_attested_source_and_reuses_only_exact_it
     )
     assert reconcile_state_evidence(registry, store, now=NOW)["terminalized_count"] == 1
     assert store.run(run["run_id"])["state"] == "failed"
+    # Exact successor completion is the existing lifecycle boundary for retirement.
+    assert not path.exists()
 
 
 def test_prior_manual_progress_cannot_reuse_unauthenticated_source(
@@ -675,6 +677,114 @@ def test_prior_manual_progress_cannot_reuse_unauthenticated_source(
             reuse_from=run["run_id"], now=NOW,
         )
     assert not path.with_name(successor["run_id"] + ".json").exists()
+
+def test_progress_readback_isolates_broken_historical_source(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, run, bundle, path = _manual_production_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    record_manual_acceptance_authentication(
+        store, run["run_id"], "manual",
+        expected_evidence_sha256=legacy.sha256_json(bundle["evidence"]["manual"]),
+        reviewer="independent",
+    )
+    fail_run(store, run["run_id"], "PARTIAL")
+    successor = Dispatcher(registry, store).claim_next("successor", ("repository",))["run"]
+    path.write_text("{invalid", encoding="utf-8")
+    progress = manual_acceptance_progress(store, successor["run_id"], now=NOW)
+    assert progress["criteria"]["manual"]["current"]["state"] == UNKNOWN
+    assert progress["criteria"]["manual"]["reusable_sources"] == []
+    assert progress["unavailable_sources"][0]["run_id"] == run["run_id"]
+    with pytest.raises(StateError, match="prior evidence unavailable"):
+        record_manual_acceptance_progress(
+            store, successor["run_id"], "manual", worker_id="successor",
+            reuse_from=run["run_id"], now=NOW,
+        )
+
+
+def test_disjoint_prior_criteria_can_be_staged_without_transferring_attestations(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, first, bundle, _ = _manual_production_fixture(
+        registry_factory, tmp_path, monkeypatch, second=True
+    )
+    item = bundle["evidence"]["manual"]
+    first_item = record_manual_acceptance_authentication(
+        store, first["run_id"], "manual",
+        expected_evidence_sha256=legacy.sha256_json(item), reviewer="independent",
+    )
+    fail_run(store, first["run_id"], "PARTIAL")
+    second = Dispatcher(registry, store).claim_next("second", ("repository",))["run"]
+    second_item = {**item, "criterion_id": "manual-second"}
+    staged = record_manual_acceptance_progress(
+        store, second["run_id"], "manual-second", worker_id="second", item=second_item,
+    )
+    record_manual_acceptance_authentication(
+        store, second["run_id"], "manual-second",
+        expected_evidence_sha256=staged["evidence_sha256"], reviewer="independent",
+    )
+    fail_run(store, second["run_id"], "PARTIAL")
+    reconcile_state_evidence(registry, store, now=NOW)
+    successor = Dispatcher(registry, store).claim_next("successor", ("repository",))["run"]
+    progress = manual_acceptance_progress(store, successor["run_id"], now=NOW)
+    assert progress["criteria"]["manual"]["reusable_sources"][0]["run_id"] == first["run_id"]
+    assert progress["criteria"]["manual-second"]["reusable_sources"][0]["run_id"] == (
+        second["run_id"]
+    )
+    for criterion, source in [("manual", first), ("manual-second", second)]:
+        receipt = record_manual_acceptance_progress(
+            store, successor["run_id"], criterion, worker_id="successor",
+            reuse_from=source["run_id"], now=NOW,
+        )
+        assert receipt["requires_independent_authentication"] is True
+    assert first_item["authentication"]["criterion_id"] == "manual"
+    result = reconcile_state_evidence(registry, store, now=NOW)
+    assert result["terminalized_count"] == 0
+    assert store.run(successor["run_id"])["state"] == "assigned"
+
+
+def test_acceptance_record_cli_and_read_only_progress(
+    registry_factory, tmp_path, monkeypatch, capsys
+):
+    registry, store, run, bundle, _ = _manual_production_fixture(
+        registry_factory, tmp_path, monkeypatch, second=True
+    )
+    identity = {
+        "registry": {"bureau_project": False},
+        "manifest": {"canonical_registry": {}},
+        "compatibility": {
+            "status": "compatible",
+            "mutation_allowed": True,
+            "reason_codes": [],
+        },
+    }
+    monkeypatch.setattr(
+        bureau_cli, "bureau_runtime_identity", lambda *args, **kwargs: copy.deepcopy(identity)
+    )
+    common = ["--root", str(registry.root), "--state-root", str(store.state_root), "--json"]
+    stage = [
+        "acceptance-record", run["run_id"], "manual-second",
+        "--worker-id", run["worker_id"], "--evidence",
+    ]
+    path = tmp_path / "criterion.json"
+    assert bureau_cli.main([*common, *stage, str(path)]) == 2
+    capsys.readouterr()
+    path.write_text(
+        json.dumps({**bundle["evidence"]["manual"], "criterion_id": "manual-second"}),
+        encoding="utf-8",
+    )
+    assert bureau_cli.main([*common, *stage, str(path)]) == 0
+    value = json.loads(capsys.readouterr().out)
+    assert value["status"] == "recorded"
+    assert value["runtime_identity"]["command_effect_scope"] == "coordination_state_mutation"
+    assert bureau_cli.main([*common, "run", run["run_id"], "--progress"]) == 0
+    progress = json.loads(capsys.readouterr().out)
+    assert progress["acceptance_progress"]["criteria"]["manual-second"]["current"][
+        "evidence_sha256"
+    ] == value["evidence_sha256"]
+    assert progress["runtime_identity"]["command_effect_scope"] == "read_only"
+
 
 def test_state_root_manual_bundle_cannot_self_authenticate_production_writer(
     registry_factory, tmp_path: Path, monkeypatch

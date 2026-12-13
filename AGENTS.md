@@ -34,11 +34,11 @@ evidence until a final failure message. Disjoint items are preserved; changing a
 criterion requires its previous digest. Failed/cancelled runs with journal
 attestations retain their source bundle. A later active worker can stage the
 exact, still-valid original item with `--reuse-from PRIOR_RUN_ID` on an
-identical task and plan revision. Use the existing `bureau run RUN --progress` readback
-for exact current and reusable criteria, rather than mining old error text.
-This preserves the source identity and requires
+identical task and plan revision. Reuse preserves the source identity and requires
 the existing independent current-run authentication; it never reclaims a run,
 transfers leases, or infers acceptance from a partial report.
+Use `bureau run RUN --progress` for current and reusable criteria rather than
+mining old error text.
 
 Preserve existing valid TaskSpecs, claims and reservations until their regular termination
 or migration. A direct lane never overrides a foreign reservation or authorizes destructive

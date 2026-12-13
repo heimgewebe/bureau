@@ -12,6 +12,7 @@ from .adapters import AdapterRegistry
 from .approval import ApprovalRequired
 from .closure_observer import (
     manual_acceptance_progress,
+    read_manual_progress_item,
     reconcile_state_evidence,
     record_manual_acceptance_authentication,
     record_manual_acceptance_progress,
@@ -2439,14 +2440,7 @@ def main(argv: list[str] | None = None) -> int:
                 "merged_task_intake": merged_task_intake,
             }
         elif args.command == "acceptance-record":
-            from .closure_observer import MAX_EVIDENCE_BUNDLE_BYTES
-
-            item = None
-            if args.evidence:
-                evidence_path = Path(args.evidence)
-                if evidence_path.stat().st_size > MAX_EVIDENCE_BUNDLE_BYTES:
-                    raise StateError("manual progress evidence exceeds size limit")
-                item = json.loads(evidence_path.read_text(encoding="utf-8"))
+            item = read_manual_progress_item(Path(args.evidence)) if args.evidence else None
             value = record_manual_acceptance_progress(
                 store, args.run_id, args.criterion_id, worker_id=args.worker_id,
                 item=item, reuse_from=args.reuse_from,

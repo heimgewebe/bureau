@@ -502,6 +502,13 @@ def parser() -> argparse.ArgumentParser:
     orphan_resume.add_argument("--expected-task-sha256", required=True)
     orphan_resume.add_argument("--expected-plan-sha256", required=True)
     orphan_resume.add_argument("--expected-envelope-sha256", required=True)
+    scope_mode = orphan_resume.add_mutually_exclusive_group()
+    scope_mode.add_argument("--scope-amendment-preview", action="store_true")
+    scope_mode.add_argument("--scope-amendment-apply", metavar="PREVIEW_SHA256")
+    orphan_resume.add_argument("--expected-task-spec-sha256")
+    orphan_resume.add_argument("--expected-workspace-head")
+    orphan_resume.add_argument("--approve-scope-amendment", action="store_true")
+    orphan_resume.add_argument("--scope-approval-source")
     expand = sub.add_parser("claim-expand")
     expand.add_argument("run_id")
     expand.add_argument("--resource", required=True)
@@ -937,8 +944,38 @@ _READ_ONLY_COMMANDS = frozenset(
 )
 
 
+def _orphan_scope_amendment_request(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Preserve the legacy resume path; require an explicit bound scope operation."""
+    preview = getattr(args, "scope_amendment_preview", False)
+    apply_sha = getattr(args, "scope_amendment_apply", None)
+    approved = getattr(args, "approve_scope_amendment", False)
+    source = getattr(args, "scope_approval_source", None)
+    spec_sha = getattr(args, "expected_task_spec_sha256", None)
+    head = getattr(args, "expected_workspace_head", None)
+    if not preview and apply_sha is None:
+        if approved or any(value is not None for value in (source, spec_sha, head)):
+            raise StateError("scope amendment options require an explicit preview or apply")
+        return None
+    if preview and apply_sha is not None:
+        raise StateError("scope amendment preview and apply are mutually exclusive")
+    if not approved or not source or not source.strip() or not spec_sha or not head:
+        raise StateError("scope amendment requires explicit approval and exact revision and head")
+    if apply_sha is not None and not apply_sha:
+        raise StateError("scope amendment apply requires the preview digest")
+    return {
+        "approved": True,
+        "approval_source": source,
+        "expected_task_spec_sha256": spec_sha,
+        "expected_workspace_head": head,
+        "expected_amendment_sha256": apply_sha,
+    }
+
+
 def _command_mutates(args: argparse.Namespace) -> bool:
     command = args.command
+    if command == "orphan-resume":
+        amendment = _orphan_scope_amendment_request(args)
+        return amendment is None or amendment["expected_amendment_sha256"] is not None
     if command == "worktree-hygiene":
         return bool(args.write_plan or args.apply_plan)
     if command == "state-root-artifacts":
@@ -2392,6 +2429,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 value = store.heartbeat(args.run_id, args.worker)
         elif args.command == "orphan-resume":
+            amendment = _orphan_scope_amendment_request(args)
             value = dispatcher.resume_orphaned_run(
                 args.run_id,
                 worker_id=args.worker,
@@ -2400,6 +2438,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_plan_sha256=args.expected_plan_sha256,
                 expected_envelope_sha256=args.expected_envelope_sha256,
                 resource_db=DEFAULT_GRABOWSKI_RESOURCE_DB,
+                **({"scope_amendment": amendment} if amendment is not None else {}),
             )
         elif args.command == "claim-expand":
             value = dispatcher.expand_claim(

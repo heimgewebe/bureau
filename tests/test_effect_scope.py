@@ -138,6 +138,54 @@ def test_command_effect_scope_is_explicit_and_fails_closed() -> None:
     assert bureau_cli._command_effect_scope(unknown) == "registry_mutation"
 
 
+def test_scope_amendment_preview_and_apply_effects() -> None:
+    digest = "a" * 64
+    base = [
+        "orphan-resume", "BUR-RUN-test", "--worker", "worker",
+        "--expected-updated-at", "2026-08-20T00:00:00Z",
+        "--expected-task-sha256", digest,
+        "--expected-plan-sha256", digest,
+        "--expected-envelope-sha256", digest,
+    ]
+    bound = [
+        "--expected-task-spec-sha256", "b" * 64,
+        "--expected-workspace-head", "c" * 40,
+        "--approve-scope-amendment", "--scope-approval-source", "owner-order",
+    ]
+    preview = bureau_cli.parser().parse_args(base + bound + ["--scope-amendment-preview"])
+    apply = bureau_cli.parser().parse_args(
+        base + bound + ["--scope-amendment-apply", "d" * 64]
+    )
+    assert bureau_cli._command_effect_scope(preview) == "read_only"
+    assert bureau_cli._command_effect_scope(apply) == "coordination_state_mutation"
+    assert bureau_cli._orphan_scope_amendment_request(preview) == {
+        "approved": True,
+        "approval_source": "owner-order",
+        "expected_task_spec_sha256": "b" * 64,
+        "expected_workspace_head": "c" * 40,
+        "expected_amendment_sha256": None,
+    }
+    assert bureau_cli._orphan_scope_amendment_request(apply)[
+        "expected_amendment_sha256"
+    ] == "d" * 64
+    assert bureau_cli._orphan_scope_amendment_request(
+        bureau_cli.parser().parse_args(base)
+    ) is None
+    for flags in (
+        ["--scope-amendment-preview"],
+        ["--scope-amendment-apply", digest],
+        bound,
+        bound + ["--scope-amendment-apply", ""],
+    ):
+        args = bureau_cli.parser().parse_args(base + flags)
+        try:
+            bureau_cli._command_effect_scope(args)
+        except bureau_cli.StateError:
+            pass
+        else:
+            raise AssertionError("incomplete scope amendment must fail closed")
+
+
 def test_lifecycle_reconcile_apply_uses_canonical_coordination_store(
     registry_factory, tmp_path: Path, monkeypatch, capsys
 ) -> None:

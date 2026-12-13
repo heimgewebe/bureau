@@ -6211,6 +6211,196 @@ def test_orphan_resume_reloads_authoritative_task_spec_before_effect(
     assert unchanged["reservations"] == []
 
 
+def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revision_case="add"):
+    from datetime import datetime, timedelta, timezone
+
+    root = registry_factory(1, mode="write")
+    for name in ("leased-component", "provider-catalog.json", "other.json"):
+        (root / name).write_text("{}")
+    task_id = prepare_coordinated_registry(root)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    store.import_registry_task_specs(registry)
+    dispatcher = Dispatcher(registry, store)
+    intent = dispatcher.claim_intent(
+        "operator", ("repository",), task_id=task_id,
+        approved=True, approval_source="scope amendment regression",
+    )["intent"]
+    binding, database = coordinated_lease_database(tmp_path / "lease-db", intent)
+    claimed = dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    run_id = claimed["run"]["run_id"]
+    bureau_v2.create_workspace(
+        registry, store, run_id, Path(intent["workspace"]["workspace_path"]).parent
+    )
+    now = datetime.now(timezone.utc)
+    future = now + timedelta(hours=2)
+
+    class ExpiredClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return future.astimezone(tz) if tz else future.replace(tzinfo=None)
+
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
+            ((now - timedelta(hours=1)).isoformat(), run_id),
+        )
+    with monkeypatch.context() as clock:
+        clock.setattr(bureau_v2, "datetime", ExpiredClock)
+        result = store.reconcile_periodic_runs(resource_db=database)
+    assert result["orphaned"] == [run_id]
+    orphaned = store.run(run_id)
+    current = store.task_spec(task_id)
+    assert current is not None
+    revised = json.loads(json.dumps(current["spec"]))
+    new_key = f"path:{root / 'provider-catalog.json'}"
+    paths = revised["execution"]["grabowski_resources"]
+    if revision_case == "remove":
+        paths[:] = [new_key]
+    elif revision_case == "directory":
+        paths.append(f"path:{root / 'registry'}")
+    elif revision_case == "outside":
+        paths.append(f"path:{root.parent / 'unrelated'}")
+    else:
+        paths.append(new_key)
+    if revision_case == "other_semantics":
+        revised["priority"]["rank"] += 1
+    # Test fixture for the existing StateStore publication transaction.
+    # This is not a production approval receipt.
+    store.put_task_spec(
+        revised, idempotency_key="operator-intake:" + "a" * 64,
+        expected_revision=current["revision"],
+        source="operator-intake-reviewed-proposal",
+    )
+    current = store.task_spec(task_id)
+    assert current is not None
+    assert current["revision"] > 1
+    workspace = Path(orphaned["workspace_path"])
+    request = {
+        "expected_task_spec_sha256": current["spec_sha256"],
+        "expected_workspace_head": git_output(workspace, "rev-parse", "HEAD"),
+        "approved": True,
+        "approval_source": "scope amendment regression",
+        "expected_amendment_sha256": None,
+    }
+    arguments = {
+        "worker_id": orphaned["worker_id"],
+        "expected_updated_at": orphaned["updated_at"],
+        "expected_task_sha256": orphaned["task_sha256"],
+        "expected_plan_sha256": orphaned["plan_sha256"],
+        "expected_envelope_sha256": orphaned["envelope_sha256"],
+        "resource_db": database,
+        "scope_amendment": request,
+    }
+    return store, dispatcher, orphaned, intent, database, new_key, arguments
+
+
+def test_orphan_scope_amendment_preserves_identity_and_original_envelope(
+    registry_factory, tmp_path, monkeypatch
+):
+    store, dispatcher, orphaned, original, database, new_key, arguments = (
+        _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch)
+    )
+    run_id = orphaned["run_id"]
+    prior_envelope = json.loads(store.envelope_path(run_id).read_text())
+    prior_issuance = store.claim_intent_issuance(run_id)
+    preview = dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert preview["status"] == "scope-amendment-preview"
+    assert preview["amendment"]["added_resource_keys"] == [new_key]
+    assert preview["intent"]["required_resource_keys"] == sorted(
+        [*original["required_resource_keys"], new_key]
+    )
+    assert store.run(run_id) == orphaned
+    arguments["scope_amendment"]["expected_amendment_sha256"] = (
+        preview["amendment"]["amendment_sha256"]
+    )
+    # Acquiring the complete new generation is the Grabowski adapter's
+    # responsibility. This isolated fixture materializes its exact lease rows.
+    _, successor_db = coordinated_lease_database(tmp_path / "successor-db", preview["intent"])
+    with sqlite3.connect(successor_db) as source:
+        rows = source.execute("SELECT * FROM leases").fetchall()
+    with sqlite3.connect(database) as target:
+        target.execute("DELETE FROM leases")
+        target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    resumed = dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert resumed["status"] == "resumed", resumed
+    current = resumed["run"]
+    assert current["state"] == "assigned"
+    for field in ("run_id", "worker_id", "attempt", "workspace_path", "workspace_branch",
+                  "plan_sha256", "dispatch_request_id", "created_at"):
+        assert current[field] == orphaned[field]
+    assert current["task_sha256"] == preview["intent"]["task_sha256"]
+    assert current["envelope_sha256"] != orphaned["envelope_sha256"]
+    assert resumed["scope_amendment"]["previous_envelope"] == prior_envelope
+    assert store.claim_intent_issuance(run_id) == prior_issuance
+    projected = json.loads(store.envelope_path(run_id).read_text())
+    assert projected["claim_intent"] == preview["intent"]
+    assert bureau_v2.legacy.sha256_json(projected) == current["envelope_sha256"]
+    status = coordinated_claim_status(store, run_id, resource_db=database)
+    assert status["lease"]["status"] == "active-bound"
+    with store.connect() as connection:
+        event = connection.execute(
+            "SELECT payload_json FROM events WHERE run_id=? "
+            "AND event_type='run-orphan-resumed' ORDER BY event_id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        assert json.loads(event["payload_json"])["scope_amendment"]["previous_envelope"] == (
+            prior_envelope
+        )
+    assert store.replay_projection()["authoritative_root_sha256"]
+
+
+@pytest.mark.parametrize("case", ["remove", "directory", "outside", "other_semantics"])
+def test_orphan_scope_amendment_rejects_non_additive_or_non_file_revision(
+    registry_factory, tmp_path, monkeypatch, case
+):
+    store, dispatcher, orphaned, _intent, _database, _key, arguments = (
+        _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, revision_case=case)
+    )
+    with pytest.raises(StateError, match="scope amendment"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
+
+
+@pytest.mark.parametrize("case", ["wrong_head", "wrong_revision", "no_approval",
+                                  "wrong_preview", "missing_lease", "extra_lease"])
+def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
+    registry_factory, tmp_path, monkeypatch, case
+):
+    store, dispatcher, orphaned, _intent, database, _key, arguments = (
+        _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch)
+    )
+    request = arguments["scope_amendment"]
+    if case == "wrong_head":
+        request["expected_workspace_head"] = "0" * 40
+    elif case == "wrong_revision":
+        request["expected_task_spec_sha256"] = "0" * 64
+    elif case == "no_approval":
+        request["approved"] = False
+    else:
+        preview = dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+        request["expected_amendment_sha256"] = preview["amendment"]["amendment_sha256"]
+        if case == "wrong_preview":
+            request["expected_amendment_sha256"] = "0" * 64
+        else:
+            missing = (
+                {preview["amendment"]["added_resource_keys"][0]}
+                if case == "missing_lease" else None
+            )
+            _, successor_db = coordinated_lease_database(
+                tmp_path / "successor-db", preview["intent"], omit=missing
+            )
+            with sqlite3.connect(successor_db) as source:
+                rows = source.execute("SELECT * FROM leases").fetchall()
+            if case == "extra_lease":
+                rows.append((f"path:{tmp_path / 'extra'}", *rows[0][1:]))
+            with sqlite3.connect(database) as target:
+                target.execute("DELETE FROM leases")
+                target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    with pytest.raises(StateError, match="scope amendment|orphan resume lease"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
+
+
 def test_orphan_resume_honors_runtime_drift_gate_before_effect(
     registry_factory, tmp_path, monkeypatch
 ):

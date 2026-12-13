@@ -1817,7 +1817,7 @@ def record_manual_acceptance_progress(
         raise legacy.StateError("exactly one evidence item or prior run is required")
     with store.immediate() as connection:
         run, envelope = _progress_run_envelope(store, connection, run_id)
-        if run.get("state") not in {"assigned", "running"} or run.get("worker_id") != worker_id:
+        if run.get("state") not in ACTIVE_CLOSEOUT_STATES or run.get("worker_id") != worker_id:
             raise legacy.StateError("manual progress requires the active producer's run")
         task = envelope.get("task")
         if not isinstance(task, Mapping):

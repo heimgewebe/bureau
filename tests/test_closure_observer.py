@@ -612,6 +612,42 @@ def test_incremental_manual_progress_preserves_disjoint_items_and_requires_authe
     assert store.run(run["run_id"])["state"] == "assigned"
 
 
+def test_verifying_run_can_record_manual_progress_without_bypassing_authentication(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, run, bundle, path = _manual_production_fixture(
+        registry_factory, tmp_path, monkeypatch, second=True
+    )
+    # Model the existing external-success transition in this isolated test store.
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE runs SET state='verifying' WHERE run_id=?", (run["run_id"],)
+        )
+    item = {**bundle["evidence"]["manual"], "criterion_id": "manual-second"}
+    with pytest.raises(StateError, match="active producer"):
+        record_manual_acceptance_progress(
+            store, run["run_id"], "manual-second", worker_id="other", item=item,
+        )
+    recorded = record_manual_acceptance_progress(
+        store, run["run_id"], "manual-second", worker_id=run["worker_id"], item=item,
+    )
+    assert recorded["requires_independent_authentication"] is True
+    assert json.loads(path.read_text())["evidence"]["manual-second"] == item
+    assert reconcile_state_evidence(registry, store, now=NOW)["terminalized_count"] == 0
+    assert store.run(run["run_id"])["state"] == "verifying"
+    assert store.run(run["run_id"])["envelope_sha256"] == run["envelope_sha256"]
+    authenticated = record_manual_acceptance_authentication(
+        store, run["run_id"], "manual-second",
+        expected_evidence_sha256=recorded["evidence_sha256"], reviewer="independent",
+    )
+    assert authenticated["authentication"]["criterion_id"] == "manual-second"
+    fail_run(store, run["run_id"], "PARTIAL")
+    with pytest.raises(StateError, match="active producer"):
+        record_manual_acceptance_progress(
+            store, run["run_id"], "manual-second", worker_id=run["worker_id"], item=item,
+        )
+
+
 def test_failed_manual_progress_retains_attested_source_and_reuses_only_exact_item(
     registry_factory, tmp_path, monkeypatch
 ):

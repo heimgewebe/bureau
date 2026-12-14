@@ -3721,41 +3721,48 @@ def _orphan_scope_amendment(
     request: dict[str, Any],
     resource_db: Path,
 ) -> dict[str, Any]:
-    """Derive a single additive successor from the authoritative TaskSpec revision."""
+    """Derive a fresh exact-scope or additive successor of a proven orphan."""
     original = envelope["claim_intent"]
     _validate_coordinated_claim_intent(original)
     current = task_specs.get_current(connection, task.id)
     if (
-        current is None or current["parent_revision"] is None
+        current is None
         or current["spec_sha256"] != request["expected_task_spec_sha256"]
         or task_specs.task_spec_digest(task.raw) != current["spec_sha256"]
     ):
         raise legacy.StateError("scope amendment current TaskSpec revision differs")
-    parent = task_specs.get_revision(connection, task.id, current["parent_revision"])
     before = envelope["task"]
-    if (
-        task_revision_sha256(before) != row["task_sha256"]
-        or task_revision_sha256(parent["spec"]) != row["task_sha256"]
-    ):
-        raise legacy.StateError("scope amendment requires the exact parent TaskSpec")
-    # The existing reviewed TaskSpec publication supplies the new revision.
-    # A source label alone is not approval; the explicit operator admission
-    # below and the exact native revision/mutation identities are mandatory.
-    mutations = connection.execute(
-        "SELECT idempotency_key,expected_revision,requested_sha256 "
-        "FROM task_spec_mutations WHERE task_id=? AND resulting_revision=?",
-        (task.id, current["revision"]),
-    ).fetchall()
-    if (
-        current["source"] not in {
-            "operator-intake-authorized-proposal", "operator-intake-reviewed-proposal",
-        }
-        or len(mutations) != 1
-        or mutations[0]["expected_revision"] != parent["revision"]
-        or mutations[0]["requested_sha256"] != current["spec_sha256"]
-        or not re.fullmatch(r"operator-intake:[0-9a-f]{64}", mutations[0]["idempotency_key"])
-    ):
-        raise legacy.StateError("scope amendment requires a reviewed TaskSpec publication")
+    if task_revision_sha256(before) != row["task_sha256"]:
+        raise legacy.StateError("scope amendment original TaskSpec differs")
+    same_scope = task.sha256 == row["task_sha256"]
+    if same_scope:
+        # A proven expired run may need a new generation even when its
+        # reviewed scope has not changed. No TaskSpec publication is needed.
+        parent = current
+        publication_idempotency_key = None
+    else:
+        if current["parent_revision"] is None:
+            raise legacy.StateError("scope amendment requires the exact parent TaskSpec")
+        parent = task_specs.get_revision(connection, task.id, current["parent_revision"])
+        if task_revision_sha256(parent["spec"]) != row["task_sha256"]:
+            raise legacy.StateError("scope amendment requires the exact parent TaskSpec")
+        # A source label alone is not approval; require the native reviewed revision.
+        mutations = connection.execute(
+            "SELECT idempotency_key,expected_revision,requested_sha256 "
+            "FROM task_spec_mutations WHERE task_id=? AND resulting_revision=?",
+            (task.id, current["revision"]),
+        ).fetchall()
+        if (
+            current["source"] not in {
+                "operator-intake-authorized-proposal", "operator-intake-reviewed-proposal",
+            }
+            or len(mutations) != 1
+            or mutations[0]["expected_revision"] != parent["revision"]
+            or mutations[0]["requested_sha256"] != current["spec_sha256"]
+            or not re.fullmatch(r"operator-intake:[0-9a-f]{64}", mutations[0]["idempotency_key"])
+        ):
+            raise legacy.StateError("scope amendment requires a reviewed TaskSpec publication")
+        publication_idempotency_key = mutations[0]["idempotency_key"]
     old_keys = before["execution"].get("grabowski_resources")
     new_keys = task.execution.get("grabowski_resources")
     if any(
@@ -3766,7 +3773,14 @@ def _orphan_scope_amendment(
     ):
         raise legacy.StateError("scope amendment requires exact path lists")
     added = sorted(set(new_keys) - set(old_keys))
-    if (
+    if same_scope:
+        if (
+            old_keys != new_keys
+            or required_keys != original["required_resource_keys"]
+            or not set(new_keys).issubset(required_keys)
+        ):
+            raise legacy.StateError("scope amendment unchanged scope differs from original")
+    elif (
         not added or not set(old_keys) < set(new_keys)
         or sorted(old_keys) != original["required_resource_keys"]
         or sorted(new_keys) != required_keys
@@ -3794,6 +3808,10 @@ def _orphan_scope_amendment(
         or _git(path, "status", "--porcelain", "--untracked-files=all").stdout
     ):
         raise legacy.StateError("scope amendment retained workspace changed")
+    # The unchanged case may preserve an already required, registry-derived
+    # canonical repository guard, but never introduce another broad resource.
+    if same_scope and set(required_keys) - set(new_keys) - {f"repo:{repository}"}:
+        raise legacy.StateError("scope amendment unchanged derived scope is unsupported")
     for key in new_keys:
         if not key.startswith("path:"):
             raise legacy.StateError("scope amendment forbids broad resource keys")
@@ -3833,6 +3851,34 @@ def _orphan_scope_amendment(
         or evidence.get("lease_binding_sha256") != binding.get("lease_binding_sha256")
     ):
         raise legacy.StateError("scope amendment requires proven original lease expiry")
+    if same_scope:
+        # The periodic reconciliation event already proved expiry under the
+        # resource writer barrier. Verify that exact historical binding, not
+        # a reconstructed current lease row, before authorizing a successor.
+        material = {key: value for key, value in binding.items()
+                    if key != "lease_binding_sha256"}
+        snapshots = binding.get("lease_snapshots")
+        observed_at = evidence.get("observed_at")
+        try:
+            orphan_observed_at_unix = int(legacy.parse_time(observed_at).timestamp())
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise legacy.StateError("scope amendment orphan observation is invalid") from exc
+        if (
+            binding.get("task_id") != task.id
+            or binding.get("lease_binding_sha256") != runtime_refresh.sha256_bytes(
+                runtime_refresh.canonical_bytes(material)
+            )
+            or not isinstance(snapshots, list)
+            or not all(isinstance(item, dict) for item in snapshots)
+            or [item.get("resource_key") for item in snapshots] != required_keys
+            or any(
+                item.get("owner_id") != original["lease_owner_id"]
+                or type(item.get("expires_at_unix")) is not int
+                or item["expires_at_unix"] > orphan_observed_at_unix
+                for item in snapshots
+            )
+        ):
+            raise legacy.StateError("scope amendment original expiry binding is invalid")
     approval, decision = _coordinated_claim_approval(
         task, worker_id=row["worker_id"], run_id=row["run_id"], approved=True,
         break_glass=False, source=request["approval_source"],
@@ -3849,13 +3895,19 @@ def _orphan_scope_amendment(
         "task_spec_sha256": current["spec_sha256"],
         "task_revision": current["revision"],
         "task_sha256": task.sha256,
-        "publication_idempotency_key": mutations[0]["idempotency_key"],
+        "publication_idempotency_key": publication_idempotency_key,
         "orphan_event_id": orphan["event_id"],
         "workspace_head": request["expected_workspace_head"],
         "added_resource_keys": added,
         "required_resource_keys": required_keys,
         "open_pr_nonconflict": open_pr_scope,
     }
+    if same_scope:
+        transition.update({
+            "same_scope": True,
+            "previous_lease_binding_sha256": binding["lease_binding_sha256"],
+            "orphan_observed_at_unix": orphan_observed_at_unix,
+        })
     successor_approval = {
         **approval.as_dict(),
         "orphan_scope_amendment": transition,
@@ -8471,6 +8523,20 @@ class Dispatcher(legacy.Dispatcher):
                     raise legacy.StateError(
                         f"orphan resume lease validation failed: {exc.code}"
                     ) from exc
+
+            if (
+                successor is not None and not preview_scope
+                and successor["amendment"].get("same_scope") is True
+                and (
+                    normalized_lease is None
+                    or any(
+                        not successor["amendment"]["orphan_observed_at_unix"]
+                        <= item["acquired_at_unix"] <= normalized_lease["observed_at_unix"]
+                        for item in normalized_lease["lease_snapshots"]
+                    )
+                )
+            ):
+                raise legacy.StateError("scope amendment requires a fresh lease generation")
 
             if preflight and recovery is not None and _same_run_own_pr_recovery_observation(
                 task, recovery_state,

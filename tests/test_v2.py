@@ -6217,6 +6217,15 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     root = registry_factory(1, mode="write")
     for name in ("leased-component", "provider-catalog.json", "other.json"):
         (root / name).write_text("{}")
+    if revision_case == "unchanged-repo":
+        resource_path = root / "registry/resources/1.json"
+        resource = json.loads(resource_path.read_text())
+        resource["grabowski_key"] = f"repo:{root}"
+        resource_path.write_text(json.dumps(resource))
+        task_path = next((root / "registry/tasks").glob("*.json"))
+        spec = json.loads(task_path.read_text())
+        spec["claims"][0]["resource"] = "repo"
+        task_path.write_text(json.dumps(spec))
     task_id = prepare_coordinated_registry(root)
     registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
     store.import_registry_task_specs(registry)
@@ -6254,26 +6263,27 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     revised = json.loads(json.dumps(current["spec"]))
     new_key = f"path:{root / 'provider-catalog.json'}"
     paths = revised["execution"]["grabowski_resources"]
-    if revision_case == "remove":
-        paths[:] = [new_key]
-    elif revision_case == "directory":
-        paths.append(f"path:{root / 'registry'}")
-    elif revision_case == "outside":
-        paths.append(f"path:{root.parent / 'unrelated'}")
-    else:
-        paths.append(new_key)
-    if revision_case == "other_semantics":
-        revised["priority"]["rank"] += 1
-    # Test fixture for the existing StateStore publication transaction.
-    # This is not a production approval receipt.
-    store.put_task_spec(
-        revised, idempotency_key="operator-intake:" + "a" * 64,
-        expected_revision=current["revision"],
-        source="operator-intake-reviewed-proposal",
-    )
-    current = store.task_spec(task_id)
-    assert current is not None
-    assert current["revision"] > 1
+    if revision_case not in {"unchanged", "unchanged-repo"}:
+        if revision_case == "remove":
+            paths[:] = [new_key]
+        elif revision_case == "directory":
+            paths.append(f"path:{root / 'registry'}")
+        elif revision_case == "outside":
+            paths.append(f"path:{root.parent / 'unrelated'}")
+        else:
+            paths.append(new_key)
+        if revision_case == "other_semantics":
+            revised["priority"]["rank"] += 1
+        # Test fixture for the existing StateStore publication transaction.
+        # This is not a production approval receipt.
+        store.put_task_spec(
+            revised, idempotency_key="operator-intake:" + "a" * 64,
+            expected_revision=current["revision"],
+            source="operator-intake-reviewed-proposal",
+        )
+        current = store.task_spec(task_id)
+        assert current is not None
+        assert current["revision"] > 1
     workspace = Path(orphaned["workspace_path"])
     request = {
         "expected_task_spec_sha256": current["spec_sha256"],
@@ -6397,6 +6407,103 @@ def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
                 target.execute("DELETE FROM leases")
                 target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     with pytest.raises(StateError, match=r"scope amendment|orphan resume lease"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
+
+
+@pytest.mark.parametrize("with_repo_guard", [False, True])
+def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
+    registry_factory, tmp_path, monkeypatch, with_repo_guard
+):
+    from datetime import datetime, timedelta, timezone
+
+    store, dispatcher, orphaned, original, database, _new_key, arguments = (
+        _scope_amendment_fixture(
+            registry_factory, tmp_path, monkeypatch,
+            revision_case="unchanged-repo" if with_repo_guard else "unchanged",
+        )
+    )
+    run_id = orphaned["run_id"]
+    prior_envelope = json.loads(store.envelope_path(run_id).read_text())
+    prior_issuance = store.claim_intent_issuance(run_id)
+    prior_spec = store.task_spec(orphaned["task_id"])
+    # The historical snapshots stay in the original envelope. Live-table
+    # history may have been reclaimed by the time the owner requests recovery.
+    with sqlite3.connect(database) as target:
+        target.execute("DELETE FROM leases")
+    preview = dispatcher.resume_orphaned_run(run_id, **arguments)
+    amendment = preview["amendment"]
+    assert preview["status"] == "scope-amendment-preview"
+    assert amendment["same_scope"] is True
+    assert amendment["added_resource_keys"] == []
+    assert preview["intent"]["required_resource_keys"] == original["required_resource_keys"]
+    assert amendment["previous_lease_binding_sha256"] == (
+        prior_envelope["lease_binding"]["lease_binding_sha256"]
+    )
+    assert preview["intent"]["intent_sha256"] != original["intent_sha256"]
+    if with_repo_guard:
+        assert f"repo:{original['workspace']['repository']}" in original["required_resource_keys"]
+    assert store.run(run_id) == orphaned
+    arguments["scope_amendment"]["expected_amendment_sha256"] = amendment["amendment_sha256"]
+    with pytest.raises(StateError, match="orphan resume lease"):
+        dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert store.run(run_id) == orphaned
+
+    recovered_at = datetime.fromtimestamp(
+        amendment["orphan_observed_at_unix"] + 30, timezone.utc,
+    )
+    class RecoveryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return recovered_at.astimezone(tz) if tz else recovered_at.replace(tzinfo=None)
+
+    monkeypatch.setattr(bureau_v2, "datetime", RecoveryClock)
+    monkeypatch.setattr(bureau_v2.runtime_refresh, "utc_now", lambda: recovered_at)
+    _, successor_db = coordinated_lease_database(tmp_path / "successor-db", preview["intent"])
+    with sqlite3.connect(successor_db) as source:
+        rows = source.execute("SELECT * FROM leases").fetchall()
+    # New metadata alone must not relabel an old generation as fresh.
+    with sqlite3.connect(database) as target:
+        target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        target.execute("UPDATE leases SET expires_at_unix=?",
+                       (int((recovered_at + timedelta(hours=1)).timestamp()),))
+    with pytest.raises(StateError, match="fresh lease generation"):
+        dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert store.run(run_id) == orphaned
+    with sqlite3.connect(database) as target:
+        target.execute("UPDATE leases SET acquired_at_unix=?,updated_at_unix=?",
+                       (int(recovered_at.timestamp()), int(recovered_at.timestamp())))
+    resumed = dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert resumed["status"] == "resumed", resumed
+    current = resumed["run"]
+    assert current["state"] == "assigned"
+    for field in ("run_id", "worker_id", "attempt", "workspace_path", "workspace_branch",
+                  "task_sha256", "plan_sha256", "dispatch_request_id", "created_at"):
+        assert current[field] == orphaned[field]
+    assert current["envelope_sha256"] != orphaned["envelope_sha256"]
+    assert resumed["scope_amendment"]["previous_envelope"] == prior_envelope
+    assert store.claim_intent_issuance(run_id) == prior_issuance
+    assert store.task_spec(orphaned["task_id"]) == prior_spec
+    assert coordinated_claim_status(store, run_id, resource_db=database)["lease"]["status"] == (
+        "active-bound"
+    )
+    assert store.replay_projection()["authoritative_root_sha256"]
+
+
+def test_orphan_same_scope_successor_requires_authentic_expiry_event(
+    registry_factory, tmp_path, monkeypatch
+):
+    store, dispatcher, orphaned, _intent, _database, _key, arguments = (
+        _scope_amendment_fixture(
+            registry_factory, tmp_path, monkeypatch, revision_case="unchanged",
+        )
+    )
+    with store.immediate() as connection:
+        connection.execute(
+            "UPDATE events SET payload_json=? WHERE run_id=? AND event_type='run-orphaned'",
+            (json.dumps({"source": "manual"}), orphaned["run_id"]),
+        )
+    with pytest.raises(StateError, match="proven original lease expiry"):
         dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
     assert store.run(orphaned["run_id"]) == orphaned
 

@@ -4109,6 +4109,10 @@ def _coordinated_grabowski_resource_keys(
             )
         expected_broad_key = f"repo:{repository}"
         broad_key = resource.grabowski_key
+        if declared and broad_key != expected_broad_key:
+            # Custom registered guards remain required; only the implicit
+            # canonical repository key is eligible for file projection.
+            continue
         if broad_key is not None and broad_key != expected_broad_key:
             raise legacy.StateError(
                 f"open PR nonconflict repository lease differs for {resource_id}"

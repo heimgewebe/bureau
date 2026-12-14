@@ -10640,6 +10640,27 @@ def test_declared_multirepo_projection_preserves_broad_or_unsafe_scope(tmp_path,
         assert scope["requested_scopes"]["repo.secondary"]["classification"] == "scope-required"
 
 
+@pytest.mark.parametrize("with_pr", [False, True])
+def test_declared_multirepo_preserves_custom_registered_repo_guard(tmp_path, with_pr):
+    from dataclasses import replace
+
+    task, registry, _, expected = _declared_multirepo_fixture(tmp_path)
+    custom_key = "component:secondary-guard"
+    registry.resources["repo.secondary"] = replace(
+        registry.resources["repo.secondary"], grabowski_key=custom_key,
+    )
+    reservations = (
+        [_declared_multirepo_pr("repo.secondary", "other.py")] if with_pr else []
+    )
+    scope = bureau_v2._task_open_pr_scope_assessment(
+        task, reservations, registry, declared_repo_scopes=True,
+    )
+    assert scope["requested_scopes"]["repo.secondary"]["classification"] == "scope-ready"
+    assert bureau_v2._coordinated_grabowski_resource_keys(
+        registry.resources, task, scope
+    ) == expected | {custom_key}
+
+
 @pytest.mark.parametrize("legacy_issuance", [False, True])
 def test_declared_multirepo_coordinated_intent_and_commit(
     registry_factory, tmp_path, monkeypatch, legacy_issuance,

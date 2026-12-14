@@ -6486,8 +6486,12 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     if revision_case == "unchanged-multirepo":
         assert "host:test-node" in original["required_resource_keys"]
         assert f"path:{tmp_path / 'secondary-repo/edit.py'}" in original["required_resource_keys"]
-        assert bureau_v2._uses_declared_repo_scope_projection(preview["intent"]["operator_approval"])
-    assert amendment["workspace_preimage"]["head"] == arguments["scope_amendment"]["expected_workspace_head"]
+        assert bureau_v2._uses_declared_repo_scope_projection(
+            preview["intent"]["operator_approval"]
+        )
+    assert amendment["workspace_preimage"]["head"] == (
+        arguments["scope_amendment"]["expected_workspace_head"]
+    )
     if dirty:
         assert amendment["retained_patch"]["paths"] == ["leased-component"]
         assert amendment["retained_patch"]["previous_run_id"] == run_id

@@ -280,6 +280,7 @@ class Dispatcher(_BaseDispatcher):
         *,
         projection_resource: str | None = None,
         initiative_registry: legacy.Registry | None = None,
+        declared_repo_scopes: bool = False,
     ) -> list[str]:
         reasons = super().reasons(
             task,
@@ -289,6 +290,7 @@ class Dispatcher(_BaseDispatcher):
             overlays,
             projection_resource=projection_resource,
             initiative_registry=initiative_registry,
+            declared_repo_scopes=declared_repo_scopes,
         )
         assessment = _broad_scope_assessment(
             task,

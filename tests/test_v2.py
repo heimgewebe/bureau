@@ -10515,3 +10515,203 @@ def test_claim_next_followup_baseline_requires_native_pickup(
     else:
         claimed = dispatcher.claim_next("worker", ("repository",), reconcile_first=False)
         assert claimed["envelope"]["baseline_commit"] == historical
+
+
+def _declared_multirepo_fixture(tmp_path, *, extra_keys=(), alias=False):
+    from types import SimpleNamespace
+
+    roots = (tmp_path / "primary", tmp_path / "secondary")
+    for root in roots:
+        root.mkdir()
+        (root / "edit.py").write_text("pass\n")
+    primary, secondary = roots
+    files = [f"path:{root / 'edit.py'}" for root in roots]
+    execution = {
+        "mode": "interactive-agent",
+        "policy": "review-before-effect",
+        "working_repository": str(primary),
+        "grabowski_resources": [*files, *extra_keys],
+    }
+    resources = {
+        key: legacy.Resource(key, "git-repository", None, None, str(root), None, f"repo:{root}")
+        for key, root in zip(("repo.primary", "repo.secondary"), roots, strict=True)
+    }
+    claims = [
+        legacy.Claim("repo.primary", "write", isolation="worktree"),
+        legacy.Claim("repo.secondary", "write"),
+    ]
+    if alias:
+        resources["component.secondary"] = legacy.Resource(
+            "component.secondary", "component", "repo.secondary", None,
+            None, None, f"repo:{secondary}",
+        )
+        claims.append(legacy.Claim("component.secondary", "read"))
+    raw = {"id": "MULTI-TEST", "execution": execution, "claims": [c.as_dict() for c in claims]}
+    task = legacy.Task(
+        id="MULTI-TEST", initiative="TEST", title="Multi-repo scope", state="ready",
+        depends_on=(), capabilities=(), lane="now", rank=1, execution=execution,
+        claims=tuple(claims), acceptance=(), raw=raw, sha256="0" * 64,
+    )
+    return task, SimpleNamespace(resources=resources, tasks={}), roots, set(files)
+
+
+def _declared_multirepo_pr(resource, path, *, complete=True):
+    return bureau_v2.OpenPullRequestReservation(
+        run_id=f"pr:{resource}:1", resource=resource, mode="write-blocker", amount=1,
+        repository=f"test/{resource}", number=1, file_scope_complete=complete,
+        changed_paths=(path,), changed_file_count=1,
+    )
+
+
+@pytest.mark.parametrize("with_pr", [False, True])
+def test_declared_multirepo_projection_independent_of_open_prs(tmp_path, with_pr):
+    task, registry, roots, expected = _declared_multirepo_fixture(tmp_path)
+    reservations = (
+        [_declared_multirepo_pr(key, "other.py") for key in registry.resources]
+        if with_pr else []
+    )
+    scope = bureau_v2._task_open_pr_scope_assessment(
+        task, reservations, registry, declared_repo_scopes=True,
+    )
+    assert scope["requires_evidence"] is True
+    assert bureau_v2._uses_declared_repo_scope_projection({"open_pr_nonconflict": scope})
+    assert set(scope["requested_scopes"]) == set(registry.resources)
+    assert all(
+        item["classification"] == "scope-ready" and item["paths"] == ["edit.py"]
+        for item in scope["requested_scopes"].values()
+    )
+    assert all(
+        item["classification"] == "scope-proven-disjoint" for item in scope["reservations"]
+    )
+    assert bureau_v2._coordinated_grabowski_resource_keys(
+        registry.resources, task, scope
+    ) == expected
+    # A legacy, already issued intent keeps its original broad lease contract.
+    old = bureau_v2._task_open_pr_scope_assessment(task, [], registry)
+    assert not old["requires_evidence"]
+    assert not bureau_v2._uses_declared_repo_scope_projection({"open_pr_nonconflict": old})
+    assert bureau_v2._coordinated_grabowski_resource_keys(
+        registry.resources, task, old
+    ) == expected | {f"repo:{root}" for root in roots}
+
+
+@pytest.mark.parametrize("complete,path,classification", [
+    (True, "edit.py", "scope-conflict"),
+    (False, "other.py", "repository-blocked"),
+])
+def test_declared_multirepo_projection_keeps_pr_conflict_checks(
+    tmp_path, complete, path, classification,
+):
+    task, registry, _, _ = _declared_multirepo_fixture(tmp_path)
+    pr = _declared_multirepo_pr("repo.secondary", path, complete=complete)
+    scope = bureau_v2._task_open_pr_scope_assessment(
+        task, [pr], registry, declared_repo_scopes=True,
+    )
+    assert scope["reservations"][0]["classification"] == classification
+
+
+@pytest.mark.parametrize(
+    "case", ["explicit", "alias", "unbound", "symlink", "directory", "hardlink"],
+)
+def test_declared_multirepo_projection_preserves_broad_or_unsafe_scope(tmp_path, case):
+    task, registry, roots, expected = _declared_multirepo_fixture(tmp_path, alias=case == "alias")
+    primary, secondary = roots
+    if case == "explicit":
+        task.execution["grabowski_resources"].append(f"repo:{secondary}")
+    elif case == "unbound":
+        task.execution["grabowski_resources"].append(f"path:{tmp_path / 'outside.py'}")
+    elif case == "symlink":
+        (secondary / "edit.py").unlink()
+        (secondary / "edit.py").symlink_to(primary / "edit.py")
+    elif case == "directory":
+        (secondary / "edit.py").unlink()
+        (secondary / "edit.py").mkdir()
+    elif case == "hardlink":
+        (secondary / "other.py").hardlink_to(secondary / "edit.py")
+    scope = bureau_v2._task_open_pr_scope_assessment(
+        task, [], registry, declared_repo_scopes=True,
+    )
+    keys = bureau_v2._coordinated_grabowski_resource_keys(registry.resources, task, scope)
+    assert f"repo:{secondary}" in keys
+    assert expected <= keys
+    if case == "unbound":
+        assert f"repo:{primary}" in keys
+    if case in {"explicit", "symlink", "directory", "hardlink"}:
+        assert scope["requested_scopes"]["repo.secondary"]["classification"] == "scope-required"
+
+
+@pytest.mark.parametrize("with_pr", [False, True])
+def test_declared_multirepo_preserves_custom_registered_repo_guard(tmp_path, with_pr):
+    from dataclasses import replace
+
+    task, registry, _, expected = _declared_multirepo_fixture(tmp_path)
+    custom_key = "component:secondary-guard"
+    registry.resources["repo.secondary"] = replace(
+        registry.resources["repo.secondary"], grabowski_key=custom_key,
+    )
+    reservations = (
+        [_declared_multirepo_pr("repo.secondary", "other.py")] if with_pr else []
+    )
+    scope = bureau_v2._task_open_pr_scope_assessment(
+        task, reservations, registry, declared_repo_scopes=True,
+    )
+    assert scope["requested_scopes"]["repo.secondary"]["classification"] == "scope-ready"
+    assert bureau_v2._coordinated_grabowski_resource_keys(
+        registry.resources, task, scope
+    ) == expected | {custom_key}
+
+
+@pytest.mark.parametrize("legacy_issuance", [False, True])
+def test_declared_multirepo_coordinated_intent_and_commit(
+    registry_factory, tmp_path, monkeypatch, legacy_issuance,
+):
+    root = registry_factory(1, mode="write")
+    second = tmp_path / "secondary-repo"
+    second.mkdir()
+    (second / "edit.py").write_text("pass\n")
+    init_clean_origin_main(second)
+    (root / "edit.py").write_text("pass\n")
+    resource_path = root / "registry/resources/1.json"
+    resource = json.loads(resource_path.read_text())
+    resource["grabowski_key"] = f"repo:{root}"
+    resource_path.write_text(json.dumps(resource))
+    (root / "registry/resources/secondary.json").write_text(json.dumps({
+        "schema_version": 1, "id": "repo.secondary", "type": "git-repository",
+        "parent": "root", "path": str(second), "grabowski_key": f"repo:{second}",
+    }))
+    task_path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(task_path.read_text())
+    paths = [f"path:{p / 'edit.py'}" for p in (root, second)]
+    task["execution"].update({
+        "policy": "review-before-effect", "grabowski_resources": paths,
+    })
+    task["claims"] = [
+        {"resource": "repo", "mode": "write", "isolation": "worktree"},
+        {"resource": "repo.secondary", "mode": "write", "isolation": "none"},
+    ]
+    task_path.write_text(json.dumps(task))
+    init_clean_origin_main(root)
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    original = bureau_v2._task_open_pr_scope_assessment
+    with monkeypatch.context() as m:
+        if legacy_issuance:
+            def historical(*args, **kwargs):
+                kwargs.pop("declared_repo_scopes", None)
+                return original(*args, **kwargs)
+            m.setattr(bureau_v2, "_task_open_pr_scope_assessment", historical)
+        intent = dispatcher.claim_intent(
+            "operator", ("repository",), task_id=task["id"], approved=True,
+        )["intent"]
+    expected = set(paths)
+    if legacy_issuance:
+        expected.update(f"repo:{p}" for p in (root, second))
+    assert set(intent["required_resource_keys"]) == expected
+    assert bureau_v2._uses_declared_repo_scope_projection(
+        intent["operator_approval"]
+    ) is not legacy_issuance
+    binding, database = coordinated_lease_database(tmp_path / "multi-repo-leases", intent)
+    claimed = dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    handoff = bureau_v2.grabowski_handoff(registry, store, claimed["run"]["run_id"])
+    assert set(handoff["resource_keys"]) == expected
+    with store.connect() as connection:
+        assert {r.resource for r in store.reservations(connection)} >= {"repo", "repo.secondary"}

@@ -2473,8 +2473,56 @@ def _file_scope_from_pull_request(
         return False, {}, "open PR file scope digest mismatch"
     return True, scope, "complete"
 
+DECLARED_REPO_SCOPE_PROJECTION = "explicit-multi-repository-paths-v1"
+
+
+def _declared_repo_write_resources(
+    task: legacy.Task, resources: dict[str, legacy.Resource],
+) -> dict[str, legacy.Resource]:
+    if task.mode != "interactive-agent":
+        return {}
+    writers = {
+        claim.resource: resources[claim.resource]
+        for claim in task.claims
+        if claim.mode in {"write", "exclusive"}
+        and claim.resource in resources
+        and resources[claim.resource].type == "git-repository"
+    }
+    return writers if len(writers) > 1 else {}
+
+
+def _declared_repo_roots(
+    resources: dict[str, legacy.Resource],
+) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for resource in resources.values():
+        if not isinstance(resource.path, str):
+            return ()
+        root = Path(resource.path)
+        try:
+            if (
+                not root.is_absolute() or str(root) != resource.path
+                or root.resolve(strict=True) != root or not root.is_dir()
+                or any(root.is_relative_to(other) or other.is_relative_to(root) for other in roots)
+            ):
+                return ()
+        except (OSError, RuntimeError):
+            return ()
+        roots.append(root)
+    return tuple(roots)
+
+
+def _uses_declared_repo_scope_projection(approval: dict[str, Any]) -> bool:
+    proof = approval.get("open_pr_nonconflict")
+    return (
+        isinstance(proof, dict)
+        and proof.get("scope_projection") == DECLARED_REPO_SCOPE_PROJECTION
+    )
+
+
 def _task_write_scope_for_repository(
-    task: legacy.Task, resource: legacy.Resource | None
+    task: legacy.Task, resource: legacy.Resource | None,
+    *, repository_roots: tuple[Path, ...] | None = None,
 ) -> dict[str, Any]:
     base = {
         "schema_version": OPEN_PR_SCOPE_SCHEMA_VERSION,
@@ -2494,8 +2542,14 @@ def _task_write_scope_for_repository(
         return {**base, "diagnostic": "working_repository is missing"}
     repository_root = Path(resource.path).expanduser().resolve()
     working_root = Path(working).expanduser().resolve()
-    if working_root != repository_root:
-        return {**base, "diagnostic": "working_repository does not match repository resource"}
+    if repository_roots is None:
+        if working_root != repository_root:
+            return {**base, "diagnostic": "working_repository does not match repository resource"}
+    elif (
+        Path(working).expanduser() != working_root
+        or working_root not in repository_roots or repository_root not in repository_roots
+    ):
+        return {**base, "diagnostic": "declared repository roots are missing or ambiguous"}
     resources = execution.get("grabowski_resources")
     if not isinstance(resources, list) or not resources:
         return {**base, "diagnostic": "execution.grabowski_resources is missing"}
@@ -2525,6 +2579,11 @@ def _task_write_scope_for_repository(
         try:
             relative = candidate.relative_to(repository_root)
         except ValueError:
+            if repository_roots is not None and any(
+                candidate.is_relative_to(root) for root in repository_roots
+                if root != repository_root
+            ):
+                continue
             return {
                 **base,
                 "diagnostic": f"grabowski path {index} is outside working repository",
@@ -2566,6 +2625,11 @@ def _task_write_scope_for_repository(
                 **base,
                 "diagnostic": f"grabowski path {index} has hardlink ambiguity",
             }
+        if (
+            repository_roots is not None and leaf_stat is not None
+            and not stat.S_ISREG(leaf_stat.st_mode)
+        ):
+            return {**base, "diagnostic": f"grabowski path {index} is not an exact file"}
         paths.add(canonical_relative)
     normalized_paths = sorted(paths)
     if not normalized_paths:
@@ -3150,9 +3214,15 @@ def _task_open_pr_scope_assessment(
     overlays: dict[str, str] | None = None,
     *,
     continuation: dict[str, Any] | None = None,
+    declared_repo_scopes: bool = False,
 ) -> dict[str, Any]:
     effective_overlays = overlays or {}
-    scope_cache: dict[str, dict[str, Any]] = {}
+    declared = _declared_repo_write_resources(task, registry.resources) if declared_repo_scopes else {}
+    roots = _declared_repo_roots(declared) if declared else None
+    scope_cache: dict[str, dict[str, Any]] = {
+        resource_id: _task_write_scope_for_repository(task, resource, repository_roots=roots)
+        for resource_id, resource in declared.items()
+    }
     items: list[dict[str, Any]] = []
     for reservation in reservations:
         if not isinstance(reservation, OpenPullRequestReservation):
@@ -3177,7 +3247,7 @@ def _task_open_pr_scope_assessment(
             scope_cache.setdefault(
                 reservation.resource,
                 _task_write_scope_for_repository(
-                    task, registry.resources.get(reservation.resource)
+                    task, registry.resources.get(reservation.resource), repository_roots=roots
                 ),
             )
             if source_conflicts
@@ -3273,8 +3343,10 @@ def _task_open_pr_scope_assessment(
         "requested_scopes": scopes,
         "reservations": ordered,
         "classification_counts": counts,
+        **({"scope_projection": DECLARED_REPO_SCOPE_PROJECTION} if declared else {}),
         "requires_evidence": (
             counts["scope-proven-disjoint"] > 0 or counts.get("same-task-continuation", 0) > 0
+            or any(scope["classification"] == "scope-ready" for key, scope in scopes.items() if key in declared)
         ),
         "does_not_establish": [
             "merge readiness",
@@ -3996,8 +4068,13 @@ def _coordinated_grabowski_resource_keys(
     requested_scopes = open_pr_scope.get("requested_scopes")
     if not isinstance(requested_scopes, dict) or not requested_scopes:
         raise legacy.StateError("open PR nonconflict evidence has no requested scopes")
+    declared = open_pr_scope.get("scope_projection") == DECLARED_REPO_SCOPE_PROJECTION
+    configured = task.execution.get("grabowski_resources", [])
+    explicit = {value for value in configured if isinstance(value, str)} if isinstance(configured, list) else set()
     for resource_id in sorted(requested_scopes):
         scope = requested_scopes[resource_id]
+        if declared and isinstance(scope, dict) and scope.get("classification") == "scope-required":
+            continue
         resource = resources.get(resource_id)
         if resource is None or resource.type != "git-repository":
             raise legacy.StateError(
@@ -4028,6 +4105,16 @@ def _coordinated_grabowski_resource_keys(
             raise legacy.StateError(
                 f"open PR nonconflict repository lease differs for {resource_id}"
             )
+        if declared and (
+            expected_broad_key in explicit or broad_key != expected_broad_key
+            or not any(c.resource == resource_id and c.mode in {"write", "exclusive"} for c in task.claims)
+            or any(
+                c.resource != resource_id and resources.get(c.resource) is not None
+                and resources[c.resource].grabowski_key == expected_broad_key
+                for c in task.claims
+            )
+        ):
+            continue
         keys.discard(expected_broad_key)
     return keys
 
@@ -6762,6 +6849,7 @@ class Dispatcher(legacy.Dispatcher):
         *,
         projection_resource: str | None = None,
         initiative_registry: Registry | None = None,
+        declared_repo_scopes: bool = False,
     ) -> list[str]:
         result: list[str] = []
         initiative_source = initiative_registry or self.registry
@@ -6823,7 +6911,8 @@ class Dispatcher(legacy.Dispatcher):
             item for item in reservations if not isinstance(item, OpenPullRequestReservation)
         ]
         open_pr_scope = _task_open_pr_scope_assessment(
-            task, open_pr_reservations, self.registry, overlays
+            task, open_pr_reservations, self.registry, overlays,
+            declared_repo_scopes=declared_repo_scopes,
         )
         assessment_by_reservation = {
             item["reservation_id"]: item for item in open_pr_scope["reservations"]
@@ -6934,7 +7023,7 @@ class Dispatcher(legacy.Dispatcher):
                 claim_reasons_by_task.get(task.id) if claim_reasons_by_task is not None else None
             )
             if claim_reasons is None:
-                claim_reasons = self.reasons(task, capabilities, runs, reservations, overlays)
+                claim_reasons = self.reasons(task, capabilities, runs, reservations, overlays, declared_repo_scopes=True)
             parent_child = self.registry.parent_child_projection(task, overlays)
             reasons = (
                 claim_reasons
@@ -6946,6 +7035,7 @@ class Dispatcher(legacy.Dispatcher):
                     reservations,
                     overlays,
                     projection_resource=resource,
+                    declared_repo_scopes=True,
                 )
             )
             item = self._task_frontier_item(
@@ -6970,6 +7060,7 @@ class Dispatcher(legacy.Dispatcher):
                     ],
                     self.registry,
                     overlays,
+                    declared_repo_scopes=True,
                 )
             )
             projected_reasons = set(reasons)
@@ -7196,6 +7287,7 @@ class Dispatcher(legacy.Dispatcher):
                     reservations,
                     overlays,
                     initiative_registry=fresh_initiative_registry,
+                    declared_repo_scopes=True,
                 )
                 review_reason = f"execution is {task.mode}/{task.policy}"
                 # Observe live PRs only for a locally eligible candidate that
@@ -7233,6 +7325,7 @@ class Dispatcher(legacy.Dispatcher):
                         ],
                         overlays,
                         initiative_registry=fresh_initiative_registry,
+                        declared_repo_scopes=True,
                     )
                 if (
                     review_reason in reasons
@@ -7288,7 +7381,7 @@ class Dispatcher(legacy.Dispatcher):
             approval_evidence = approval.as_dict()
         open_pr_scope = _task_open_pr_scope_assessment(
             selected, open_pr_reservations, self.registry, overlays,
-            continuation=continuation,
+            continuation=continuation, declared_repo_scopes=True,
         )
         if open_pr_scope["requires_evidence"]:
             approval_evidence = {
@@ -7482,9 +7575,10 @@ class Dispatcher(legacy.Dispatcher):
                 raise legacy.StateError(
                     "own PR continuation changed or not materialized after intent"
                 )
+        declared_repo_scopes = _uses_declared_repo_scope_projection(approval_data)
         fresh_open_pr_scope = _task_open_pr_scope_assessment(
             task, fresh_open_pr_reservations, self.registry, fresh_overlays,
-            continuation=continuation,
+            continuation=continuation, declared_repo_scopes=declared_repo_scopes,
         )
         required_keys = sorted(
             _coordinated_grabowski_resource_keys(self.registry.resources, task, fresh_open_pr_scope)
@@ -7569,6 +7663,7 @@ class Dispatcher(legacy.Dispatcher):
                     )
             if _task_open_pr_scope_assessment(
                 task, fresh_effect_prs, self.registry, effect_overlays, continuation=continuation,
+                declared_repo_scopes=declared_repo_scopes,
             ) != fresh_open_pr_scope:
                 raise legacy.StateError("open PR scope changed at convergence transfer")
             fresh_open_pr_reservations = fresh_effect_prs
@@ -7705,6 +7800,7 @@ class Dispatcher(legacy.Dispatcher):
                 ],
                 overlays,
                 initiative_registry=fresh_initiative_registry,
+                declared_repo_scopes=declared_repo_scopes,
             )
             review_reason = f"execution is {task.mode}/{task.policy}"
             reasons = [reason for reason in reasons if reason != review_reason]
@@ -7791,7 +7887,7 @@ class Dispatcher(legacy.Dispatcher):
                     raise legacy.StateError("own PR convergence lease binding unavailable")
                 if _task_open_pr_scope_assessment(
                     task, fresh_open_pr_reservations, self.registry, overlays,
-                    continuation=continuation,
+                    continuation=continuation, declared_repo_scopes=declared_repo_scopes,
                 ) != fresh_open_pr_scope:
                     raise legacy.StateError("open PR scope changed at convergence transfer")
                 try:
@@ -8466,6 +8562,7 @@ class Dispatcher(legacy.Dispatcher):
                 if continuation is None or not isinstance(reservation, OpenPullRequestReservation)
                 or reservation.run_id != continuation["reservation_id"]
             ]
+            declared_repo_scopes = _uses_declared_repo_scope_projection(intent["operator_approval"])
             reasons = self.reasons(
                 task,
                 set(capabilities),
@@ -8473,6 +8570,7 @@ class Dispatcher(legacy.Dispatcher):
                 eligibility_reservations,
                 overlays,
                 initiative_registry=fresh_initiative_registry,
+                declared_repo_scopes=declared_repo_scopes,
             )
             review_reason = f"execution is {task.mode}/{task.policy}"
             reasons = [reason for reason in reasons if reason != review_reason]
@@ -8484,7 +8582,7 @@ class Dispatcher(legacy.Dispatcher):
 
             open_pr_scope = _task_open_pr_scope_assessment(
                 task, fresh_open_pr_reservations, self.registry, overlays,
-                continuation=continuation,
+                continuation=continuation, declared_repo_scopes=declared_repo_scopes,
             )
             required_keys = sorted(
                 _coordinated_grabowski_resource_keys(

@@ -6227,6 +6227,40 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
         spec["claims"][0]["resource"] = "repo"
         task_path.write_text(json.dumps(spec))
     task_id = prepare_coordinated_registry(root)
+    if revision_case.startswith("unchanged-multirepo"):
+        secondary = tmp_path / "secondary-repo"
+        secondary.mkdir()
+        (secondary / "edit.py").write_text("pass\n")
+        init_clean_origin_main(secondary)
+        resource_path = root / "registry/resources/1.json"
+        resource = json.loads(resource_path.read_text())
+        resource["grabowski_key"] = f"repo:{root}"
+        resource_path.write_text(json.dumps(resource))
+        (root / "registry/resources/secondary.json").write_text(json.dumps({
+            "schema_version": 1, "id": "repo.secondary", "type": "git-repository",
+            "parent": "root", "path": str(secondary), "grabowski_key": f"repo:{secondary}",
+        }))
+        (root / "registry/resources/test-host.json").write_text(json.dumps({
+            "schema_version": 1, "id": "host.test-node", "type": "capacity",
+            "parent": "root", "capacity": 4,
+        }))
+        task_path = next((root / "registry/tasks").glob("*.json"))
+        spec = json.loads(task_path.read_text())
+        spec["execution"]["grabowski_resources"].extend(
+            [f"path:{secondary / 'edit.py'}", "host:test-node"]
+        )
+        spec["claims"][0] = {"resource": "repo", "mode": "write", "isolation": "worktree"}
+        spec["claims"].append(
+            {"resource": "repo.secondary", "mode": "write", "isolation": "none"}
+        )
+        if revision_case != "unchanged-multirepo-unbound-host":
+            spec["claims"].append(
+                {"resource": "host.test-node", "mode": "write", "isolation": "none"}
+            )
+        task_path.write_text(json.dumps(spec))
+        git_output(root, "add", "registry")
+        git_output(root, "commit", "-m", "exact multi-repository scope")
+        git_output(root, "update-ref", "refs/remotes/origin/main", "HEAD")
     registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
     store.import_registry_task_specs(registry)
     dispatcher = Dispatcher(registry, store)
@@ -6263,7 +6297,7 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     revised = json.loads(json.dumps(current["spec"]))
     new_key = f"path:{root / 'provider-catalog.json'}"
     paths = revised["execution"]["grabowski_resources"]
-    if revision_case not in {"unchanged", "unchanged-repo"}:
+    if not revision_case.startswith("unchanged"):
         if revision_case == "remove":
             paths[:] = [new_key]
         elif revision_case == "directory":
@@ -6411,19 +6445,25 @@ def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
     assert store.run(orphaned["run_id"]) == orphaned
 
 
-@pytest.mark.parametrize("with_repo_guard", [False, True])
+@pytest.mark.parametrize("revision_case", [
+    "unchanged", "unchanged-repo", "unchanged-dirty", "unchanged-multirepo",
+])
 def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
-    registry_factory, tmp_path, monkeypatch, with_repo_guard
+    registry_factory, tmp_path, monkeypatch, revision_case
 ):
     from datetime import datetime, timedelta, timezone
 
     store, dispatcher, orphaned, original, database, _new_key, arguments = (
         _scope_amendment_fixture(
             registry_factory, tmp_path, monkeypatch,
-            revision_case="unchanged-repo" if with_repo_guard else "unchanged",
+            revision_case=revision_case,
         )
     )
     run_id = orphaned["run_id"]
+    dirty = revision_case in {"unchanged-dirty", "unchanged-multirepo"}
+    retained_file = Path(orphaned["workspace_path"]) / "leased-component"
+    if dirty:
+        retained_file.write_text("preserved original work\n")
     prior_envelope = json.loads(store.envelope_path(run_id).read_text())
     prior_issuance = store.claim_intent_issuance(run_id)
     prior_spec = store.task_spec(orphaned["task_id"])
@@ -6441,8 +6481,23 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
         prior_envelope["lease_binding"]["lease_binding_sha256"]
     )
     assert preview["intent"]["intent_sha256"] != original["intent_sha256"]
-    if with_repo_guard:
+    if revision_case == "unchanged-repo":
         assert f"repo:{original['workspace']['repository']}" in original["required_resource_keys"]
+    if revision_case == "unchanged-multirepo":
+        assert "host:test-node" in original["required_resource_keys"]
+        assert f"path:{tmp_path / 'secondary-repo/edit.py'}" in original["required_resource_keys"]
+        assert bureau_v2._uses_declared_repo_scope_projection(
+            preview["intent"]["operator_approval"]
+        )
+    assert amendment["workspace_preimage"]["head"] == (
+        arguments["scope_amendment"]["expected_workspace_head"]
+    )
+    if dirty:
+        assert amendment["retained_patch"]["paths"] == ["leased-component"]
+        assert amendment["retained_patch"]["previous_run_id"] == run_id
+        assert amendment["retained_patch"]["patch_sha256"]
+    else:
+        assert amendment["retained_patch"] is None
     assert store.run(run_id) == orphaned
     arguments["scope_amendment"]["expected_amendment_sha256"] = amendment["amendment_sha256"]
     with pytest.raises(StateError, match="orphan resume lease"):
@@ -6484,10 +6539,47 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     assert resumed["scope_amendment"]["previous_envelope"] == prior_envelope
     assert store.claim_intent_issuance(run_id) == prior_issuance
     assert store.task_spec(orphaned["task_id"]) == prior_spec
+    if dirty:
+        assert retained_file.read_text() == "preserved original work\n"
+        assert resumed["scope_amendment"]["retained_patch"] == amendment["retained_patch"]
     assert coordinated_claim_status(store, run_id, resource_db=database)["lease"]["status"] == (
         "active-bound"
     )
     assert store.replay_projection()["authoritative_root_sha256"]
+
+
+@pytest.mark.parametrize("case", ["outside", "staged", "untracked", "patch_drift", "unbound_host"])
+def test_orphan_same_scope_successor_rejects_unproven_retained_work(
+    registry_factory, tmp_path, monkeypatch, case,
+):
+    store, dispatcher, orphaned, _, _, _, arguments = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch,
+        revision_case=("unchanged-multirepo-unbound-host" if case == "unbound_host"
+                       else "unchanged-multirepo"),
+    )
+    run_id = orphaned["run_id"]
+    workspace = Path(orphaned["workspace_path"])
+    if case == "outside":
+        (workspace / "other.json").write_text("unowned change\n")
+    elif case == "staged":
+        (workspace / "leased-component").write_text("staged change\n")
+        git_output(workspace, "add", "leased-component")
+    elif case == "untracked":
+        (workspace / "unexpected.txt").write_text("untracked change\n")
+    elif case == "patch_drift":
+        (workspace / "leased-component").write_text("approved preimage\n")
+        preview = dispatcher.resume_orphaned_run(run_id, **arguments)
+        arguments["scope_amendment"]["expected_amendment_sha256"] = (
+            preview["amendment"]["amendment_sha256"]
+        )
+        (workspace / "leased-component").write_text("changed after preview\n")
+    with pytest.raises(StateError, match=(
+        "scope amendment preview changed" if case == "patch_drift"
+        else "scope amendment forbids broad resource keys" if case == "unbound_host"
+        else "retained patch"
+    )):
+        dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert store.run(run_id) == orphaned
 
 
 def test_orphan_same_scope_successor_requires_authentic_expiry_event(

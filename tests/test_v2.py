@@ -10534,7 +10534,7 @@ def _declared_multirepo_fixture(tmp_path, *, extra_keys=(), alias=False):
     }
     resources = {
         key: legacy.Resource(key, "git-repository", None, None, str(root), None, f"repo:{root}")
-        for key, root in zip(("repo.primary", "repo.secondary"), roots)
+        for key, root in zip(("repo.primary", "repo.secondary"), roots, strict=True)
     }
     claims = [
         legacy.Claim("repo.primary", "write", isolation="worktree"),
@@ -10610,7 +10610,9 @@ def test_declared_multirepo_projection_keeps_pr_conflict_checks(
     assert scope["reservations"][0]["classification"] == classification
 
 
-@pytest.mark.parametrize("case", ["explicit", "alias", "unbound", "symlink", "directory", "hardlink"])
+@pytest.mark.parametrize(
+    "case", ["explicit", "alias", "unbound", "symlink", "directory", "hardlink"],
+)
 def test_declared_multirepo_projection_preserves_broad_or_unsafe_scope(tmp_path, case):
     task, registry, roots, expected = _declared_multirepo_fixture(tmp_path, alias=case == "alias")
     primary, secondary = roots

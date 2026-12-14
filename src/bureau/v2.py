@@ -3217,7 +3217,9 @@ def _task_open_pr_scope_assessment(
     declared_repo_scopes: bool = False,
 ) -> dict[str, Any]:
     effective_overlays = overlays or {}
-    declared = _declared_repo_write_resources(task, registry.resources) if declared_repo_scopes else {}
+    declared = (
+        _declared_repo_write_resources(task, registry.resources) if declared_repo_scopes else {}
+    )
     roots = _declared_repo_roots(declared) if declared else None
     scope_cache: dict[str, dict[str, Any]] = {
         resource_id: _task_write_scope_for_repository(task, resource, repository_roots=roots)
@@ -3346,7 +3348,10 @@ def _task_open_pr_scope_assessment(
         **({"scope_projection": DECLARED_REPO_SCOPE_PROJECTION} if declared else {}),
         "requires_evidence": (
             counts["scope-proven-disjoint"] > 0 or counts.get("same-task-continuation", 0) > 0
-            or any(scope["classification"] == "scope-ready" for key, scope in scopes.items() if key in declared)
+            or any(
+                scope["classification"] == "scope-ready"
+                for key, scope in scopes.items() if key in declared
+            )
         ),
         "does_not_establish": [
             "merge readiness",
@@ -4070,7 +4075,10 @@ def _coordinated_grabowski_resource_keys(
         raise legacy.StateError("open PR nonconflict evidence has no requested scopes")
     declared = open_pr_scope.get("scope_projection") == DECLARED_REPO_SCOPE_PROJECTION
     configured = task.execution.get("grabowski_resources", [])
-    explicit = {value for value in configured if isinstance(value, str)} if isinstance(configured, list) else set()
+    explicit = (
+        {value for value in configured if isinstance(value, str)}
+        if isinstance(configured, list) else set()
+    )
     for resource_id in sorted(requested_scopes):
         scope = requested_scopes[resource_id]
         if declared and isinstance(scope, dict) and scope.get("classification") == "scope-required":
@@ -4107,7 +4115,10 @@ def _coordinated_grabowski_resource_keys(
             )
         if declared and (
             expected_broad_key in explicit or broad_key != expected_broad_key
-            or not any(c.resource == resource_id and c.mode in {"write", "exclusive"} for c in task.claims)
+            or not any(
+                c.resource == resource_id and c.mode in {"write", "exclusive"}
+                for c in task.claims
+            )
             or any(
                 c.resource != resource_id and resources.get(c.resource) is not None
                 and resources[c.resource].grabowski_key == expected_broad_key
@@ -7023,7 +7034,9 @@ class Dispatcher(legacy.Dispatcher):
                 claim_reasons_by_task.get(task.id) if claim_reasons_by_task is not None else None
             )
             if claim_reasons is None:
-                claim_reasons = self.reasons(task, capabilities, runs, reservations, overlays, declared_repo_scopes=True)
+                claim_reasons = self.reasons(
+                    task, capabilities, runs, reservations, overlays, declared_repo_scopes=True,
+                )
             parent_child = self.registry.parent_child_projection(task, overlays)
             reasons = (
                 claim_reasons

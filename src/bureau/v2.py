@@ -3797,6 +3797,7 @@ def _orphan_scope_amendment(
     open_pr_scope: dict[str, Any],
     request: dict[str, Any],
     resource_db: Path,
+    resources: dict[str, legacy.Resource],
 ) -> dict[str, Any]:
     """Derive a fresh exact-scope or additive successor of a proven orphan."""
     original = envelope["claim_intent"]
@@ -3882,25 +3883,67 @@ def _orphan_scope_amendment(
         str(repository) != task.execution.get("working_repository")
         or repository.resolve() != repository or path.resolve() != path
         or _git(path, "rev-parse", "HEAD").stdout.strip() != request["expected_workspace_head"]
-        or _git(path, "status", "--porcelain", "--untracked-files=all").stdout
+        or (not same_scope
+            and _git(path, "status", "--porcelain", "--untracked-files=all").stdout)
     ):
         raise legacy.StateError("scope amendment retained workspace changed")
-    # The unchanged case may preserve an already required, registry-derived
-    # canonical repository guard, but never introduce another broad resource.
-    if same_scope and set(required_keys) - set(new_keys) - {f"repo:{repository}"}:
+    # A same-scope successor may preserve the original, freshly revalidated
+    # multi-repository projection. Additive amendments retain their original
+    # single-repository, clean-workspace and exact-file restrictions.
+    roots = (repository,)
+    allowed_derived = {f"repo:{repository}"}
+    allowed_hosts: set[str] = set()
+    if same_scope and _uses_declared_repo_scope_projection(original["operator_approval"]):
+        declared = _declared_repo_write_resources(task, resources)
+        roots = _declared_repo_roots(declared)
+        scopes = open_pr_scope.get("requested_scopes", {})
+        if (
+            repository not in roots
+            or open_pr_scope.get("scope_projection") != DECLARED_REPO_SCOPE_PROJECTION
+            or not isinstance(scopes, dict)
+        ):
+            raise legacy.StateError("scope amendment declared repository scope is unavailable")
+        projected_paths: set[str] = set()
+        for resource_id, resource in declared.items():
+            scope = scopes.get(resource_id)
+            if (not isinstance(scope, dict) or scope.get("classification") != "scope-ready"
+                    or scope.get("repository") != resource.path):
+                raise legacy.StateError("scope amendment declared repository scope is not ready")
+            projected_paths.update(f"path:{Path(resource.path) / relative}"
+                                   for relative in scope["paths"])
+        if projected_paths != {key for key in new_keys if key.startswith("path:")}:
+            raise legacy.StateError("scope amendment declared file scope differs")
+        # No new guard is introduced: required_keys already equals the
+        # original intent and is independently recomputed from current claims.
+        for claim in task.claims:
+            resource = resources.get(claim.resource)
+            if resource is None:
+                continue
+            if resource.grabowski_key:
+                allowed_derived.add(resource.grabowski_key)
+            if (claim.mode in {"write", "exclusive"}
+                    and resource.type == "capacity" and resource.id.startswith("host.")):
+                allowed_hosts.add("host:" + resource.id.removeprefix("host."))
+    if same_scope and set(required_keys) - set(new_keys) - allowed_derived:
         raise legacy.StateError("scope amendment unchanged derived scope is unsupported")
+    primary_paths: list[str] = []
     for key in new_keys:
+        if key in allowed_hosts:
+            continue
         if not key.startswith("path:"):
             raise legacy.StateError("scope amendment forbids broad resource keys")
         absolute = Path(key.removeprefix("path:"))
         if str(absolute) != key.removeprefix("path:") or not absolute.is_absolute():
             raise legacy.StateError("scope amendment path is not canonical")
-        try:
-            relative = absolute.relative_to(repository)
-        except ValueError as exc:
-            raise legacy.StateError("scope amendment path is outside repository") from exc
+        matches = [root for root in roots if absolute.is_relative_to(root)]
+        if len(matches) != 1:
+            raise legacy.StateError("scope amendment path is outside repository")
+        root = matches[0]
+        relative = absolute.relative_to(root)
         if not relative.parts or any(part in {".", "..", ".git"} for part in relative.parts):
             raise legacy.StateError("scope amendment path is not an exact repository file")
+        if root == repository:
+            primary_paths.append(relative.as_posix())
         if key in added:
             target = path / relative
             if target.resolve() != target or not target.is_file() or target.is_symlink():
@@ -3911,6 +3954,24 @@ def _orphan_scope_amendment(
             )
             if tracked.returncode or tracked.stdout != relative.as_posix() + "\0":
                 raise legacy.StateError("scope amendment new path is not an exact tracked file")
+    if same_scope:
+        # Keep the original worktree and dirty bytes. The existing tracked-only
+        # patch observer rejects staged, untracked, out-of-scope or unsafe files.
+        # Bind the complete observation to the preview/apply digest.
+        workspace_preimage = _own_pr_convergence_observation(
+            path, row["workspace_branch"], allow_scoped_dirty=True,
+        )
+        if workspace_preimage["head"] != request["expected_workspace_head"]:
+            raise legacy.StateError("scope amendment retained workspace head changed")
+        retained_patch = _own_pr_retained_patch(
+            task, repository, path, {"paths": sorted(primary_paths)}, original,
+            previous_run_id=row["run_id"], head_oid=workspace_preimage["head"],
+            same_run_recovery=True,
+        )
+        if _own_pr_convergence_observation(
+            path, row["workspace_branch"], allow_scoped_dirty=True,
+        ) != workspace_preimage:
+            raise legacy.StateError("scope amendment retained workspace preimage changed")
     # Require the existing production expiry proof, not a generic failed run.
     binding = envelope.get("lease_binding")
     orphan = connection.execute(
@@ -3984,6 +4045,8 @@ def _orphan_scope_amendment(
             "same_scope": True,
             "previous_lease_binding_sha256": binding["lease_binding_sha256"],
             "orphan_observed_at_unix": orphan_observed_at_unix,
+            "workspace_preimage": workspace_preimage,
+            "retained_patch": retained_patch,
         })
     successor_approval = {
         **approval.as_dict(),
@@ -8610,7 +8673,7 @@ class Dispatcher(legacy.Dispatcher):
             if scope_amendment is not None:
                 successor = _orphan_scope_amendment(
                     connection, row, envelope, task, required_keys, open_pr_scope,
-                    scope_amendment, resource_db,
+                    scope_amendment, resource_db, fresh_registry.resources,
                 )
                 if not preview_scope and (
                     successor["amendment"]["amendment_sha256"]

@@ -6480,6 +6480,38 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     # history may have been reclaimed by the time the owner requests recovery.
     with sqlite3.connect(database) as target:
         target.execute("DELETE FROM leases")
+    if revision_case == "unchanged-repo":
+        # A new open PR can narrow the ordinary *new* claim to file keys.
+        # Recovery must still acquire the original guard, with fresh evidence.
+        from dataclasses import replace
+
+        reservation = bureau_v2.OpenPullRequestReservation(
+            run_id="open-pr:org/test#2", resource="repo", mode="write-blocker", amount=1,
+            repository="org/test", number=2, branch="other",
+            base_oid=original["workspace"]["baseline_commit"], head_oid="e" * 40,
+            changed_paths=("other.json",), changed_file_count=1,
+            file_scope_sha256="b" * 64, file_scope_complete=True, head_repository="org/test",
+            base_branch="main", same_repository_head=True,
+        )
+        reservations = [replace(reservation, changed_paths=("leased-component",))]
+        monkeypatch.setattr(dispatcher, "_open_pr_reservations", lambda **kw: reservations)
+        with pytest.raises(StateError, match="eligibility changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        reservations[:] = [replace(reservation, file_scope_complete=False)]
+        with pytest.raises(StateError, match="eligibility changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        reservations[:] = [reservation]
+        reviewed = dispatcher.resume_orphaned_run(run_id, **arguments)
+        assert reviewed["intent"]["required_resource_keys"] == original["required_resource_keys"]
+        assert reviewed["amendment"]["open_pr_nonconflict"]["requires_evidence"]
+        bound = arguments["scope_amendment"]
+        bound["expected_amendment_sha256"] = reviewed["amendment"]["amendment_sha256"]
+        reservations.clear()
+        with pytest.raises(StateError, match="preview changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        assert store.run(run_id) == orphaned
+        bound["expected_amendment_sha256"] = None
+        reservations[:] = [reservation]
     if revision_case == "unchanged-published":
         path = Path(orphaned["workspace_path"])
         retained_file.write_text("published change\n")

@@ -6264,6 +6264,13 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
     store.import_registry_task_specs(registry)
     dispatcher = Dispatcher(registry, store)
+    if revision_case == "unchanged-multirepo-bound-baseline":
+        git_output(root, "remote", "add", "origin", str(root))
+        identity = bureau_v2._current_followup_identity(root)
+        monkeypatch.setattr(
+            dispatcher, "_coordinated_claim_approval_extensions",
+            lambda task: {"current_baseline_identity_sha256": identity},
+        )
     intent = dispatcher.claim_intent(
         "operator", ("repository",), task_id=task_id,
         approved=True, approval_source="scope amendment regression",
@@ -6580,6 +6587,72 @@ def test_orphan_same_scope_successor_rejects_unproven_retained_work(
     )):
         dispatcher.resume_orphaned_run(run_id, **arguments)
     assert store.run(run_id) == orphaned
+
+
+def test_orphan_same_scope_successor_rejects_substituted_checkout_before_preview(
+    registry_factory, tmp_path, monkeypatch,
+):
+    store, dispatcher, orphaned, original, _, _, arguments = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="unchanged-multirepo",
+    )
+    workspace = Path(orphaned["workspace_path"])
+    repository = Path(original["workspace"]["repository"])
+    retained = tmp_path / "retained-original"
+    workspace.rename(retained)
+    git_output(tmp_path, "clone", "--no-hardlinks", str(repository), str(workspace))
+    git_output(workspace, "switch", "-c", orphaned["workspace_branch"],
+               arguments["scope_amendment"]["expected_workspace_head"])
+    # The stale linked-worktree registration still names the substituted path.
+    assert workspace in bureau_v2._worktree_paths(repository)
+    assert git_output(workspace, "rev-parse", "HEAD") == (
+        arguments["scope_amendment"]["expected_workspace_head"]
+    )
+    (workspace / "leased-component").write_text("substituted dirty work\n")
+    with pytest.raises(StateError, match="retained workspace repository identity changed"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
+
+
+def test_orphan_same_scope_successor_rejects_changed_declared_scope_digest(
+    registry_factory, tmp_path, monkeypatch,
+):
+    store, dispatcher, orphaned, original, _, _, arguments = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="unchanged-multirepo",
+    )
+    assess = bureau_v2._task_open_pr_scope_assessment
+
+    def changed_scope(*args, **kwargs):
+        result = assess(*args, **kwargs)
+        scope = result["requested_scopes"]["repo.secondary"]
+        assert scope["paths"] == original["operator_approval"]["open_pr_nonconflict"][
+            "requested_scopes"
+        ]["repo.secondary"]["paths"]
+        scope["scope_sha256"] = "0" * 64
+        material = {key: value for key, value in result.items() if key != "assessment_sha256"}
+        result["assessment_sha256"] = bureau_v2.legacy.sha256_json(material)
+        return result
+
+    monkeypatch.setattr(bureau_v2, "_task_open_pr_scope_assessment", changed_scope)
+    with pytest.raises(StateError, match="original repository scope differs"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
+
+
+def test_orphan_same_scope_successor_preserves_bound_baseline_identity(
+    registry_factory, tmp_path, monkeypatch,
+):
+    store, dispatcher, orphaned, original, _, _, arguments = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch,
+        revision_case="unchanged-multirepo-bound-baseline",
+    )
+    identity = original["operator_approval"]["current_baseline_identity_sha256"]
+    preview = dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert preview["intent"]["operator_approval"]["current_baseline_identity_sha256"] == identity
+    git_output(Path(original["workspace"]["repository"]), "remote", "set-url", "origin",
+               str(tmp_path / "substituted-origin"))
+    with pytest.raises(StateError, match="original baseline identity changed"):
+        dispatcher.resume_orphaned_run(orphaned["run_id"], **arguments)
+    assert store.run(orphaned["run_id"]) == orphaned
 
 
 def test_orphan_same_scope_successor_requires_authentic_expiry_event(

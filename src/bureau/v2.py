@@ -3897,10 +3897,14 @@ def _orphan_scope_amendment(
         declared = _declared_repo_write_resources(task, resources)
         roots = _declared_repo_roots(declared)
         scopes = open_pr_scope.get("requested_scopes", {})
+        original_scopes = original["operator_approval"]["open_pr_nonconflict"].get(
+            "requested_scopes"
+        )
         if (
             repository not in roots
             or open_pr_scope.get("scope_projection") != DECLARED_REPO_SCOPE_PROJECTION
             or not isinstance(scopes, dict)
+            or not isinstance(original_scopes, dict)
         ):
             raise legacy.StateError("scope amendment declared repository scope is unavailable")
         projected_paths: set[str] = set()
@@ -3909,6 +3913,16 @@ def _orphan_scope_amendment(
             if (not isinstance(scope, dict) or scope.get("classification") != "scope-ready"
                     or scope.get("repository") != resource.path):
                 raise legacy.StateError("scope amendment declared repository scope is not ready")
+            prior_scope = original_scopes.get(resource_id)
+            if (
+                not isinstance(prior_scope, dict)
+                or prior_scope.get("classification") != "scope-ready"
+                or prior_scope.get("repository") != scope["repository"]
+                or prior_scope.get("paths") != scope["paths"]
+                or not scope.get("scope_sha256")
+                or prior_scope.get("scope_sha256") != scope["scope_sha256"]
+            ):
+                raise legacy.StateError("scope amendment original repository scope differs")
             projected_paths.update(f"path:{Path(resource.path) / relative}"
                                    for relative in scope["paths"])
         if projected_paths != {key for key in new_keys if key.startswith("path:")}:
@@ -3958,9 +3972,39 @@ def _orphan_scope_amendment(
         # Keep the original worktree and dirty bytes. The existing tracked-only
         # patch observer rejects staged, untracked, out-of-scope or unsafe files.
         # Bind the complete observation to the preview/apply digest.
-        workspace_preimage = _own_pr_convergence_observation(
-            path, row["workspace_branch"], allow_scoped_dirty=True,
-        )
+        from . import fetch_orchestration
+
+        baseline_identity = original["operator_approval"].get("current_baseline_identity_sha256")
+
+        def observe_original_workspace() -> dict[str, Any]:
+            if (
+                workspace["workspace_path"] != str(path)
+                or workspace["workspace_branch"] != row["workspace_branch"]
+                or path not in _worktree_paths(repository)
+            ):
+                raise legacy.StateError("scope amendment original workspace is not registered")
+            observation = _own_pr_convergence_observation(
+                path, row["workspace_branch"], allow_scoped_dirty=True,
+            )
+            common = fetch_orchestration._git_common_dir(repository)
+            try:
+                info = common.lstat()
+            except OSError as exc:
+                raise legacy.StateError("scope amendment original repository unavailable") from exc
+            if observation["physical_identity"][2] != [
+                str(common), info.st_dev, info.st_ino,
+            ]:
+                raise legacy.StateError(
+                    "scope amendment retained workspace repository identity changed"
+                )
+            if baseline_identity is not None and (
+                _current_followup_identity(repository) != baseline_identity
+                or _current_followup_identity(path) != baseline_identity
+            ):
+                raise legacy.StateError("scope amendment original baseline identity changed")
+            return observation
+
+        workspace_preimage = observe_original_workspace()
         if workspace_preimage["head"] != request["expected_workspace_head"]:
             raise legacy.StateError("scope amendment retained workspace head changed")
         retained_patch = _own_pr_retained_patch(
@@ -3968,9 +4012,7 @@ def _orphan_scope_amendment(
             previous_run_id=row["run_id"], head_oid=workspace_preimage["head"],
             same_run_recovery=True,
         )
-        if _own_pr_convergence_observation(
-            path, row["workspace_branch"], allow_scoped_dirty=True,
-        ) != workspace_preimage:
+        if observe_original_workspace() != workspace_preimage:
             raise legacy.StateError("scope amendment retained workspace preimage changed")
     # Require the existing production expiry proof, not a generic failed run.
     binding = envelope.get("lease_binding")
@@ -4054,6 +4096,8 @@ def _orphan_scope_amendment(
     }
     if open_pr_scope["requires_evidence"]:
         successor_approval["open_pr_nonconflict"] = open_pr_scope
+    if same_scope and baseline_identity is not None:
+        successor_approval["current_baseline_identity_sha256"] = baseline_identity
     successor = {
         **original,
         "task_sha256": task.sha256,

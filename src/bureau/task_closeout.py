@@ -15,8 +15,11 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
+import sqlite3
 import stat
 from collections.abc import Mapping
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -279,6 +282,54 @@ _FAILED_RUN_COLUMNS_V1 = (
 )
 
 
+def _check_failed_helper(row: Any, resource_db: Path) -> None:
+    """Require the current task and its projected, lease-free terminal receipt to agree."""
+    helper = row["external_id"]
+    owner = f"task:{helper}"
+    # Both stores are Grabowski-owned. Never select a receipt store from user evidence.
+    if resource_db != runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB:
+        raise legacy.StateError("unexpected external executor store")
+    tasks = resource_db.with_name("tasks.sqlite3")
+    try:
+        with closing(sqlite3.connect(resource_db.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("ATTACH DATABASE ? AS executor", (tasks.as_uri() + "?mode=ro",))
+            matches = db.execute(
+                """
+                SELECT t.lifecycle_receipt_sha256, t.created_at_unix, p.projected_at_unix
+                FROM executor.tasks t JOIN main.task_terminalizations p
+                    ON p.task_id=t.task_id AND p.attempt=t.attempt
+                WHERE t.task_id=? AND t.state='failed' AND p.terminal_state='failed'
+                    AND t.attempt=1 AND p.phase='projected'
+                    AND t.lease_owner_id=? AND p.lease_owner_id=t.lease_owner_id
+                    AND t.resource_keys_json='[]' AND p.requested_resource_keys_json='[]'
+                    AND t.external_run_id IS NULL AND t.execution_envelope_sha256 IS NULL
+                    AND json_extract(t.chronik_context_json, '$.bureau_task_id')=?
+                    AND t.terminalization_sha256=p.transition_sha256
+                    AND length(p.transition_sha256)=64
+                    AND t.lifecycle_receipt_sha256=p.lifecycle_receipt_sha256
+                    AND t.terminalized_at_unix BETWEEN t.created_at_unix AND p.projected_at_unix
+                    AND NOT EXISTS (SELECT 1 FROM main.leases WHERE owner_id=t.lease_owner_id)
+                    AND NOT EXISTS (SELECT 1 FROM main.task_terminalizations newer
+                                    WHERE newer.task_id=t.task_id AND newer.attempt<>t.attempt)
+                """,
+                (helper, owner, row["task_id"]),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise legacy.StateError("external executor receipt unavailable") from exc
+    if len(matches) == 1:
+        digest, started, projected = matches[0]
+        created = datetime.fromisoformat(_utc_now(row["created_at"]).replace("Z", "+00:00"))
+        failed = datetime.fromisoformat(_utc_now(row["updated_at"]).replace("Z", "+00:00"))
+        if (
+            isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+            and digest in row["error"]  # already bound by the immutable run hash
+            and isinstance(started, int) and isinstance(projected, int)
+            and int(created.timestamp()) <= started <= projected <= failed.timestamp()
+        ):
+            return
+    raise legacy.StateError("external executor terminal receipt mismatch")
+
+
 def _terminal_failed_history(
     connection: Any, task_id: str, *, allow_failed: bool = False,
     allow_orphaned: bool = False, check_live_leases: bool = True,
@@ -326,9 +377,15 @@ def _terminal_failed_history(
             )
             if reason is not None:
                 raise legacy.StateError(f"terminal orphan history ineligible: {run_id}: {reason}")
-        if any(
+        external = any(
             row[key] is not None
             for key in ("external_system", "external_id", "external_state", "external_observed_at")
+        )
+        if external and not (
+            not orphaned and row["external_system"] == "grabowski"
+            and isinstance(row["external_id"], str)
+            and re.fullmatch("[0-9a-f]{24}", row["external_id"])
+            and row["external_state"] == "running" and row["external_observed_at"]
         ):
             raise legacy.StateError(f"terminal failed run has external execution binding: {run_id}")
         if connection.execute(
@@ -350,6 +407,8 @@ def _terminal_failed_history(
         binding = envelope.get("lease_binding")
         if orphaned and (not isinstance(intent, dict) or not intent.get("required_resource_keys")):
             raise legacy.StateError(f"terminal orphan requires coordinated lease history: {run_id}")
+        if external and not (isinstance(intent, dict) and intent.get("required_resource_keys")):
+            raise legacy.StateError("external execution binding requires coordinated history")
         if intent is not None:
             try:
                 _validate_coordinated_claim_intent(intent)
@@ -386,7 +445,9 @@ def _terminal_failed_history(
                         raise legacy.StateError(
                             f"terminal failed run retains live or ambiguous pickup leases: {run_id}"
                         )
-                    if orphaned:
+                    if external:
+                        _check_failed_helper(row, Path(resource_db))
+                    if orphaned or external:
                         released = lease.get("resources", [])
                         if (
                             sorted(item.get("resource_key") for item in released) != required_keys
@@ -396,7 +457,8 @@ def _terminal_failed_history(
                             )
                         ):
                             raise legacy.StateError(
-                                f"terminal orphan pickup leases not fully released: {run_id}"
+                                f"terminal {row['state']} pickup leases not fully released: "
+                                f"{run_id}"
                             )
             elif binding is not None:
                 raise legacy.StateError(

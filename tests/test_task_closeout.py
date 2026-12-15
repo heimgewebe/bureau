@@ -754,8 +754,9 @@ def test_failed_run_history_rejects_changed_failed_row_at_apply(registry_factory
 
 
 @pytest.mark.parametrize("repair_projection", [False, True])
+@pytest.mark.parametrize("helper", [False, True])
 def test_failed_run_history_rejects_live_pickup_lease(
-    registry_factory, tmp_path, monkeypatch, repair_projection
+    registry_factory, tmp_path, monkeypatch, repair_projection, helper
 ):
     from test_v2 import coordinated_lease_database, prepare_coordinated_registry, setup
 
@@ -775,7 +776,11 @@ def test_failed_run_history_rejects_live_pickup_lease(
     )["intent"]
     binding, database = coordinated_lease_database(tmp_path / "leases", intent)
     dispatcher.commit_claim_intent(intent, binding, resource_db=database)
-    fail_run(store, intent["run_id"], "historical failed execution")
+    reason = "historical failed execution"
+    if helper:
+        store.bind(intent["run_id"], "grabowski", "a" * 24)
+        reason += " receipt " + "b" * 64
+    fail_run(store, intent["run_id"], reason)
     from bureau.task_closeout import _terminal_failed_history
 
     # A valid intent/envelope must also bind the current historical run row.
@@ -801,6 +806,43 @@ def test_failed_run_history_rejects_live_pickup_lease(
         preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
     with sqlite3.connect(database) as connection:
         connection.execute("DELETE FROM leases")
+    if helper:
+        import datetime
+
+        monkeypatch.setattr(runtime_refresh, "DEFAULT_GRABOWSKI_RESOURCE_DB", database)
+        row = _failed_run_rows(store, task_id)[0]
+        created = datetime.datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+        started = int(created.timestamp())
+        tasks = database.with_name("tasks.sqlite3")
+        with pytest.raises(StateError, match="external executor receipt unavailable"):
+            preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
+        assert not tasks.exists()
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE task_terminalizations(task_id, attempt, terminal_state, "
+                       "phase, lease_owner_id, requested_resource_keys_json, transition_sha256, "
+                       "lifecycle_receipt_sha256, projected_at_unix)")
+            db.execute("INSERT INTO task_terminalizations VALUES (?,1,'failed','projected',"
+                       "?,'[]',?,?,?)", ("a" * 24, "task:" + "a" * 24, "c" * 64, "b" * 64, started))
+        with sqlite3.connect(tasks) as db:
+            db.execute("CREATE TABLE tasks(task_id, attempt, state, lease_owner_id, "
+                       "resource_keys_json, terminalization_sha256, lifecycle_receipt_sha256, "
+                       "created_at_unix, terminalized_at_unix, external_run_id, "
+                       "execution_envelope_sha256, chronik_context_json)")
+            db.execute("INSERT INTO tasks VALUES (?,1,'failed',?,'[]',?,?,?,?,NULL,NULL,?)",
+                       ("a" * 24, "task:" + "a" * 24, "c" * 64, "b" * 64, started, started,
+                        json.dumps({"bureau_task_id": task_id})))
+        for change in (
+            "attempt=2", "state='running'", "lifecycle_receipt_sha256='wrong'",
+            "chronik_context_json='{}'", "external_run_id='bound'",
+        ):
+            with sqlite3.connect(tasks) as db:
+                db.execute("UPDATE tasks SET " + change)
+            with pytest.raises(StateError, match="terminal receipt mismatch"):
+                preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
+            with sqlite3.connect(tasks) as db:
+                db.execute("UPDATE tasks SET attempt=1,state='failed',lifecycle_receipt_sha256=?,"
+                           "chronik_context_json=?,external_run_id=NULL",
+                           ("b" * 64, json.dumps({"bureau_task_id": task_id})))
     preview = preview_task_no_run_closeout(registry, store, task_id, evidence, reviewer=REVIEWER)
     unavailable = database.with_suffix(".unavailable")
     database.rename(unavailable)

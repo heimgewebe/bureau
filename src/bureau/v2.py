@@ -3874,6 +3874,19 @@ def _orphan_scope_amendment(
         raise legacy.StateError("scope amendment requires exact path lists")
     added = sorted(set(new_keys) - set(old_keys))
     if same_scope:
+        # A later disjoint PR can project away the implicit primary guard
+        # for a *new* claim. Retain it only if both the original issuance
+        # and today's unprojected claims require that exact extra key.
+        guard = f"repo:{task.execution.get('working_repository')}"
+        if (
+            open_pr_scope.get("classification_counts", {}).get("scope-proven-disjoint", 0)
+            and guard not in new_keys
+            and guard not in required_keys
+            and sorted([*required_keys, guard]) == original["required_resource_keys"]
+            and sorted(grabowski_resource_keys_for_task(resources, task))
+            == original["required_resource_keys"]
+        ):
+            required_keys = sorted([*required_keys, guard])
         if (
             old_keys != new_keys
             or required_keys != original["required_resource_keys"]

@@ -6217,10 +6217,11 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     root = registry_factory(1, mode="write")
     for name in ("leased-component", "provider-catalog.json", "other.json"):
         (root / name).write_text("{}")
-    if revision_case == "unchanged-repo":
+    if revision_case in {"unchanged-repo", "unchanged-published"}:
         resource_path = root / "registry/resources/1.json"
         resource = json.loads(resource_path.read_text())
-        resource["grabowski_key"] = f"repo:{root}"
+        if revision_case == "unchanged-repo":
+            resource["grabowski_key"] = f"repo:{root}"
         resource_path.write_text(json.dumps(resource))
         task_path = next((root / "registry/tasks").glob("*.json"))
         spec = json.loads(task_path.read_text())
@@ -6264,7 +6265,7 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
     store.import_registry_task_specs(registry)
     dispatcher = Dispatcher(registry, store)
-    if revision_case == "unchanged-multirepo-bound-baseline":
+    if revision_case in {"unchanged-multirepo-bound-baseline", "unchanged-published"}:
         git_output(root, "remote", "add", "origin", str(root))
         identity = bureau_v2._current_followup_identity(root)
         monkeypatch.setattr(
@@ -6454,6 +6455,7 @@ def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
 
 @pytest.mark.parametrize("revision_case", [
     "unchanged", "unchanged-repo", "unchanged-dirty", "unchanged-multirepo",
+    "unchanged-published",
 ])
 def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     registry_factory, tmp_path, monkeypatch, revision_case
@@ -6478,6 +6480,32 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     # history may have been reclaimed by the time the owner requests recovery.
     with sqlite3.connect(database) as target:
         target.execute("DELETE FROM leases")
+    if revision_case == "unchanged-published":
+        path = Path(orphaned["workspace_path"])
+        retained_file.write_text("published change\n")
+        git_output(path, "commit", "-am", "publish own work")
+        head = git_output(path, "rev-parse", "HEAD")
+        arguments["scope_amendment"]["expected_workspace_head"] = head
+        monkeypatch.setattr(bureau_v2, "_github_repository_for_path", lambda repo: "org/test")
+        reservation = bureau_v2.OpenPullRequestReservation(
+            run_id="open-pr:org/test#1", resource="repo", mode="write-blocker", amount=1,
+            repository="org/test", number=1, task_ids=(orphaned["task_id"],),
+            branch=orphaned["workspace_branch"], task_binding_status="valid",
+            base_oid=original["workspace"]["baseline_commit"], head_oid=head,
+            changed_paths=("leased-component",), changed_file_count=1,
+            file_scope_sha256="b" * 64, file_scope_complete=True, head_repository="org/test",
+            base_branch="main", same_repository_head=True,
+        )
+        from dataclasses import replace
+
+        reservations = [replace(reservation, head_oid="f" * 40)]
+        monkeypatch.setattr(dispatcher, "_open_pr_reservations", lambda **kw: reservations)
+        with pytest.raises(StateError, match="checkout head changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        reservations[:] = [replace(reservation, branch="other")]
+        with pytest.raises(StateError, match="own PR lineage changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        reservations[:] = [reservation]
     preview = dispatcher.resume_orphaned_run(run_id, **arguments)
     amendment = preview["amendment"]
     assert preview["status"] == "scope-amendment-preview"
@@ -6535,6 +6563,19 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     with sqlite3.connect(database) as target:
         target.execute("UPDATE leases SET acquired_at_unix=?,updated_at_unix=?",
                        (int(recovered_at.timestamp()), int(recovered_at.timestamp())))
+    if revision_case == "unchanged-published":
+        guard = f"path:{orphaned['workspace_path']}"
+        with sqlite3.connect(database) as target:
+            live = target.execute("SELECT * FROM leases LIMIT 1").fetchone()
+            target.execute(
+                "INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (guard, "foreign-writer", *live[2:]),
+            )
+        with pytest.raises(StateError, match="checkout occupied"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        assert store.run(run_id) == orphaned
+        with sqlite3.connect(database) as target:
+            target.execute("DELETE FROM leases WHERE resource_key=?", (guard,))
     resumed = dispatcher.resume_orphaned_run(run_id, **arguments)
     assert resumed["status"] == "resumed", resumed
     current = resumed["run"]

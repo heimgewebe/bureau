@@ -3126,13 +3126,22 @@ def _same_run_own_pr_recovery_state(
     reservations: list[legacy.Reservation],
     registry: Registry,
     intent: dict[str, Any],
+    *,
+    bind_publication: bool = False,
 ) -> _SameRunOwnPrRecoveryState | None:
     """Validate persisted same-run authority, without Git or provider I/O."""
     approval = intent.get("operator_approval")
     expected = approval.get("own_pr_continuation") if isinstance(approval, dict) else None
-    if expected is None:
+    published = expected is None and bind_publication
+    if published:
+        if not any(
+            isinstance(item, OpenPullRequestReservation) and task.id in item.task_ids
+            for item in reservations
+        ):
+            return None
+    elif expected is None:
         return None
-    if not isinstance(expected, dict):
+    elif not isinstance(expected, dict):
         raise legacy.StateError("orphan resume own PR continuation is invalid")
     state = _own_pr_continuation_state(
         connection, task, reservations, registry, same_run_recovery=True,
@@ -3150,6 +3159,15 @@ def _same_run_own_pr_recovery_state(
         "file_scope_sha256": pr.file_scope_sha256,
         "scope_sha256": scope["scope_sha256"],
     }
+    if published:
+        # A PR published after admission cannot be in the original approval.
+        # Bind the original workspace, never substitute the PR tip as its baseline.
+        if not approval.get("current_baseline_identity_sha256") or not pr.file_scope_sha256:
+            raise legacy.StateError("orphan resume published PR lacks original identity")
+        expected = {
+            **identity, "workspace": workspace,
+            "repository_identity_sha256": approval["current_baseline_identity_sha256"],
+        }
     if (
         old_intent != intent
         or row["run_id"] != intent["run_id"]
@@ -3157,7 +3175,7 @@ def _same_run_own_pr_recovery_state(
         or expected.get("workspace") != workspace
         or intent.get("lease_owner_id") != f"bureau-run:{row['run_id']}"
         or any(expected.get(key) != value for key, value in identity.items())
-        or workspace["baseline_commit"] != pr.head_oid
+        or (not published and workspace["baseline_commit"] != pr.head_oid)
     ):
         raise legacy.StateError("orphan resume exact own PR binding changed")
     return expected, state
@@ -3185,6 +3203,10 @@ def _same_run_own_pr_recovery_observation(
         checkout = _own_pr_convergence_observation(path, pr.branch, allow_scoped_dirty=True)
         if checkout["head"] != pr.head_oid:
             raise legacy.StateError("orphan resume own PR checkout head changed")
+        if workspace["baseline_commit"] != pr.head_oid:
+            _own_pr_convergence_git(
+                path, "merge-base", "--is-ancestor", workspace["baseline_commit"], pr.head_oid,
+            )
         patch = _own_pr_retained_patch(
             task, repo, path, scope, intent,
             previous_run_id=row["run_id"], head_oid=pr.head_oid, same_run_recovery=True,
@@ -8671,6 +8693,7 @@ class Dispatcher(legacy.Dispatcher):
                 raise legacy.StateError("orphan resume claim capabilities are invalid")
             recovery_state = _same_run_own_pr_recovery_state(
                 connection, task, fresh_open_pr_reservations, fresh_registry, intent,
+                bind_publication=scope_amendment is not None and task.sha256 == row["task_sha256"],
             )
             if preflight:
                 recovery = _same_run_own_pr_recovery_observation(task, recovery_state)
@@ -8711,7 +8734,7 @@ class Dispatcher(legacy.Dispatcher):
             required_keys = sorted(
                 _coordinated_grabowski_resource_keys(
                     self.registry.resources, task, open_pr_scope
-                ) | _own_pr_continuation_resource_keys(continuation)
+                ) | _own_pr_continuation_resource_keys(continuation if own_pr else None)
             )
             successor = None
             if scope_amendment is not None:
@@ -8800,6 +8823,16 @@ class Dispatcher(legacy.Dispatcher):
             event_amendment = {}
             if successor is not None:
                 assert resource_connection is not None and normalized_lease is not None
+                # Resuming the same checkout transfers no branch or workspace.
+                # Preserve the exact path generation and exclude competing checkout
+                # writers under the resource barrier before committing the CAS.
+                if recovery is not None:
+                    guards = _own_pr_continuation_resource_keys(recovery["continuation"])
+                    if any(resource_connection.execute(
+                        "SELECT 1 FROM leases WHERE resource_key=? AND expires_at_unix>?",
+                        (key, int(datetime.now(timezone.utc).timestamp())),
+                    ).fetchone() for key in guards):
+                        raise legacy.StateError("orphan resume published PR checkout occupied")
                 keys = successor["intent"]["required_resource_keys"]
                 live_keys = {
                     item["resource_key"] for item in resource_connection.execute(

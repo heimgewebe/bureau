@@ -69,9 +69,16 @@ def test_inventory_covers_systemd_exec_start_commands() -> None:
     assert (
         units["ops/systemd/bureau-state-retention.service"]["matched_console_script"] == "bureau"
     )
-    assert "OnSuccess=bureau-state-retention.service" in (
-        ROOT / "ops/systemd/bureau-state-restore-test.service"
-    ).read_text(encoding="utf-8")
+    restore = (ROOT / "ops/systemd/bureau-state-restore-test.service").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    assert "OnSuccess=bureau-state-retention.service" in restore
+    assert [line for line in restore if line.startswith("RestrictAddressFamilies=")] == [
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
+    ]
+    for step in ("backup", "retention"):
+        unit = (ROOT / f"ops/systemd/bureau-state-{step}.service").read_text(encoding="utf-8")
+        assert "RestrictAddressFamilies=AF_UNIX" in unit.splitlines()
     assert "-%h/.local/state/bureau-closure/review-receipts" in (
         ROOT / "ops/systemd/bureau-state-retention.service"
     ).read_text(encoding="utf-8")

@@ -8160,6 +8160,11 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
 
 @pytest.mark.parametrize(("broad", "other", "blocked"), [
     (False, "path:/repo/src/unrelated", False),
+    (False, "repo:/repo:branch:unrelated", False),
+    (False, "repo:/repo:branch:original", True),
+    (False, "repo:/checkout:branch:unrelated", True),
+    (False, "repo:/checkout:branch:original", True),
+    (False, "path:/repo/src/owned/name:branch:literal", True),
     (False, "path:/repo/src/owned/child", True),
     (False, "path:/repo/src", True),
     (False, "repo:/repo", True),
@@ -8173,15 +8178,16 @@ def test_terminal_pr_conflicts_follow_original_scope(broad, other, blocked):
         keys.append("repo:/repo")
     intent = {"required_resource_keys": keys, "lease_owner_id": "original", "run_id": "run"}
     db = sqlite3.connect(":memory:")
+    arguments = db, intent, Path("/checkout"), Path("/repo"), "original"
     try:
         db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
         db.execute("CREATE TABLE leases (resource_key TEXT, owner_id TEXT, expires_at_unix INT)")
         db.execute("INSERT INTO leases VALUES (?, 'foreign', ?)", (other, int(time.time()) + 600))
         if blocked:
             with pytest.raises(StateError, match="competing writer"):
-                bureau_v2._exclude_terminal_writers(db, intent, Path("/checkout"))
+                bureau_v2._exclude_terminal_writers(*arguments)
         else:
-            bureau_v2._exclude_terminal_writers(db, intent, Path("/checkout"))
+            bureau_v2._exclude_terminal_writers(*arguments)
     finally:
         db.close()
 

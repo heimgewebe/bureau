@@ -11757,15 +11757,19 @@ def _check_terminal_release(
 
 def _exclude_terminal_writers(
     resources: sqlite3.Connection, intent: dict[str, Any], workspace: Path,
+    repository: Path, branch: str,
 ) -> None:
     keys = set(intent["required_resource_keys"])
-    # The physical checkout is always exclusive. Only a declared repo
-    # guard covers all files in its canonical source repository.
-    roots = {workspace}
-    roots.update(
-        Path(k.split(":", 1)[1]) for k in keys
-        if k.startswith(("path:", "repo:")) and ":branch:" not in k
-    )
+    keys.update(_own_pr_continuation_resource_keys({"workspace": {
+        "workspace_branch": branch, "workspace_path": str(workspace),
+        "repository": str(repository),
+    }}))
+    # Path leases and physical checkout identity are distinct from a
+    # canonical branch key. Never erase a branch suffix to infer a repo guard.
+    roots = {Path(k[5:]) for k in keys if k.startswith("path:")}
+    roots.update(Path(k[5:]) for k in keys if k.startswith("repo:") and (
+        k == f"repo:{repository}" or os.path.lexists(k[5:])
+    ))
     now = datetime.now(timezone.utc).timestamp()
     if resources.execute(
         "SELECT 1 FROM metadata WHERE key=?", ("bureau-pr-owner-release-v1:" + intent["run_id"],)
@@ -11778,9 +11782,9 @@ def _exclude_terminal_writers(
             raise legacy.StateError("terminal PR owner still present")
         if expires <= now:
             continue
-        path = Path(key.split(":", 1)[1].split(":branch:", 1)[0]) if key.startswith(
-            ("path:", "repo:")
-        ) else None
+        path = Path(key[5:]) if key.startswith(("path:", "repo:")) else None
+        if key.startswith(f"repo:{workspace}:") and not os.path.lexists(key[5:]):
+            raise legacy.StateError("terminal PR has a competing writer in checkout")
         if key in keys or (path and any(
             root == path or root in path.parents or path in root.parents for root in roots
         )):
@@ -11896,7 +11900,9 @@ def _record_pr_verification_handoff(
                 raise legacy.StateError(reason)
             if _runtime_registry_snapshot_identity(registry) is None:
                 raise legacy.StateError("terminal PR requires authoritative registry")
-            _exclude_terminal_writers(resources, intent, workspace)
+            _exclude_terminal_writers(
+                resources, intent, workspace, Path(repository_path), run["workspace_branch"],
+            )
         else:
             lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
             if lease.get("status") != "active-bound":

@@ -4255,6 +4255,10 @@ def _scope_amendment(
             return observation
 
         workspace_preimage = observe_original_workspace()
+        # Before execution only the original commit plus observed scoped
+        # working changes are eligible. A caller cannot rebase the grant.
+        if active and workspace_preimage["head"] != envelope["baseline_commit"]:
+            raise legacy.StateError("active scope requires original baseline commit")
         if workspace_preimage["head"] != request["expected_workspace_head"]:
             raise legacy.StateError("scope amendment retained workspace head changed")
         retained_patch = _own_pr_retained_patch(

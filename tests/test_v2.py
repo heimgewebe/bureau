@@ -6442,6 +6442,25 @@ def test_active_scope_preimage_binds_existing_owner_and_reservations(
         dispatcher.preview_active_scope(run["run_id"], **args)
 
 
+def test_active_scope_rejects_clean_committed_addition(registry_factory, tmp_path, monkeypatch):
+    _, dispatcher, run, _, _, _, args = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="add-projected-active",
+    )
+    workspace = Path(run["workspace_path"])
+    (workspace / "provider-catalog.json").write_text("outside prior grant")
+    bureau_v2._git(workspace, "add", "--", "provider-catalog.json")
+    bureau_v2._git(
+        workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-m", "out of scope",
+    )
+    assert not bureau_v2._git(workspace, "status", "--porcelain").stdout
+    args["scope_amendment"]["expected_workspace_head"] = bureau_v2._git(
+        workspace, "rev-parse", "HEAD",
+    ).stdout.strip()
+    with pytest.raises(legacy.StateError, match="original baseline commit"):
+        dispatcher.preview_active_scope(run["run_id"], **args)
+
+
 def test_active_scope_commit_preserves_assignment(registry_factory, tmp_path, monkeypatch):
     store, dispatcher, run, _intent, database, _added, args = _scope_amendment_fixture(
         registry_factory, tmp_path, monkeypatch, revision_case="add-projected-active",

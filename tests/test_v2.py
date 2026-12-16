@@ -6217,10 +6217,13 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     root = registry_factory(1, mode="write")
     for name in ("leased-component", "provider-catalog.json", "other.json"):
         (root / name).write_text("{}")
-    if revision_case in {"unchanged-repo", "unchanged-published"}:
+    if (
+        revision_case in {"unchanged-repo", "unchanged-published"}
+        or revision_case.startswith("add-projected")
+    ):
         resource_path = root / "registry/resources/1.json"
         resource = json.loads(resource_path.read_text())
-        if revision_case == "unchanged-repo":
+        if revision_case == "unchanged-repo" or revision_case.startswith("add-projected"):
             resource["grabowski_key"] = f"repo:{root}"
         resource_path.write_text(json.dumps(resource))
         task_path = next((root / "registry/tasks").glob("*.json"))
@@ -6272,12 +6275,27 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
             dispatcher, "_coordinated_claim_approval_extensions",
             lambda task: {"current_baseline_identity_sha256": identity},
         )
+    if revision_case.startswith("add-projected"):
+        reservation = bureau_v2.OpenPullRequestReservation(
+            run_id="open-pr:org/test#2", resource="repo", mode="write-blocker", amount=1,
+            repository="org/test", number=2, branch="other",
+            base_oid=git_output(root, "rev-parse", "HEAD"), head_oid="e" * 40,
+            changed_paths=("other.json",), changed_file_count=1,
+            file_scope_sha256="b" * 64, file_scope_complete=True, head_repository="org/test",
+            base_branch="main", same_repository_head=True,
+        )
+        reservations = [reservation]
+        monkeypatch.setattr(dispatcher, "_open_pr_reservations", lambda **kw: reservations)
     intent = dispatcher.claim_intent(
         "operator", ("repository",), task_id=task_id,
         approved=True, approval_source="scope amendment regression",
     )["intent"]
     binding, database = coordinated_lease_database(tmp_path / "lease-db", intent)
     claimed = dispatcher.commit_claim_intent(intent, binding, resource_db=database)
+    if revision_case.startswith("add-projected"):
+        assert intent["required_resource_keys"] == [f"path:{root / 'leased-component'}"]
+        assert intent["operator_approval"]["open_pr_nonconflict"]["requires_evidence"]
+        reservations.clear()
     run_id = claimed["run"]["run_id"]
     bureau_v2.create_workspace(
         registry, store, run_id, Path(intent["workspace"]["workspace_path"]).parent
@@ -6314,6 +6332,8 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
             paths.append(f"path:{root.parent / 'unrelated'}")
         else:
             paths.append(new_key)
+        if revision_case == "add-projected-extra":
+            paths.append(f"path:{root / 'other.json'}")
         if revision_case == "other_semantics":
             revised["priority"]["rank"] += 1
         # Test fixture for the existing StateStore publication transaction.
@@ -6346,11 +6366,14 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     return store, dispatcher, orphaned, intent, database, new_key, arguments
 
 
+@pytest.mark.parametrize("revision_case", ["add", "add-projected"])
 def test_orphan_scope_amendment_preserves_identity_and_original_envelope(
-    registry_factory, tmp_path, monkeypatch
+    registry_factory, tmp_path, monkeypatch, revision_case
 ):
     store, dispatcher, orphaned, original, database, new_key, arguments = (
-        _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch)
+        _scope_amendment_fixture(
+            registry_factory, tmp_path, monkeypatch, revision_case=revision_case
+        )
     )
     run_id = orphaned["run_id"]
     prior_envelope = json.loads(store.envelope_path(run_id).read_text())
@@ -6401,7 +6424,45 @@ def test_orphan_scope_amendment_preserves_identity_and_original_envelope(
     assert store.replay_projection()["authoritative_root_sha256"]
 
 
-@pytest.mark.parametrize("case", ["remove", "directory", "outside", "other_semantics"])
+def test_orphan_scope_amendment_closed_projection_rechecks_pr_changes(
+    registry_factory, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    store, dispatcher, orphaned, original, _, _, arguments = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="add-projected"
+    )
+    run_id = orphaned["run_id"]
+    preview = dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert not preview["amendment"]["open_pr_nonconflict"]["requires_evidence"]
+    arguments["scope_amendment"]["expected_amendment_sha256"] = (
+        preview["amendment"]["amendment_sha256"]
+    )
+    pr = bureau_v2.OpenPullRequestReservation(
+        run_id="open-pr:org/test#3", resource="repo", mode="write-blocker", amount=1,
+        repository="org/test", number=3, branch="other",
+        base_oid=original["workspace"]["baseline_commit"], head_oid="f" * 40,
+        changed_paths=("other.json",), changed_file_count=1,
+        file_scope_sha256="b" * 64, file_scope_complete=True, head_repository="org/test",
+        base_branch="main", same_repository_head=True,
+    )
+    reservations = [pr]
+    monkeypatch.setattr(dispatcher, "_open_pr_reservations", lambda **kw: reservations)
+    with pytest.raises(StateError, match="preview changed"):
+        dispatcher.resume_orphaned_run(run_id, **arguments)
+    for conflict in (
+        replace(pr, changed_paths=("provider-catalog.json",)),
+        replace(pr, file_scope_complete=False),
+    ):
+        reservations[:] = [conflict]
+        with pytest.raises(StateError, match="eligibility changed"):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+    assert store.run(run_id) == orphaned
+
+
+@pytest.mark.parametrize(
+    "case", ["remove", "directory", "outside", "other_semantics", "add-projected-extra"]
+)
 def test_orphan_scope_amendment_rejects_non_additive_or_non_file_revision(
     registry_factory, tmp_path, monkeypatch, case
 ):

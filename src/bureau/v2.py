@@ -3873,6 +3873,37 @@ def _orphan_scope_amendment(
     ):
         raise legacy.StateError("scope amendment requires exact path lists")
     added = sorted(set(new_keys) - set(old_keys))
+    # A disjoint PR can disappear between issuance and an additive resume.
+    # Only the historical, proven file-only projection may survive that
+    # change. Never drop an original, explicit, foreign or custom guard.
+    if not same_scope and sorted(new_keys) != required_keys:
+        prior = original["operator_approval"].get("open_pr_nonconflict") or {}
+        repository = task.execution.get("working_repository")
+        guard = f"repo:{repository}"
+        claims = [claim for claim in task.claims if claim.mode in {"write", "exclusive"}]
+        resource = resources.get(claims[0].resource) if len(claims) == 1 else None
+        if (
+            len(added) == 1
+            and not open_pr_scope["requires_evidence"]
+            and not open_pr_scope.get("reservations")
+            and resource is not None and resource.path == repository
+            and resource.grabowski_key == guard
+            and guard not in new_keys
+            and sorted([*new_keys, guard]) == required_keys
+            and sorted(old_keys) == original["required_resource_keys"]
+            and prior.get("requires_evidence") is True
+            and prior.get("task_sha256") == row["task_sha256"]
+            and prior.get("classification_counts", {}).get("scope-proven-disjoint", 0)
+            and _task_write_scope_for_repository(task, resource)["classification"] == "scope-ready"
+        ):
+            scope = prior.get("requested_scopes", {}).get(resource.id, {})
+            if (
+                scope.get("classification") == "scope-ready"
+                and scope.get("repository") == repository
+                and sorted(f"path:{repository}/{path}" for path in scope["paths"])
+                == sorted(old_keys)
+            ):
+                required_keys = sorted(new_keys)
     if same_scope:
         # A later disjoint PR can project away the implicit primary guard
         # for a *new* claim. Retain it only if both the original issuance

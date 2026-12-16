@@ -11604,6 +11604,7 @@ def _merged_pr_publication_matches(
 
 def _pr_handoff_publication(
     connection: sqlite3.Connection, run: dict[str, Any],
+    *, terminal: TerminalPRRelease | None = None,
 ) -> dict[str, Any]:
     """Recover the immutable writer-retirement binding from the existing event journal."""
     rows = connection.execute(
@@ -11618,6 +11619,11 @@ def _pr_handoff_publication(
     if len(facts) != 1:
         raise legacy.StateError("PR handoff retirement binding is missing or ambiguous")
     fact = facts[0]
+    if terminal and (
+        fact.get("terminal_release") != terminal.pins()
+        or fact.get("retirement_sha256") != terminal.retirement_sha256
+    ):
+        raise legacy.StateError("terminal PR replay evidence mismatch")
     publication = fact.get("publication")
     if (
         fact.get("writer_retired") is not True
@@ -11639,8 +11645,9 @@ def _pr_handoff_publication(
 
 def _pr_handoff_release_confirmed(
     connection: sqlite3.Connection, run: dict[str, Any],
+    *, terminal: TerminalPRRelease | None = None,
 ) -> bool:
-    _pr_handoff_publication(connection, run)
+    _pr_handoff_publication(connection, run, terminal=terminal)
     rows = connection.execute(
         "SELECT payload_json FROM events WHERE run_id=? AND event_type='run-heartbeat' "
         "ORDER BY event_id", (run["run_id"],),
@@ -11655,6 +11662,11 @@ def _pr_handoff_release_confirmed(
     if len(matches) != 1:
         raise legacy.StateError("PR handoff release binding is ambiguous")
     fact = matches[0]
+    if terminal and (
+        fact.get("terminal_release") != terminal.pins()
+        or fact.get("release_receipt_sha256") != terminal.release_sha256
+    ):
+        raise legacy.StateError("terminal PR replay evidence mismatch")
     if (
         fact.get("external_id") != run.get("external_id")
         or fact.get("envelope_sha256") != run.get("envelope_sha256")
@@ -11670,6 +11682,106 @@ def pr_handoff_release_confirmed(store: StateStore, run: dict[str, Any]) -> bool
         return _pr_handoff_release_confirmed(connection, run)
 
 
+@dataclass(frozen=True)
+class TerminalPRRelease:
+    """Independent pins from the original pickup journal and verified audit chain."""
+
+    retirement_sha256: str
+    terminal_sha256: str
+    release_sha256: str
+    audit_sha256: str
+
+    def pins(self) -> dict[str, str]:
+        pins = vars(self).copy()
+        if any(not isinstance(v, str) or not re.fullmatch(r"[a-f0-9]{64}", v)
+               for v in pins.values()):
+            raise legacy.StateError("invalid terminal PR evidence digest")
+        return pins
+
+
+def _check_terminal_release(
+    run: dict[str, Any], envelope: dict[str, Any], retirement: dict[str, Any],
+    terminal: dict[str, Any], release: dict[str, Any], audit: dict[str, Any],
+    pins: TerminalPRRelease,
+) -> None:
+    intent = envelope["claim_intent"]
+    owner = intent["lease_owner_id"]
+    keys = intent["required_resource_keys"]
+    claim = intent["intent_sha256"]
+    original = envelope["lease_binding"]
+    saved = terminal["run"]
+    request = terminal["release"]
+    binding = terminal["lease"]["binding"]
+    material = dict(audit)
+    digest = material.pop("record_sha256")
+    observed = binding["observed_at_unix"]
+    released_at = datetime.fromisoformat(audit["timestamp"]).timestamp()
+    if (
+        digest != pins.audit_sha256 or legacy.sha256_json(material) != digest
+        or audit["operation"] != "bureau-pickup-release"
+        or audit["bureau_result_kind"] != "grabowski_bureau_pickup_release"
+        or audit["bureau_status"] != "released" or audit["ambiguity"] is not False
+        or audit["run_id"] != run["run_id"] or owner != f"bureau-run:{run['run_id']}"
+        or terminal["status"] != "coordinated" or terminal["claim_intent_sha256"] != claim
+        or terminal["lease"]["status"] != "terminal-release-pending"
+        or any(saved[k] != v for k, v in run.items())
+        or request["required"] is not True or request["claim_intent_sha256"] != claim
+        or request["owner_id"] != owner or request["resource_keys"] != keys
+        or binding["owner_id"] != owner or binding["resource_keys"] != keys
+        or binding["task_id"] != run["task_id"]
+        or binding["resource_db"] != original["resource_db"]
+        or release["owner_id"] != owner or release["force"] is not False
+        or release["snapshot_guarded"] is not True or release["preserved_resource_keys"] != []
+        or release["released_resource_keys"] != keys
+        or not retirement["observed_at_unix"] <= observed <= released_at
+        or not keys or len(set(keys)) != len(keys)
+    ):
+        raise legacy.StateError("terminal PR release binding mismatch")
+    for key, first, last, actual in zip(
+        keys, original["lease_snapshots"], binding["lease_snapshots"], release["released"],
+        strict=True,
+    ):
+        if (
+            last["resource_key"] != key or last["owner_id"] != owner
+            or any(last[k] != first[k] for k in (
+                "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
+            ))
+            or any(actual[k] != last[k] for k in last)
+            or not first["updated_at_unix"] <= last["updated_at_unix"] <= observed
+            or last["expires_at_unix"] < first["expires_at_unix"]
+            or released_at >= last["expires_at_unix"]
+            or first["acquired_at_unix"] > retirement["observed_at_unix"]
+        ):
+            raise legacy.StateError("terminal PR release snapshot mismatch")
+
+
+def _exclude_terminal_writers(
+    resources: sqlite3.Connection, intent: dict[str, Any], workspace: Path, repository: Path,
+) -> None:
+    keys = set(intent["required_resource_keys"])
+    roots = {workspace, repository}
+    roots.update(Path(k[5:]) for k in keys if k.startswith("path:"))
+    now = datetime.now(timezone.utc).timestamp()
+    if resources.execute(
+        "SELECT 1 FROM metadata WHERE key=?", ("bureau-pr-owner-release-v1:" + intent["run_id"],)
+    ).fetchone():
+        raise legacy.StateError("terminal PR has a competing release receipt")
+    for key, owner, expires in resources.execute(
+        "SELECT resource_key, owner_id, expires_at_unix FROM leases"
+    ):
+        if owner == intent["lease_owner_id"]:
+            raise legacy.StateError("terminal PR owner still present")
+        if expires <= now:
+            continue
+        path = Path(key.split(":", 1)[1].split(":branch:", 1)[0]) if key.startswith(
+            ("path:", "repo:")
+        ) else None
+        if key in keys or (path and any(
+            root == path or root in path.parents or path in root.parents for root in roots
+        )):
+            raise legacy.StateError("terminal PR has a competing writer")
+
+
 def _record_pr_verification_handoff(
     registry: Registry,
     store: StateStore,
@@ -11677,6 +11789,7 @@ def _record_pr_verification_handoff(
     pull_request: int,
     expected_head: str,
     *,
+    terminal: TerminalPRRelease | None = None,
     verify_writer_retired: Callable[[dict[str, Any], dict[str, Any]], str | None],
     resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
 ) -> dict[str, Any]:
@@ -11722,9 +11835,11 @@ def _record_pr_verification_handoff(
     if run.get("external_system") == PR_VERIFICATION_SYSTEM:
         with store.connect() as connection:
             publication = _pr_handoff_publication(connection, run)
-            confirmed = _pr_handoff_release_confirmed(connection, run)
+            confirmed = _pr_handoff_release_confirmed(connection, run, terminal=terminal)
         if run.get("external_id") != external_id or run["state"] != "verifying":
             raise legacy.StateError("PR handoff replay target mismatch")
+        if terminal and not confirmed:
+            raise legacy.StateError("terminal PR replay lacks release confirmation")
         return {
             "status": "already-recorded", "run": run, "publication": publication,
             "release_confirmed": confirmed,
@@ -11733,7 +11848,10 @@ def _record_pr_verification_handoff(
     if checkout["head"] != expected_head:
         raise legacy.StateError("PR handoff checkout head mismatch")
     publication = observe_run_pr_publication(run, repository, pull_request, expected_head)
-    if run["state"] not in legacy.ACTIVE_STATES:
+    if terminal:
+        if run["state"] != "orphaned" or run["reservations"]:
+            raise legacy.StateError("terminal PR requires an unreserved orphan")
+    elif run["state"] not in legacy.ACTIVE_STATES:
         raise legacy.StateError("PR handoff run is not active")
     if run.get("external_system") is not None and (
         run.get("external_system") != PR_VERIFICATION_SYSTEM
@@ -11745,7 +11863,11 @@ def _record_pr_verification_handoff(
     # The native caller retains its writer-retirement barrier across this
     # callback and the transaction. An exception leaves Bureau unchanged.
     retirement_sha256 = verify_writer_retired(run, envelope)
-    with store.immediate() as connection:
+    barrier = (
+        _runtime_closeout_resource_write_barrier(resource_db, run_id=run_id)
+        if terminal else nullcontext()
+    )
+    with barrier as resources, store.immediate() as connection:
         row = connection.execute(
             "SELECT * FROM runs WHERE run_id=?", (run_id,)
         ).fetchone()
@@ -11763,9 +11885,17 @@ def _record_pr_verification_handoff(
             raise legacy.StateError("PR handoff task or plan revision changed")
         if _own_pr_convergence_observation(workspace, run["workspace_branch"]) != checkout:
             raise legacy.StateError("PR handoff checkout changed")
-        lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
-        if lease.get("status") != "active-bound":
-            raise legacy.StateError("PR handoff requires the original live owner binding")
+        if terminal:
+            reason = _historical_orphaned_closeout_precondition_reason(connection, row)
+            if reason:
+                raise legacy.StateError(reason)
+            if _runtime_registry_snapshot_identity(registry) is None:
+                raise legacy.StateError("terminal PR requires authoritative registry")
+            _exclude_terminal_writers(resources, intent, workspace, Path(repository_path))
+        else:
+            lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
+            if lease.get("status") != "active-bound":
+                raise legacy.StateError("PR handoff requires the original live owner binding")
         _require_pr_verification_state_fence(connection, install=True)
         connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         now = legacy.utc_now()
@@ -11776,22 +11906,76 @@ def _record_pr_verification_handoff(
             (
                 PR_VERIFICATION_SYSTEM, external_id,
                 "succeeded" if publication["publication_state"] == "merged" else "running",
-                now, now, now, run_id,
+                now, now, run["heartbeat_at"] if terminal else now, run_id,
             ),
         )
         store.event(
             connection, "external-bound",
             {"system": PR_VERIFICATION_SYSTEM, "external_id": external_id,
              "writer_retired": True, "publication": publication,
-             "retirement_sha256": retirement_sha256}, run_id,
+             "retirement_sha256": retirement_sha256,
+             **({"terminal_release": terminal.pins()} if terminal else {})}, run_id,
         )
+        if terminal:
+            # Existing release event consumed by the v7 fence. No heartbeat
+            # renewal, reservation, Resource mutation or PR release receipt.
+            store.event(connection, "run-heartbeat", {
+                "source": "pr-verification-owner-release",
+                "external_id": external_id, "envelope_sha256": run["envelope_sha256"],
+                "release_receipt_sha256": terminal.release_sha256,
+                "terminal_release": terminal.pins(),
+            }, run_id)
+            if not _pr_handoff_release_confirmed(
+                connection, {**run, "external_id": external_id}, terminal=terminal,
+            ):
+                raise legacy.StateError("terminal PR release readback failed")
     return {
         "status": "recorded",
         "run": store.run(run_id),
         "publication": publication,
-        "release_confirmed": False,
-        "does_not_establish": ["lease_release", "task_verification", "runtime_correctness"],
+        "release_confirmed": terminal is not None,
+        "does_not_establish": [
+            *([] if terminal else ["lease_release"]), "task_verification", "runtime_correctness",
+        ],
     }
+
+
+def _pickup_journal_evidence(journal: Path, name: str, digest: str) -> dict[str, Any]:
+    receipt_path = journal / name
+    # The private, digest-named pickup journal is the native evidence
+    # transport, never an arbitrary caller-supplied path or boolean.
+    for directory in (journal.parent.parent, journal.parent, journal):
+        observed = directory.lstat()
+        if (
+            directory.resolve() != directory
+            or not stat.S_ISDIR(observed.st_mode)
+            or observed.st_uid != os.getuid()
+            or stat.S_IMODE(observed.st_mode) != 0o700
+        ):
+            raise legacy.StateError("native PR retirement journal unsafe")
+    descriptor = os.open(
+        receipt_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+    )
+    with os.fdopen(descriptor, "rb") as stream:
+        observed = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(observed.st_mode)
+            or observed.st_uid != os.getuid()
+            or stat.S_IMODE(observed.st_mode) != 0o600
+            or observed.st_nlink != 1
+            or observed.st_size > 262144
+        ):
+            raise legacy.StateError("native PR retirement evidence unsafe")
+        raw = stream.read(262145)
+    if len(raw) != observed.st_size or hashlib.sha256(raw).hexdigest() != digest:
+        raise legacy.StateError("native PR retirement evidence digest mismatch")
+    try:
+        proof = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise legacy.StateError("native PR retirement evidence invalid") from exc
+    if not isinstance(proof, dict):
+        raise legacy.StateError("invalid native pickup journal object")
+    return proof
 
 
 def record_native_pr_writer_retirement(
@@ -11802,6 +11986,9 @@ def record_native_pr_writer_retirement(
     expected_head: str,
     retirement_sha256: str,
     *,
+    terminal: TerminalPRRelease | None = None,
+    verified_audit: Callable[[str], dict[str, Any]] | None = None,
+    observe_writers: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     resource_db: Path = runtime_refresh.DEFAULT_GRABOWSKI_RESOURCE_DB,
 ) -> dict[str, Any]:
     """Consume only the existing pickup coordinator's exact direct-writer proof.
@@ -11809,6 +11996,11 @@ def record_native_pr_writer_retirement(
     The native caller holds the pickup run lock and derives positive
     checkout/task/process/lease observations itself. External/scoped
     executor retirement is not inferred from a missing heartbeat.
+
+    For a terminal release the native controller must supply independent
+    journal pins, a verified audit-chain lookup, and a fresh linked-checkout
+    observation (processes, tasks and leases) under the same run lock.
+    Only the original terminal CAS is recorded. No owner is reacquired.
     """
     if (
         re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}", run_id) is None
@@ -11817,40 +12009,16 @@ def record_native_pr_writer_retirement(
         raise legacy.StateError("native PR retirement identity invalid")
     resource_path = runtime_refresh._validate_resource_database_path(resource_db)
     journal = resource_path.parent / "bureau-pickup" / "runs" / run_id
-    receipt_path = journal / f"pr-retirement-{retirement_sha256}.json"
+
+    if terminal:
+        terminal.pins()
+        if terminal.retirement_sha256 != retirement_sha256:
+            raise legacy.StateError("terminal PR retirement pin mismatch")
 
     def verify(run: dict[str, Any], envelope: dict[str, Any]) -> str:
-        # The private, digest-named pickup journal is the native evidence
-        # transport, never an arbitrary caller-supplied path or boolean.
-        for directory in (journal.parent.parent, journal.parent, journal):
-            observed = directory.lstat()
-            if (
-                directory.resolve() != directory
-                or not stat.S_ISDIR(observed.st_mode)
-                or observed.st_uid != os.getuid()
-                or stat.S_IMODE(observed.st_mode) != 0o700
-            ):
-                raise legacy.StateError("native PR retirement journal unsafe")
-        descriptor = os.open(
-            receipt_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        proof = _pickup_journal_evidence(
+            journal, f"pr-retirement-{retirement_sha256}.json", retirement_sha256,
         )
-        with os.fdopen(descriptor, "rb") as stream:
-            observed = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(observed.st_mode)
-                or observed.st_uid != os.getuid()
-                or stat.S_IMODE(observed.st_mode) != 0o600
-                or observed.st_nlink != 1
-                or observed.st_size > 262144
-            ):
-                raise legacy.StateError("native PR retirement evidence unsafe")
-            raw = stream.read(262145)
-        if len(raw) != observed.st_size or hashlib.sha256(raw).hexdigest() != retirement_sha256:
-            raise legacy.StateError("native PR retirement evidence digest mismatch")
-        try:
-            proof = json.loads(raw)
-        except (ValueError, TypeError) as exc:
-            raise legacy.StateError("native PR retirement evidence invalid") from exc
         intent = envelope["claim_intent"]
         task = envelope["task"]
         identity = {
@@ -11874,7 +12042,7 @@ def record_native_pr_writer_retirement(
             not isinstance(proof, dict)
             or any(proof.get(key) != value for key, value in expected.items())
             or task.get("execution", {}).get("mode") != "interactive-agent"
-            or run["state"] not in {"assigned", "running"}
+            or (not terminal and run["state"] not in {"assigned", "running"})
             or any(run.get(key) is not None for key in (
                 "external_system", "external_id", "external_state", "external_observed_at",
             ))
@@ -11883,14 +12051,39 @@ def record_native_pr_writer_retirement(
                 "resource_leases": 0, "tasks": 0, "processes": 0,
             }
             or type(proof.get("observed_at_unix")) is not int
-            or not 0 <= datetime.now(timezone.utc).timestamp() - proof["observed_at_unix"] <= 120
+            or (not terminal and not (
+                0 <= datetime.now(timezone.utc).timestamp() - proof["observed_at_unix"] <= 120
+            ))
         ):
             raise legacy.StateError("native PR retirement proof binding or liveness invalid")
+        if terminal:
+            if verified_audit is None or observe_writers is None:
+                raise legacy.StateError("terminal PR requires native audit and writer observers")
+            audit = verified_audit(terminal.audit_sha256)
+            try:
+                _check_terminal_release(
+                    run, envelope, proof,
+                    _pickup_journal_evidence(
+                        journal, "terminal-readback.json", terminal.terminal_sha256,
+                    ),
+                    _pickup_journal_evidence(
+                        journal, "release-result.json", terminal.release_sha256,
+                    ),
+                    audit, terminal,
+                )
+            except (TypeError, KeyError, ValueError, AttributeError) as exc:
+                raise legacy.StateError("malformed terminal PR evidence") from exc
+            current = observe_writers(run)
+            if (
+                current.get("blocking") is not False
+                or current.get("blocking_counts") != proof["blocking_counts"]
+            ):
+                raise legacy.StateError("terminal PR writer retirement unproven")
         return retirement_sha256
 
     return _record_pr_verification_handoff(
         registry, store, run_id, pull_request, expected_head,
-        verify_writer_retired=verify, resource_db=resource_db,
+        verify_writer_retired=verify, resource_db=resource_db, terminal=terminal,
     )
 
 

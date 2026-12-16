@@ -611,6 +611,81 @@ def test_initial_backup_lock_deadline_and_bad_root(tmp_path: Path, monkeypatch) 
     assert sleeps == [0.5, 0.25]
 
 
+def test_transaction_lock_waits_briefly_and_never_unbounded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bureau.retention_coordination import ReferenceMutationLockError, reference_mutation_lock
+
+    installer = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "ops/install-bureau-runtime.py")
+    )
+    lock = installer["_transaction_lock"]
+    assert (
+        installer["INITIAL_BACKUP_LOCK_WAIT_SECONDS"]
+        + 3 * installer["TRANSACTION_LOCK_WAIT_SECONDS"]
+        < 300
+    )
+    sleeps = []
+    clock = SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    monkeypatch.setitem(lock.__wrapped__.__globals__, "time", clock)
+    with (
+        reference_mutation_lock(tmp_path),
+        pytest.raises(ReferenceMutationLockError, match="busy"),
+        lock(tmp_path),
+    ):
+        pytest.fail("contended transaction write entered")
+    assert sum(sleeps) == installer["TRANSACTION_LOCK_WAIT_SECONDS"]
+
+    busy = reference_mutation_lock(tmp_path)
+    busy.__enter__()
+    released = []
+
+    def unlock(seconds):
+        released.append(seconds)
+        busy.__exit__(None, None, None)
+
+    monkeypatch.setitem(
+        lock.__wrapped__.__globals__,
+        "time",
+        SimpleNamespace(monotonic=lambda: sum(released), sleep=unlock),
+    )
+    with lock(tmp_path) as waited:
+        assert waited
+        with (
+            pytest.raises(ReferenceMutationLockError, match="busy"),
+            reference_mutation_lock(tmp_path),
+        ):
+            pytest.fail("lost exclusive lock")
+    assert released == [0.5]
+
+
+def test_escaped_lock_error_is_reported_as_typed_install_error(capsys) -> None:
+    from bureau.retention_coordination import ReferenceMutationLockError
+
+    installer = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "ops/install-bureau-runtime.py")
+    )
+    report = installer["_report_lock_error"]
+    try:
+        raise ReferenceMutationLockError("reference mutation root is busy: /x") from (
+            BlockingIOError()
+        )
+    except ReferenceMutationLockError as exc:
+        assert report(exc) == 2
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert error["kind"] == "bureau_runtime_install_error"
+    assert error["error"]["code"] == "reference-mutation-lock-busy"
+    assert "busy" in error["error"]["message"]
+    assert error["error"]["details"] == {"runtime_mutation_started": False}
+    assert report(ReferenceMutationLockError("root is a symlink")) == 2
+    assert (
+        json.loads(capsys.readouterr().err)["error"]["code"]
+        == "reference-mutation-lock-failed"
+    )
+    assert report(RuntimeError("other")) is None
+    assert capsys.readouterr().err == ""
+
+
 def test_install_rechecks_authority_after_retention(tmp_path: Path, monkeypatch) -> None:
     import time
 

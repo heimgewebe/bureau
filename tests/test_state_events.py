@@ -9,6 +9,29 @@ from bureau import state_events
 from bureau.core import StateError, StateStore
 
 
+def test_active_scope_event_preserves_envelope_lineage():
+    original = {"run_id": "run", "worker_id": "worker"}
+    change = {
+        "run_id": "run", "previous_envelope": original,
+        "previous_envelope_sha256": state_events.sha256_json(original),
+        "new_envelope_sha256": "a" * 64, "preview_sha256": "b" * 64,
+    }
+    payload = {
+        "scope_amendment": change, "worker_id": "worker",
+        "envelope_sha256": "a" * 64, "lease_binding_sha256": "c" * 64,
+    }
+    state_events.validate_event("run-scope-amended", payload, "run")
+    for run, data in (
+        ("other", payload), (None, payload),
+        ("run", dict(payload, worker_id="other")),
+        ("run", dict(payload, lease_binding_sha256="")),
+        ("run", dict(payload, envelope_sha256="d" * 64)),
+        ("run", dict(payload, scope_amendment=dict(change, previous_envelope_sha256="e" * 64))),
+    ):
+        with pytest.raises(state_events.StateEventError):
+            state_events.validate_event("run-scope-amended", data, run)
+
+
 def _store_with_unjournaled_projection_drift(tmp_path):
     store = StateStore(tmp_path / "state" / "bureau.sqlite3")
     store.set_initiative_state("INIT-A", "active")

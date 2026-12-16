@@ -44,6 +44,7 @@ OPERATIONAL_EVENT_TYPES = frozenset(
         "run-heartbeat",
         "run-orphaned",
         "run-orphan-resumed",
+        "run-scope-amended",
         "workspace-created",
         "workspace-preserved",
         "workspace-removed",
@@ -613,6 +614,28 @@ def validate_event(event_type: str, payload: Mapping[str, Any], run_id: str | No
         validate_manual_acceptance_authentication_payload(payload, run_id)
     elif event_type == LEGACY_VERIFIED_DISPOSITION_EVENT_TYPE:
         validate_legacy_verified_disposition_payload(payload, run_id)
+    elif event_type == "run-scope-amended":
+        change = payload.get("scope_amendment")
+        if not run_id or not isinstance(change, dict) or change.get("run_id") != run_id:
+            raise StateEventError("scope amendment requires the original run")
+        prior = change.get("previous_envelope")
+        if (
+            not isinstance(prior, dict) or prior.get("run_id") != run_id
+            or not prior.get("worker_id") or prior["worker_id"] != payload.get("worker_id")
+            or sha256_json(prior) != change.get("previous_envelope_sha256")
+            or change.get("new_envelope_sha256") != payload.get("envelope_sha256")
+            or change["previous_envelope_sha256"] == payload.get("envelope_sha256")
+        ):
+            raise StateEventError("scope amendment envelope lineage differs")
+        for digest in (
+            payload.get("envelope_sha256"), payload.get("lease_binding_sha256"),
+            change.get("preview_sha256"),
+        ):
+            if (
+                not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise StateEventError("scope amendment digest is invalid")
 
 
 def _empty_projection() -> dict[str, Any]:

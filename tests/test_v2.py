@@ -6217,7 +6217,10 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     root = registry_factory(1, mode="write")
     for name in ("leased-component", "provider-catalog.json", "other.json"):
         (root / name).write_text("{}")
-    if revision_case in {"unchanged-repo", "unchanged-published"} or revision_case.startswith("add-projected"):
+    if (
+        revision_case in {"unchanged-repo", "unchanged-published"}
+        or revision_case.startswith("add-projected")
+    ):
         resource_path = root / "registry/resources/1.json"
         resource = json.loads(resource_path.read_text())
         if revision_case == "unchanged-repo" or revision_case.startswith("add-projected"):
@@ -6368,7 +6371,9 @@ def test_orphan_scope_amendment_preserves_identity_and_original_envelope(
     registry_factory, tmp_path, monkeypatch, revision_case
 ):
     store, dispatcher, orphaned, original, database, new_key, arguments = (
-        _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, revision_case=revision_case)
+        _scope_amendment_fixture(
+            registry_factory, tmp_path, monkeypatch, revision_case=revision_case
+        )
     )
     run_id = orphaned["run_id"]
     prior_envelope = json.loads(store.envelope_path(run_id).read_text())

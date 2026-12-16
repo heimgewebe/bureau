@@ -302,7 +302,7 @@ def bind_pull_request(
     return binding
 
 
-def observe_run_pr_publication(
+def _read_bound_publication(
     run: dict[str, Any],
     repository: str,
     pull_request: int,
@@ -310,13 +310,6 @@ def observe_run_pr_publication(
     *,
     base_ref: str = "main",
 ) -> dict[str, Any]:
-    """Observe one exact published run PR, without inferring completion.
-
-    This is the publication fact for a native writer-to-verifier handoff.
-    The caller must obtain the run, repository and expected head from the
-    authoritative claim and checkout. Publication alone proves neither a
-    stopped writer nor lease release, CI, merge readiness or acceptance.
-    """
     oid = re.compile(r"[0-9a-f]{40}")
     digest = re.compile(r"[0-9a-f]{64}")
     run_id = run.get("run_id")
@@ -362,7 +355,8 @@ def observe_run_pr_publication(
         or not same_repository(head)
         or not same_repository(base)
         or head.get("ref") != branch
-        or head.get("sha") != expected_head
+        or not isinstance(head.get("sha"), str)
+        or oid.fullmatch(head["sha"]) is None
         or base.get("ref") != base_ref
         or not isinstance(pr.get("body"), str)
     ):
@@ -382,6 +376,93 @@ def observe_run_pr_publication(
     ):
         raise OpenPullRequestObservationError("run publication requires exact run and task markers")
 
+    return pr
+
+
+def _require_ancestor(repo: str, older: str, newer: str) -> None:
+    if older == newer:
+        return
+    comparison = _workspace_github_api_json(
+        f"repos/{repo}/compare/{older}...{newer}?per_page=1",
+        diagnostic=f"cannot prove restored publication ancestry in {repo}",
+    )
+    if (
+        not isinstance(comparison, dict)
+        or comparison.get("status") != "ahead"
+        or comparison.get("behind_by") != 0
+        or not isinstance(comparison.get("merge_base_commit"), dict)
+        or comparison["merge_base_commit"].get("sha") != older
+        or not isinstance(comparison.get("base_commit"), dict)
+        or comparison["base_commit"].get("sha") != older
+    ):
+        raise OpenPullRequestObservationError("unproven restored publication ancestry")
+
+
+def observe_restored_pr_lineage(run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve closed PR history for the isolated drill without authorizing live completion."""
+    external_id = run.get("external_id")
+    match = re.fullmatch(
+        r"github-pr:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40})",
+        external_id if isinstance(external_id, str) else "",
+    )
+    if run.get("state") != "verifying" or run.get("external_system") != "github-pr" or not match:
+        raise OpenPullRequestObservationError("invalid restored PR binding")
+    repo, number, bound = match.groups()
+    pr = _read_bound_publication(run, repo, int(number), bound)
+    head = pr["head"]["sha"]
+    merged_at, merge = pr.get("merged_at"), pr.get("merge_commit_sha")
+    if pr.get("state") != "closed":
+        raise OpenPullRequestObservationError("restored PR is not closed")
+    if (
+        pr.get("merged") is True
+        and isinstance(merged_at, str) and merged_at
+        and isinstance(merge, str) and re.fullmatch(r"[0-9a-f]{40}", merge)
+    ):
+        _require_ancestor(repo, bound, head)
+        integrated = merge
+        basis = "merged-pr-lineage"
+    elif pr.get("merged") is False and merged_at is None and head == bound:
+        # A closed PR's synthetic test merge is never integration evidence.
+        integrated = bound
+        basis = "exact-head-on-main"
+    else:
+        raise OpenPullRequestObservationError("inconsistent restored PR lifecycle")
+    tip = _workspace_github_api_json(
+        f"repos/{repo}/commits/main", diagnostic=f"cannot resolve current main in {repo}",
+    )
+    sha = tip.get("sha") if isinstance(tip, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise OpenPullRequestObservationError("invalid main commit")
+    _require_ancestor(repo, integrated, sha)
+    return {
+        "kind": "bureau.restore_pr_lineage",
+        "run_id": run["run_id"], "external_id": external_id,
+        "head_sha": head, "integrated_sha": integrated, "main_sha": sha,
+        "basis": basis, "observed_at": _utc_now(),
+        "does_not_establish": ["run_completion", "deployment", "lease_authority"],
+    }
+
+
+def observe_run_pr_publication(
+    run: dict[str, Any],
+    repository: str,
+    pull_request: int,
+    expected_head: str,
+    *,
+    base_ref: str = "main",
+) -> dict[str, Any]:
+    """Observe one exact published run PR, without inferring completion.
+
+    This is the publication fact for a native writer-to-verifier handoff.
+    The caller must obtain the run, repository and expected head from the
+    authoritative claim and checkout. Publication alone proves neither a
+    stopped writer nor lease release, CI, merge readiness or acceptance.
+    """
+    pr = _read_bound_publication(run, repository, pull_request, expected_head, base_ref=base_ref)
+    if pr["head"]["sha"] != expected_head:
+        raise OpenPullRequestObservationError("run publication PR identity mismatch")
+    oid = re.compile(r"[0-9a-f]{40}")
+    run_id, task_id, branch = run["run_id"], run["task_id"], run["workspace_branch"]
     merged_at = pr.get("merged_at")
     merge_sha = pr.get("merge_commit_sha")
     if pr.get("state") == "open" and pr.get("merged") is False and merged_at is None:

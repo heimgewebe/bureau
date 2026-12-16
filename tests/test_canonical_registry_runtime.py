@@ -676,6 +676,7 @@ def test_escaped_lock_error_is_reported_as_typed_install_error(capsys) -> None:
     assert error["kind"] == "bureau_runtime_install_error"
     assert error["error"]["code"] == "reference-mutation-lock-busy"
     assert "busy" in error["error"]["message"]
+    assert error["error"]["details"] == {"runtime_mutation_started": False}
     assert report(ReferenceMutationLockError("root is a symlink")) == 2
     assert (
         json.loads(capsys.readouterr().err)["error"]["code"]

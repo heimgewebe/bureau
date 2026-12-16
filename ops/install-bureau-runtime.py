@@ -608,6 +608,10 @@ def _restore_install_preimage(
 # limit: 180 s before the initial backup plus 3 x 20 s inside the transaction.
 INITIAL_BACKUP_LOCK_WAIT_SECONDS = 180.0
 TRANSACTION_LOCK_WAIT_SECONDS = 20.0
+# Flipped once the initial backup is taken. Before that point the installer
+# has only staged an additive, content-addressed immutable release; manifest,
+# launchers and scheduler are untouched.
+_INSTALL_PROGRESS = {"runtime_mutation_started": False}
 
 
 @contextlib.contextmanager
@@ -867,6 +871,7 @@ def main(argv: list[str] | None = None) -> int:
             force_generation=args.converge_user_systemd,
         )
         previous_manifest = manifest_path.read_bytes() if manifest_path.is_file() else None
+    _INSTALL_PROGRESS["runtime_mutation_started"] = True
     installed_at = datetime.now(timezone.utc).isoformat()
     launcher_bytes = expected_launchers[launcher]
     runtime_refresh_launcher_bytes = expected_launchers[runtime_refresh_launcher]
@@ -1168,7 +1173,11 @@ def _report_lock_error(exc: BaseException) -> int | None:
                         else "reference-mutation-lock-failed"
                     ),
                     "message": str(exc),
-                    "details": {},
+                    "details": {
+                        "runtime_mutation_started": _INSTALL_PROGRESS[
+                            "runtime_mutation_started"
+                        ],
+                    },
                 },
             },
             sort_keys=True,

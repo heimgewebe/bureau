@@ -18,7 +18,8 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadOnlyPaths=%h/.local/share/bureau
 ReadWritePaths=%h/artifacts/merges/bureau-state-backups %h/.local/share/bureau/registry-snapshots -%h/.local/state/bureau-closure/review-receipts
-RestrictAddressFamilies=AF_UNIX
+# Both recovery points require fresh external observations before pruning.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictSUIDSGID=true

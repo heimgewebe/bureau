@@ -69,19 +69,21 @@ def test_inventory_covers_systemd_exec_start_commands() -> None:
     assert (
         units["ops/systemd/bureau-state-retention.service"]["matched_console_script"] == "bureau"
     )
-    restore = (ROOT / "ops/systemd/bureau-state-restore-test.service").read_text(
-        encoding="utf-8"
-    ).splitlines()
-    assert "OnSuccess=bureau-state-retention.service" in restore
-    assert [line for line in restore if line.startswith("RestrictAddressFamilies=")] == [
-        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
-    ]
-    for step in ("backup", "retention"):
+    policies = {
+        "backup": "AF_UNIX",
+        "restore-test": "AF_UNIX AF_INET AF_INET6",
+        "retention": "AF_UNIX AF_INET AF_INET6",
+    }
+    for step, families in policies.items():
         unit = (ROOT / f"ops/systemd/bureau-state-{step}.service").read_text(encoding="utf-8")
-        assert "RestrictAddressFamilies=AF_UNIX" in unit.splitlines()
-    assert "-%h/.local/state/bureau-closure/review-receipts" in (
-        ROOT / "ops/systemd/bureau-state-retention.service"
-    ).read_text(encoding="utf-8")
+        directives = unit.splitlines()
+        assert [line for line in directives if line.startswith("RestrictAddressFamilies=")] == [
+            f"RestrictAddressFamilies={families}"
+        ]
+        if step == "restore-test":
+            assert "OnSuccess=bureau-state-retention.service" in directives
+        if step == "retention":
+            assert "-%h/.local/state/bureau-closure/review-receipts" in unit
 
 
 def test_inventory_records_hidden_or_module_entrypoints_without_promoting_them() -> None:

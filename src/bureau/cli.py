@@ -500,19 +500,28 @@ def parser() -> argparse.ArgumentParser:
     heartbeat.add_argument("--external-state")
     heartbeat.add_argument("--external-observed-at")
     orphan_resume = sub.add_parser("orphan-resume")
-    orphan_resume.add_argument("run_id")
-    orphan_resume.add_argument("--worker", required=True)
-    orphan_resume.add_argument("--expected-updated-at", required=True)
-    orphan_resume.add_argument("--expected-task-sha256", required=True)
-    orphan_resume.add_argument("--expected-plan-sha256", required=True)
-    orphan_resume.add_argument("--expected-envelope-sha256", required=True)
+    active_scope = sub.add_parser("active-scope-preview")
+    active_scope.set_defaults(scope_amendment_preview=True)
+    prepare_scope = sub.add_parser("active-scope-prepare")
+    prepare_scope.set_defaults(scope_amendment_preview=True)
+    prepare_scope.add_argument("--preview-sha256", required=True)
+    apply_scope = sub.add_parser("active-scope-apply")
+    apply_scope.add_argument("--scope-amendment-apply", required=True, metavar="PREVIEW_SHA256")
+    apply_scope.add_argument("--prior-snapshots-json", required=True)
+    for scope_parser in (orphan_resume, active_scope, prepare_scope, apply_scope):
+        scope_parser.add_argument("run_id")
+        scope_parser.add_argument("--worker", required=True)
+        scope_parser.add_argument("--expected-updated-at", required=True)
+        scope_parser.add_argument("--expected-task-sha256", required=True)
+        scope_parser.add_argument("--expected-plan-sha256", required=True)
+        scope_parser.add_argument("--expected-envelope-sha256", required=True)
+        scope_parser.add_argument("--expected-task-spec-sha256")
+        scope_parser.add_argument("--expected-workspace-head")
+        scope_parser.add_argument("--approve-scope-amendment", action="store_true")
+        scope_parser.add_argument("--scope-approval-source")
     scope_mode = orphan_resume.add_mutually_exclusive_group()
     scope_mode.add_argument("--scope-amendment-preview", action="store_true")
     scope_mode.add_argument("--scope-amendment-apply", metavar="PREVIEW_SHA256")
-    orphan_resume.add_argument("--expected-task-spec-sha256")
-    orphan_resume.add_argument("--expected-workspace-head")
-    orphan_resume.add_argument("--approve-scope-amendment", action="store_true")
-    orphan_resume.add_argument("--scope-approval-source")
     expand = sub.add_parser("claim-expand")
     expand.add_argument("run_id")
     expand.add_argument("--resource", required=True)
@@ -985,7 +994,9 @@ def _orphan_scope_amendment_request(args: argparse.Namespace) -> dict[str, Any] 
 
 def _command_mutates(args: argparse.Namespace) -> bool:
     command = args.command
-    if command == "orphan-resume":
+    if command in {
+        "orphan-resume", "active-scope-preview", "active-scope-prepare", "active-scope-apply",
+    }:
         amendment = _orphan_scope_amendment_request(args)
         return amendment is None or amendment["expected_amendment_sha256"] is not None
     if command == "worktree-hygiene":
@@ -2442,10 +2453,27 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 value = store.heartbeat(args.run_id, args.worker)
-        elif args.command == "orphan-resume":
+        elif args.command in {
+            "orphan-resume", "active-scope-preview", "active-scope-prepare", "active-scope-apply",
+        }:
             amendment = _orphan_scope_amendment_request(args)
-            value = dispatcher.resume_orphaned_run(
+            scope_action = {
+                "orphan-resume": dispatcher.resume_orphaned_run,
+                "active-scope-preview": dispatcher.preview_active_scope,
+                "active-scope-prepare": dispatcher.prepare_active_scope,
+                "active-scope-apply": dispatcher.apply_active_scope,
+            }[args.command]
+            options = {}
+            if args.command == "active-scope-prepare":
+                options["preview_sha256"] = args.preview_sha256
+            elif args.command == "active-scope-apply":
+                try:
+                    options["prior_snapshots"] = json.loads(args.prior_snapshots_json)
+                except ValueError as exc:
+                    raise StateError("invalid scope parent snapshots JSON") from exc
+            value = scope_action(
                 args.run_id,
+                **options,
                 worker_id=args.worker,
                 expected_updated_at=args.expected_updated_at,
                 expected_task_sha256=args.expected_task_sha256,

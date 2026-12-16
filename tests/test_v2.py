@@ -6308,15 +6308,16 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
         def now(cls, tz=None):
             return future.astimezone(tz) if tz else future.replace(tzinfo=None)
 
-    with store.immediate() as connection:
-        connection.execute(
-            "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
-            ((now - timedelta(hours=1)).isoformat(), run_id),
-        )
-    with monkeypatch.context() as clock:
-        clock.setattr(bureau_v2, "datetime", ExpiredClock)
-        result = store.reconcile_periodic_runs(resource_db=database)
-    assert result["orphaned"] == [run_id]
+    if revision_case != "add-projected-active":
+        with store.immediate() as connection:
+            connection.execute(
+                "UPDATE runs SET heartbeat_at=? WHERE run_id=?",
+                ((now - timedelta(hours=1)).isoformat(), run_id),
+            )
+        with monkeypatch.context() as clock:
+            clock.setattr(bureau_v2, "datetime", ExpiredClock)
+            result = store.reconcile_periodic_runs(resource_db=database)
+        assert result["orphaned"] == [run_id]
     orphaned = store.run(run_id)
     current = store.task_spec(task_id)
     assert current is not None
@@ -6364,6 +6365,118 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
         "scope_amendment": request,
     }
     return store, dispatcher, orphaned, intent, database, new_key, arguments
+
+
+def test_active_scope_preimage_binds_existing_owner_and_reservations(
+    registry_factory, tmp_path, monkeypatch,
+):
+    store, dispatcher, run, intent, database, added, args = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="add-projected-active",
+    )
+    with store.connect() as connection:
+        row = connection.execute(
+            "SELECT * FROM runs WHERE run_id=?", (run["run_id"],),
+        ).fetchone()
+        registry, _, _ = bureau_v2._authoritative_task_registry_from_connection(
+            dispatcher.source_registry, connection,
+        )
+        task = registry.tasks[row["task_id"]]
+        envelope = json.loads(row["envelope_json"])
+
+        def observe():
+            return bureau_v2._active_scope_preimage(connection, row, envelope, task, database)
+
+        before = observe()
+        assert before["added_resource_key"] == added
+        assert (
+            [x["resource_key"] for x in before["lease_snapshots"]]
+            == intent["required_resource_keys"]
+        )
+        assert before == observe()
+        for drift in ({"state": "orphaned"}, {"external_id": "foreign"}, {"worker_id": "other"}):
+            with pytest.raises(legacy.StateError, match="exact unbound assignment"):
+                bureau_v2._active_scope_preimage(
+                    connection, {**dict(row), **drift}, envelope, task, database,
+                )
+        with pytest.raises(legacy.StateError, match="original binding drift"):
+            bureau_v2._active_scope_preimage(
+                connection, row, envelope, task, tmp_path / "another.sqlite",
+            )
+        assert connection.total_changes == 0
+    workspace = Path(run["workspace_path"])
+    edited = workspace / "leased-component"
+    edited.write_text("retained work")
+    proof = dispatcher.preview_active_scope(run["run_id"], **args)
+    assert proof["status"] == "active-scope-preview"
+    assert proof["active_preimage"]["added_resource_key"] == added
+    assert "intent" not in proof
+    with pytest.raises(legacy.StateError, match="preview changed"):
+        dispatcher.prepare_active_scope(run["run_id"], preview_sha256="0" * 64, **args)
+    def prepare_active():
+        return dispatcher.prepare_active_scope(
+            run["run_id"], preview_sha256=proof["preview_sha256"], **args,
+        )
+    first_issuance = store.claim_intent_issuance(run["run_id"])
+    proposal = prepare_active()
+    assert (
+        proposal["intent"]["required_resource_keys"]
+        == sorted(intent["required_resource_keys"] + [added])
+    )
+    assert prepare_active() == proposal
+    assert proposal["intent"]["operator_approval"]["active_scope_amendment"] == {
+        "previous_intent_sha256": intent["intent_sha256"],
+        "previous_envelope_sha256": run["envelope_sha256"],
+        "preview_sha256": proof["preview_sha256"],
+        "added_resource_key": added,
+    }
+    assert store.claim_intent_issuance(run["run_id"]) == first_issuance
+    assert store.run(run["run_id"]) == run
+    assert edited.read_text() == "retained work"
+    edited.write_text("new bytes")
+    assert (
+        dispatcher.preview_active_scope(run["run_id"], **args)["preview_sha256"]
+        != proof["preview_sha256"]
+    )
+    (workspace / "provider-catalog.json").write_text("outside prior grant")
+    with pytest.raises(legacy.StateError):
+        dispatcher.preview_active_scope(run["run_id"], **args)
+
+
+def test_active_scope_commit_preserves_assignment(registry_factory, tmp_path, monkeypatch):
+    store, dispatcher, run, _intent, database, _added, args = _scope_amendment_fixture(
+        registry_factory, tmp_path, monkeypatch, revision_case="add-projected-active",
+    )
+    rid = run["run_id"]
+    proof = dispatcher.preview_active_scope(rid, **args)
+    proposal = dispatcher.prepare_active_scope(rid, preview_sha256=proof["preview_sha256"], **args)
+    args["scope_amendment"]["expected_amendment_sha256"] = proof["preview_sha256"]
+    args["prior_snapshots"] = proof["active_preimage"]["lease_snapshots"]
+    with pytest.raises(legacy.StateError):
+        dispatcher.apply_active_scope(rid, **args)
+    assert store.run(rid) == run
+    _, successor_db = coordinated_lease_database(tmp_path / "successor-db", proposal["intent"])
+    with sqlite3.connect(successor_db) as source:
+        rows = source.execute("SELECT * FROM leases").fetchall()
+    with sqlite3.connect(database) as target:
+        target.execute("DELETE FROM leases")
+        target.executemany("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        for old in args["prior_snapshots"]:
+            target.execute(
+                "UPDATE leases SET acquired_at_unix=? WHERE resource_key=?",
+                (old["acquired_at_unix"], old["resource_key"]),
+            )
+    applied = dispatcher.apply_active_scope(rid, **args)
+    assert applied["status"] == "scope-amended"
+    assert applied["scope_amendment"]["previous_envelope_sha256"] == run["envelope_sha256"]
+    assert store.run(rid)["state"] == "assigned"
+    with store.connect() as connection:
+        assert [dict(r) for r in connection.execute(
+            "SELECT resource_id,mode,amount,created_at FROM reservations "
+            "WHERE run_id=? ORDER BY resource_id",
+            (rid,),
+        )] == proof["active_preimage"]["reservations"]
+    with pytest.raises(legacy.StateError):
+        dispatcher.apply_active_scope(rid, **args)
 
 
 @pytest.mark.parametrize("revision_case", ["add", "add-projected"])

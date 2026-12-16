@@ -3810,7 +3810,139 @@ def plan_sha256(registry: legacy.Registry, initiative_id: str) -> str:
     return legacy.sha256_json(plan)
 
 
-def _orphan_scope_amendment(
+def _active_scope_proposal(row, task, original, proof, request):
+    parent = proof["active_preimage"]
+    preview_sha256 = proof["preview_sha256"]
+    approval, decision = _coordinated_claim_approval(
+        task, worker_id=row["worker_id"], run_id=row["run_id"], approved=True,
+        break_glass=False, source=request["approval_source"],
+    )
+    operator = {
+        **approval.as_dict(),
+        "active_scope_amendment": {
+            "previous_intent_sha256": original["intent_sha256"],
+            "previous_envelope_sha256": row["envelope_sha256"],
+            "preview_sha256": preview_sha256,
+            "added_resource_key": parent["added_resource_key"],
+        },
+    }
+    prior = original["operator_approval"]
+    if "current_baseline_identity_sha256" in prior:
+        operator["current_baseline_identity_sha256"] = prior["current_baseline_identity_sha256"]
+    if parent["open_pr_nonconflict"]["requires_evidence"]:
+        operator["open_pr_nonconflict"] = parent["open_pr_nonconflict"]
+    candidate = {
+        **original, "operator_approval": operator, "task_sha256": task.sha256,
+        "required_resource_keys": parent["required_resource_keys"],
+    }
+    candidate["intent_sha256"] = coordinated_claim_intent_sha256(candidate)
+    _validate_coordinated_claim_intent(candidate)
+    proposal = {
+        **proof, "status": "active-scope-prepared",
+        "intent": candidate, "approval_decision": decision,
+    }
+    return proposal
+
+def _active_scope_preimage(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    envelope: dict[str, Any],
+    task: legacy.Task,
+    resource_db: Path,
+    prior_snapshots: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Bind the existing assignment before an additive transition. Grants no leases."""
+    run_id = row["run_id"]
+    if (
+        row["state"] != "assigned" or row["error"] is not None
+        or any(row[key] is not None for key in (
+            "external_system", "external_id", "external_state", "external_observed_at",
+        ))
+        or not row["workspace_path"] or not row["workspace_branch"]
+        or task.id != row["task_id"]
+        or legacy.sha256_json(envelope) != row["envelope_sha256"]
+        or any(envelope.get(key) != row[key] for key in (
+            "run_id", "worker_id", "task_id", "task_sha256", "plan_sha256",
+        ))
+    ):
+        raise legacy.StateError("active scope requires the exact unbound assignment")
+    intent = envelope["claim_intent"]
+    _validate_coordinated_claim_intent(intent)
+    old = envelope["task"]["execution"].get("grabowski_resources")
+    new = task.execution.get("grabowski_resources")
+    if (
+        not isinstance(old, list) or not old or not isinstance(new, list)
+        or len(new) != len(old) + 1 or new[:-1] != old
+        or any(not isinstance(key, str) or not key.startswith("path:") for key in new)
+        or len(set(new)) != len(new)
+        or sorted(old) != intent["required_resource_keys"]
+        or intent["lease_owner_id"] != f"bureau-run:{run_id}"
+        or any(intent.get(key) != row[key] for key in (
+            "run_id", "worker_id", "task_id", "task_sha256", "plan_sha256",
+        ))
+    ):
+        raise legacy.StateError("active scope requires one appended file")
+    claims = connection.execute(
+        "SELECT resource_id,mode,amount,created_at FROM reservations "
+        "WHERE run_id=? ORDER BY resource_id", (run_id,),
+    ).fetchall()
+    if not claims or [tuple(c)[:3] for c in claims] != sorted(
+        (claim.resource, claim.mode, claim.amount) for claim in task.claims
+    ):
+        raise legacy.StateError("active scope reservation drift")
+    binding = envelope["lease_binding"]
+    material = {k: v for k, v in binding.items() if k != "lease_binding_sha256"}
+    if (
+        binding.get("resource_db") != str(resource_db.resolve())
+        or binding.get("owner_id") != intent["lease_owner_id"]
+        or binding.get("task_id") != task.id
+        or binding.get("resource_keys") != sorted(old)
+        or binding.get("lease_binding_sha256") != runtime_refresh.sha256_bytes(
+            runtime_refresh.canonical_bytes(material)
+        )
+    ):
+        raise legacy.StateError("active scope original binding drift")
+    if prior_snapshots is None:
+        try:
+            live = runtime_refresh.validate_live_lease_binding(
+                intent, {"owner_id": intent["lease_owner_id"], "task_id": task.id},
+                resource_db=resource_db, min_remaining_seconds=COORDINATED_CLAIM_MIN_LEASE_SECONDS,
+                required_metadata={
+                    "task_id": task.id, "run_id": run_id,
+                    "claim_intent_sha256": intent["intent_sha256"],
+                },
+            )
+        except runtime_refresh.RuntimeRefreshError as exc:
+            raise legacy.StateError(f"active scope lease validation failed: {exc.code}") from exc
+        current = live["lease_snapshots"]
+    else:
+        # The successor digest covers the old snapshots, including renewals.
+        # The caller validates that digest on every live lease before committing.
+        current = prior_snapshots
+        if not all(isinstance(item, dict) and set(item) == set(binding["lease_snapshots"][0])
+                   for item in current):
+            raise legacy.StateError("invalid active scope snapshot")
+    original = binding["lease_snapshots"]
+    if len(original) != len(current) or any(
+        any(before[k] != after[k] for k in (
+            "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
+        ))
+        or after["expires_at_unix"] < before["expires_at_unix"]
+        or after["updated_at_unix"] < before["updated_at_unix"]
+        for before, after in zip(original, current, strict=True)
+    ):
+        raise legacy.StateError("active scope lease generation changed")
+    return {
+        "previous_envelope_sha256": row["envelope_sha256"],
+        "previous_updated_at": row["updated_at"],
+        "previous_lease_binding_sha256": binding["lease_binding_sha256"],
+        "lease_snapshots": current,
+        "reservations": [dict(c) for c in claims],
+        "added_resource_key": new[-1],
+    }
+
+
+def _scope_amendment(
     connection: sqlite3.Connection,
     row: sqlite3.Row,
     envelope: dict[str, Any],
@@ -3820,8 +3952,13 @@ def _orphan_scope_amendment(
     request: dict[str, Any],
     resource_db: Path,
     resources: dict[str, legacy.Resource],
+    prior_snapshots: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Derive a fresh exact-scope or additive successor of a proven orphan."""
+    """Derive a bound successor for a proven orphan or one active file addition."""
+    active = row["state"] == "assigned"
+    live = _active_scope_preimage(
+        connection, row, envelope, task, resource_db, prior_snapshots,
+    ) if active else None
     original = envelope["claim_intent"]
     _validate_coordinated_claim_intent(original)
     current = task_specs.get_current(connection, task.id)
@@ -3949,7 +4086,7 @@ def _orphan_scope_amendment(
         str(repository) != task.execution.get("working_repository")
         or repository.resolve() != repository or path.resolve() != path
         or _git(path, "rev-parse", "HEAD").stdout.strip() != request["expected_workspace_head"]
-        or (not same_scope
+        or (not same_scope and not active
             and _git(path, "status", "--porcelain", "--untracked-files=all").stdout)
     ):
         raise legacy.StateError("scope amendment retained workspace changed")
@@ -4022,7 +4159,7 @@ def _orphan_scope_amendment(
         relative = absolute.relative_to(root)
         if not relative.parts or any(part in {".", "..", ".git"} for part in relative.parts):
             raise legacy.StateError("scope amendment path is not an exact repository file")
-        if root == repository:
+        if root == repository and (not active or key not in added):
             primary_paths.append(relative.as_posix())
         if key in added:
             target = path / relative
@@ -4034,7 +4171,7 @@ def _orphan_scope_amendment(
             )
             if tracked.returncode or tracked.stdout != relative.as_posix() + "\0":
                 raise legacy.StateError("scope amendment new path is not an exact tracked file")
-    if same_scope:
+    if same_scope or active:
         # Keep the original worktree and dirty bytes. The existing tracked-only
         # patch observer rejects staged, untracked, out-of-scope or unsafe files.
         # Bind the complete observation to the preview/apply digest.
@@ -4080,6 +4217,30 @@ def _orphan_scope_amendment(
         )
         if observe_original_workspace() != workspace_preimage:
             raise legacy.StateError("scope amendment retained workspace preimage changed")
+    if active:
+        # Reconstruct the approved parent without treating it as current authority.
+        preimage = {
+            **live,
+            "approval_source": request["approval_source"],
+            "run_id": row["run_id"],
+            "worker_id": row["worker_id"],
+            "previous_intent_sha256": original["intent_sha256"],
+            "task_spec_sha256": current["spec_sha256"],
+            "task_sha256": task.sha256,
+            "plan_sha256": row["plan_sha256"],
+            "publication_idempotency_key": publication_idempotency_key,
+            "workspace_preimage": workspace_preimage,
+            "retained_patch": retained_patch,
+            "open_pr_nonconflict": open_pr_scope,
+            "required_resource_keys": required_keys,
+        }
+        proof = {"active_preimage": preimage, "preview_sha256": legacy.sha256_json(preimage)}
+        if prior_snapshots is None:
+            return proof
+        if request["expected_amendment_sha256"] != proof["preview_sha256"]:
+            raise legacy.StateError("active scope preview changed before apply")
+        proposal = _active_scope_proposal(row, task, original, proof, request)
+        return {**proposal, "amendment": {**preimage, "preview_sha256": proof["preview_sha256"]}}
     # Require the existing production expiry proof, not a generic failed run.
     binding = envelope.get("lease_binding")
     orphan = connection.execute(
@@ -8521,10 +8682,62 @@ class Dispatcher(legacy.Dispatcher):
                     }
         return result
 
-    def resume_orphaned_run(
+    def apply_active_scope(
+        self, run_id: str, *, prior_snapshots: list[dict[str, Any]], **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Accept only a live successor whose intent commits to the original preview."""
+        if not isinstance(prior_snapshots, list) or not prior_snapshots:
+            raise legacy.StateError("active scope requires the recorded parent snapshots")
+        return self._resume_or_preview_scope(
+            run_id, active_scope=True, prior_snapshots=prior_snapshots, **kwargs,
+        )
+
+    def prepare_active_scope(
+        self, run_id: str, *, preview_sha256: str, **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Derive the proposal for the Grabowski journal. No lease or StateStore write."""
+        with _runtime_closeout_resource_write_barrier(kwargs["resource_db"], run_id=run_id):
+            proof = self.preview_active_scope(run_id, **kwargs)
+            if proof.get("preview_sha256") != preview_sha256:
+                raise legacy.StateError("active scope preview changed")
+            parent = proof["active_preimage"]
+            with self.store.connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM runs WHERE run_id=?", (run_id,),
+                ).fetchone()
+                if (
+                    row is None or row["updated_at"] != parent["previous_updated_at"]
+                    or row["envelope_sha256"] != parent["previous_envelope_sha256"]
+                ):
+                    raise legacy.StateError("active scope assignment changed")
+                registry, _, _ = _authoritative_task_registry_from_connection(
+                    self.source_registry, connection,
+                )
+                task = registry.tasks[row["task_id"]]
+                envelope = json.loads(row["envelope_json"])
+                original = envelope["claim_intent"]
+                live = _active_scope_preimage(
+                    connection, row, envelope, task, kwargs["resource_db"],
+                )
+                if task.sha256 != parent["task_sha256"] or any(
+                    parent.get(k) != value for k, value in live.items()
+                ):
+                    raise legacy.StateError("active scope proposal changed")
+                return _active_scope_proposal(row, task, original, proof, kwargs["scope_amendment"])
+
+    def preview_active_scope(self, run_id: str, **kwargs: Any) -> dict[str, Any]:
+        """Validate a reviewed one-file addition without changing any authority."""
+        return self._resume_or_preview_scope(run_id, active_scope=True, **kwargs)
+
+    def resume_orphaned_run(self, run_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._resume_or_preview_scope(run_id, active_scope=False, **kwargs)
+
+    def _resume_or_preview_scope(
         self,
         run_id: str,
         *,
+        active_scope: bool,
+        prior_snapshots: list[dict[str, Any]] | None = None,
         worker_id: str,
         expected_updated_at: str,
         expected_task_sha256: str,
@@ -8557,6 +8770,8 @@ class Dispatcher(legacy.Dispatcher):
                     continue
                 if not isinstance(value, str) or not re.fullmatch(f"[0-9a-f]{{{width}}}", value):
                     raise legacy.StateError(f"scope amendment {key} is invalid")
+        if active_scope and (scope_amendment is None or preview_scope != (prior_snapshots is None)):
+            raise legacy.StateError("active scope requires a preview request")
         if not run_id or not worker_id:
             raise legacy.StateError("orphan resume requires run and worker identity")
         expected_digests = {
@@ -8600,7 +8815,10 @@ class Dispatcher(legacy.Dispatcher):
                 raise legacy.StateError(
                     "orphan resume run snapshot drift: " + legacy.canonical_json(drift)
                 )
-            if row["state"] != "orphaned" or row["error"] != ORPHANED_STALE_WORKER_ERROR:
+            if active_scope:
+                if row["state"] != "assigned" or row["error"] is not None:
+                    raise legacy.StateError("active scope requires an assigned run")
+            elif row["state"] != "orphaned" or row["error"] != ORPHANED_STALE_WORKER_ERROR:
                 raise legacy.StateError(
                     "orphan resume is limited to automatically orphaned stale workers"
                 )
@@ -8614,13 +8832,14 @@ class Dispatcher(legacy.Dispatcher):
                 )
             ):
                 raise legacy.StateError("orphan resume rejects externally bound runs")
-            if connection.execute(
+            if not active_scope and connection.execute(
                 "SELECT 1 FROM reservations WHERE run_id=? LIMIT 1", (run_id,)
             ).fetchone() is not None:
                 raise legacy.StateError("orphan resume requires released run reservations")
             if connection.execute(
-                "SELECT 1 FROM runs WHERE worker_id=? AND " + _WORKER_ACTIVE_SQL + " LIMIT 1",
-                (worker_id,),
+                "SELECT 1 FROM runs WHERE worker_id=? AND run_id!=? AND "
+                    + _WORKER_ACTIVE_SQL + " LIMIT 1",
+                (worker_id, run_id),
             ).fetchone() is not None:
                 raise legacy.StateError("orphan resume worker already owns an active run")
 
@@ -8727,8 +8946,11 @@ class Dispatcher(legacy.Dispatcher):
             elif workspace_row is not None:
                 raise legacy.StateError("orphan resume has unexpected workspace record")
 
-            runs = self.store.active_runs(connection)
-            reservations = self.store.reservations(connection) + fresh_open_pr_reservations
+            exclude = run_id if active_scope else None
+            runs = [r for r in self.store.active_runs(connection) if r["run_id"] != exclude]
+            reservations = self.store.reservations(
+                connection, exclude=exclude,
+            ) + fresh_open_pr_reservations
             overlays = self.store.overlays(connection, fresh_registry)
             capabilities = intent.get("capabilities")
             if not isinstance(capabilities, list) or not all(
@@ -8782,15 +9004,17 @@ class Dispatcher(legacy.Dispatcher):
             )
             successor = None
             if scope_amendment is not None:
-                successor = _orphan_scope_amendment(
+                successor = _scope_amendment(
                     connection, row, envelope, task, required_keys, open_pr_scope,
-                    scope_amendment, resource_db, fresh_registry.resources,
+                    scope_amendment, resource_db, fresh_registry.resources, prior_snapshots,
                 )
-                if not preview_scope and (
+                if not active_scope and not preview_scope and (
                     successor["amendment"]["amendment_sha256"]
                     != scope_amendment["expected_amendment_sha256"]
                 ):
                     raise legacy.StateError("scope amendment preview changed before resume")
+                if active_scope and preview_scope:
+                    return {"successor": successor}
                 intent = successor["intent"]
             elif required_keys != intent.get("required_resource_keys"):
                 raise legacy.StateError("orphan resume resource scope changed")
@@ -8847,6 +9071,8 @@ class Dispatcher(legacy.Dispatcher):
             observed = prepare(connection, preflight=True)
         if preview_scope:
             assert observed is not None and observed["successor"] is not None
+            if active_scope:
+                return {"status": "active-scope-preview", **observed["successor"]}
             return {"status": "scope-amendment-preview", **observed["successor"]}
         barrier = (
             _runtime_closeout_resource_write_barrier(resource_db, run_id=run_id)
@@ -8910,13 +9136,27 @@ class Dispatcher(legacy.Dispatcher):
                     "previous_envelope": prepared["envelope"],
                     "new_envelope_sha256": current_envelope_sha,
                 }}
+                if active_scope:
+                    granted = {
+                        item["resource_key"]: item for item in normalized_lease["lease_snapshots"]
+                    }
+                    if any(
+                        granted[item["resource_key"]]["acquired_at_unix"]
+                            != item["acquired_at_unix"]
+                        or granted[item["resource_key"]]["metadata_sha256"]
+                            == item["metadata_sha256"]
+                        or granted[item["resource_key"]]["expires_at_unix"]
+                            < item["expires_at_unix"]
+                        for item in prior_snapshots
+                    ):
+                        raise legacy.StateError("active scope lease continuity failed")
                 updated = connection.execute(
                     "UPDATE runs SET state='assigned',error=NULL,heartbeat_at=?,updated_at=?,"
                     "task_sha256=?,envelope_json=?,envelope_sha256=? "
-                    "WHERE run_id=? AND state='orphaned' AND updated_at=? "
+                    "WHERE run_id=? AND state=? AND updated_at=? "
                     "AND envelope_sha256=? AND task_sha256=?",
                     (now, now, current_task_sha, legacy.canonical_json(revised_envelope),
-                     current_envelope_sha, run_id, expected_updated_at,
+                     current_envelope_sha, run_id, row["state"], expected_updated_at,
                      row["envelope_sha256"], row["task_sha256"]),
                 )
             else:
@@ -8927,7 +9167,7 @@ class Dispatcher(legacy.Dispatcher):
                 )
             if updated.rowcount != 1:
                 raise legacy.StateError("orphan resume CAS failed")
-            for claim in task.claims:
+            for claim in (() if active_scope else task.claims):
                 connection.execute(
                     "INSERT INTO reservations(run_id,resource_id,mode,amount,created_at) "
                     "VALUES(?,?,?,?,?)",
@@ -8938,7 +9178,7 @@ class Dispatcher(legacy.Dispatcher):
             )
             self.store.event(
                 connection,
-                "run-orphan-resumed",
+                "run-scope-amended" if active_scope else "run-orphan-resumed",
                 {
                     "worker_id": worker_id,
                     "task_sha256": current_task_sha,
@@ -8957,7 +9197,7 @@ class Dispatcher(legacy.Dispatcher):
             self.store.event(
                 connection,
                 "run-heartbeat",
-                {"source": "orphan-resume", "observed_at": now},
+                {"source": "active-scope" if active_scope else "orphan-resume", "observed_at": now},
                 run_id,
             )
 
@@ -8974,7 +9214,7 @@ class Dispatcher(legacy.Dispatcher):
                     "required_readback": ["current envelope projection"],
                 }
         return {
-            "status": "resumed",
+            "status": "scope-amended" if active_scope else "resumed",
             "run": resumed,
             "lease_binding": normalized_lease,
             "preserved": ["run_id", "worker_id", "attempt", "workspace",

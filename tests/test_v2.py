@@ -8158,6 +8158,176 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
     assert store.replay_projection()["matches_current"] is True
 
 
+@pytest.mark.parametrize(("broad", "other", "blocked"), [
+    (False, "path:/repo/src/unrelated", False),
+    (False, "repo:/repo:branch:unrelated", False),
+    (False, "repo:/repo:branch:original", True),
+    (False, "repo:/checkout:branch:unrelated", True),
+    (False, "repo:/checkout:branch:original", True),
+    (False, "path:/repo/src/owned/name:branch:literal", True),
+    (False, "path:/repo/src/owned/child", True),
+    (False, "path:/repo/src", True),
+    (False, "repo:/repo", True),
+    (False, "path:/checkout/unrelated", True),
+    (True, "path:/repo/src/unrelated", True),
+    (True, "path:/another/src/owned", False),
+])
+def test_terminal_pr_conflicts_follow_original_scope(broad, other, blocked):
+    keys = ["path:/repo/src/owned"]
+    if broad:
+        keys.append("repo:/repo")
+    intent = {"required_resource_keys": keys, "lease_owner_id": "original", "run_id": "run"}
+    db = sqlite3.connect(":memory:")
+    arguments = db, intent, Path("/checkout"), Path("/repo"), "original"
+    try:
+        db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("CREATE TABLE leases (resource_key TEXT, owner_id TEXT, expires_at_unix INT)")
+        db.execute("INSERT INTO leases VALUES (?, 'foreign', ?)", (other, int(time.time()) + 600))
+        if blocked:
+            with pytest.raises(StateError, match="competing writer"):
+                bureau_v2._exclude_terminal_writers(*arguments)
+        else:
+            bureau_v2._exclude_terminal_writers(*arguments)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("case", [
+    "lost-reply", "missing", "tampered", "claim", "scope", "checkout", "head", "audit",
+    "writer", "process", "registry", "rollback", "generation", "release", "drift",
+])
+def test_terminal_pr_handoff(registry_factory, tmp_path, monkeypatch, case):
+    from datetime import datetime, timezone
+
+    registry, store, dispatcher, run, intent, database, head, pr = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch,
+    )
+    run_id = run["run_id"]
+    owner = intent["lease_owner_id"]
+    keys = intent["required_resource_keys"]
+    journal = database.parent / "bureau-pickup" / "runs" / run_id
+    for directory in (journal.parent.parent, journal.parent, journal):
+        directory.mkdir(mode=0o700)
+
+    def save(name, value):
+        digest = legacy.sha256_json(value)
+        path = journal / name.format(digest)
+        path.write_text(legacy.canonical_json(value), encoding="utf-8")
+        path.chmod(0o600)
+        return digest
+
+    retirement = {
+        "schema_version": 1, "kind": "grabowski.bureau_pr_writer_retirement",
+        "identity": {k: run[k] for k in (
+            "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256",
+            "envelope_sha256", "attempt", "workspace_path", "workspace_branch",
+        )},
+        "owner_id": owner, "resource_keys": keys, "claim_intent_sha256": intent["intent_sha256"],
+        "pull_request": 7, "head_sha": head, "writer_kind": "direct-controller",
+        "checkout_blocking": False, "observed_at_unix": int(time.time()) - 2,
+        "blocking_counts": {"resource_leases": 0, "tasks": 0, "processes": 0},
+    }
+    orphan = _orphan_closeout_case(
+        {"run_id": run_id, "dispatcher": dispatcher, "store": store},
+        release_pickup_leases=False,
+    )
+    terminal = coordinated_claim_status(store, run_id, resource_db=database)
+    binding = terminal["lease"]["binding"]
+    release = {
+        "owner_id": owner, "force": False, "snapshot_guarded": True,
+        "preserved_resource_keys": [], "released_resource_keys": keys,
+        "released": [dict(row) for row in binding["lease_snapshots"]],
+    }
+    audit = {
+        "operation": "bureau-pickup-release", "bureau_status": "released",
+        "bureau_result_kind": "grabowski_bureau_pickup_release", "ambiguity": False,
+        "run_id": run_id, "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    with sqlite3.connect(database) as db:
+        if case == "writer":
+            db.execute("UPDATE leases SET owner_id='foreign'")
+        else:
+            db.execute("DELETE FROM leases WHERE owner_id=?", (owner,))
+    if case == "claim":
+        terminal["claim_intent_sha256"] = "0" * 64
+    if case == "scope":
+        release["released_resource_keys"] = []
+    if case == "checkout":
+        retirement["identity"]["workspace_path"] = "/wrong"
+    if case == "head":
+        pr["head"]["sha"] = "0" * 40
+    if case == "audit":
+        audit["ambiguity"] = True
+    if case == "generation":
+        for row in (release["released"][0], binding["lease_snapshots"][0]):
+            row["acquired_at_unix"] -= 1
+    if case == "release":
+        release["force"] = True
+    audit["record_sha256"] = legacy.sha256_json(audit)
+    pins = bureau_v2.TerminalPRRelease(
+        save("pr-retirement-{}.json", retirement), save("terminal-readback.json", terminal),
+        save("release-result.json", release), audit["record_sha256"],
+    )
+    if case == "missing":
+        (journal / "release-result.json").unlink()
+    if case == "tampered":
+        (journal / "terminal-readback.json").write_text("{}")
+    if case != "registry":
+        monkeypatch.setattr(bureau_v2, "_runtime_registry_snapshot_identity",
+                            lambda _: ("a" * 40, "b" * 64))
+    if case == "rollback":
+        event = store.event
+
+        def fail(conn, kind, payload, rid):
+            if kind == "run-heartbeat":
+                raise StateError("interrupted")
+            return event(conn, kind, payload, rid)
+
+        monkeypatch.setattr(store, "event", fail)
+
+    def observe(current):
+        if case == "drift":
+            with store.immediate() as conn:
+                conn.execute("UPDATE runs SET updated_at='changed' WHERE run_id=?", (run_id,))
+        return {"blocking": case == "process", "blocking_counts": retirement["blocking_counts"]}
+
+    def apply(evidence=pins):
+        return bureau_v2.record_native_pr_writer_retirement(
+            registry, store, run_id, 7, head, pins.retirement_sha256,
+            resource_db=database, terminal=evidence, verified_audit=lambda _: audit,
+            observe_writers=observe,
+        )
+
+    if case == "lost-reply":
+        apply()  # Discard the result and reconstruct only from persisted bindings.
+        result = apply()
+        assert result["status"] == "already-recorded"
+        assert result["release_confirmed"] is True
+        assert result["run"]["state"] == "verifying"
+        assert result["run"]["heartbeat_at"] == orphan["heartbeat_at"]
+        assert result["run"]["reservations"] == []
+        assert bureau_v2.reconcile_pr_handoff_release(
+            store, run_id, resource_db=database,
+        )["status"] == "already-confirmed"
+        assert store.replay_projection()["matches_current"]
+        with pytest.raises(StateError, match="replay evidence mismatch"):
+            apply(bureau_v2.replace(pins, release_sha256="0" * 64))
+        with sqlite3.connect(database) as db:
+            assert not db.execute("SELECT * FROM leases").fetchall()
+            assert not db.execute(
+                "SELECT * FROM metadata WHERE key LIKE 'bureau-pr-owner-release-%'"
+            ).fetchall()
+    else:
+        from bureau.github_observer import OpenPullRequestObservationError
+
+        with pytest.raises((StateError, OpenPullRequestObservationError, FileNotFoundError)):
+            apply()
+        current = store.run(run_id)
+        assert current["state"] == "orphaned"
+        assert current["external_system"] is None
+        assert current["heartbeat_at"] == orphan["heartbeat_at"]
+
+
 def test_pr_verification_native_journal_and_atomic_receipt_recovery(
     registry_factory, tmp_path, monkeypatch
 ):

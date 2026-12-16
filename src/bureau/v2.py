@@ -3810,6 +3810,53 @@ def plan_sha256(registry: legacy.Registry, initiative_id: str) -> str:
     return legacy.sha256_json(plan)
 
 
+def _verify_active_scope_journal(resource_db, run_id, successor, snapshots):
+    root = runtime_refresh._validate_resource_database_path(resource_db).parent
+    journal = root / "bureau-pickup" / "runs" / run_id
+    intent = successor["intent"]
+    link = intent["operator_approval"]["active_scope_amendment"]
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+
+    def receipt(name):
+        record = _read_pickup_evidence(journal, name, None)
+        if record.pop("receipt_sha256", None) != digest(record) or any(
+            record.get(key) != value for key, value in {
+                "run_id": run_id,
+                "previous_envelope_sha256": link["previous_envelope_sha256"],
+                "previous_intent_sha256": link["previous_intent_sha256"],
+            }.items()
+        ):
+            raise legacy.StateError("active scope journal identity mismatch")
+        return record
+
+    try:
+        pending = receipt(f"active-scope-{link['previous_envelope_sha256']}.json")
+        acquired = receipt(f"active-scope-acquired-{digest(snapshots)}.json")
+        acquisition = acquired["acquisition"]
+        proposal = pending["proposal"]
+        if (
+            proposal["active_preimage"] != successor["active_preimage"]
+            or proposal["intent"] != intent
+            or proposal["preview_sha256"] != link["preview_sha256"]
+            or acquired["amendment_sha256"] != link["preview_sha256"]
+            or acquisition.pop("acquisition_sha256") != digest(acquisition)
+            or acquisition["run_id"] != run_id
+            or acquisition["task_id"] != intent["task_id"]
+            or acquisition["owner_id"] != intent["lease_owner_id"]
+            or acquisition["claim_intent_sha256"] != intent["intent_sha256"]
+            or acquisition["resource_keys"] != intent["required_resource_keys"]
+            or [{key: item[key] for key in snapshots[0]} for item in acquisition["leases"]]
+            != snapshots
+        ):
+            raise legacy.StateError("active scope journal mismatch")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise legacy.StateError("active scope journal unavailable or invalid") from exc
+
+
 def _active_scope_proposal(row, task, original, proof, request):
     parent = proof["active_preimage"]
     preview_sha256 = proof["preview_sha256"]
@@ -9150,6 +9197,9 @@ class Dispatcher(legacy.Dispatcher):
                         for item in prior_snapshots
                     ):
                         raise legacy.StateError("active scope lease continuity failed")
+                    _verify_active_scope_journal(
+                        resource_db, run_id, successor, normalized_lease["lease_snapshots"],
+                    )
                 updated = connection.execute(
                     "UPDATE runs SET state='assigned',error=NULL,heartbeat_at=?,updated_at=?,"
                     "task_sha256=?,envelope_json=?,envelope_sha256=? "
@@ -12192,6 +12242,10 @@ def _record_pr_verification_handoff(
 
 
 def _pickup_journal_evidence(journal: Path, name: str, digest: str) -> dict[str, Any]:
+    return _read_pickup_evidence(journal, name, digest)
+
+
+def _read_pickup_evidence(journal: Path, name: str, digest: str | None) -> dict[str, Any]:
     receipt_path = journal / name
     # The private, digest-named pickup journal is the native evidence
     # transport, never an arbitrary caller-supplied path or boolean.
@@ -12218,7 +12272,9 @@ def _pickup_journal_evidence(journal: Path, name: str, digest: str) -> dict[str,
         ):
             raise legacy.StateError("native PR retirement evidence unsafe")
         raw = stream.read(262145)
-    if len(raw) != observed.st_size or hashlib.sha256(raw).hexdigest() != digest:
+    if len(raw) != observed.st_size or (
+        digest is not None and hashlib.sha256(raw).hexdigest() != digest
+    ):
         raise legacy.StateError("native PR retirement evidence digest mismatch")
     try:
         proof = json.loads(raw)

@@ -6465,6 +6465,44 @@ def test_active_scope_commit_preserves_assignment(registry_factory, tmp_path, mo
                 "UPDATE leases SET acquired_at_unix=? WHERE resource_key=?",
                 (old["acquired_at_unix"], old["resource_key"]),
             )
+    with pytest.raises(legacy.StateError, match="journal"):
+        dispatcher.apply_active_scope(rid, **args)
+    assert store.run(rid) == run
+
+    journal = database.parent / "bureau-pickup" / "runs" / rid
+    for directory in (journal.parent.parent, journal.parent, journal):
+        directory.mkdir(mode=0o700, exist_ok=True)
+    intent = proposal["intent"]
+    identity = {
+        "run_id": rid,
+        "previous_envelope_sha256": run["envelope_sha256"],
+        "previous_intent_sha256": _intent["intent_sha256"],
+    }
+
+    def write(name, **payload):
+        record = {**identity, **payload}
+        path = journal / name
+        path.write_text(json.dumps({**record, "receipt_sha256": legacy.sha256_json(record)}))
+        path.chmod(0o600)
+
+    write(f"active-scope-{run['envelope_sha256']}.json", proposal=proposal, run=run)
+    with sqlite3.connect(database) as source:
+        source.row_factory = sqlite3.Row
+        rows = source.execute("SELECT * FROM leases ORDER BY resource_key")
+        leases = [dict(item) for item in rows]
+    snapshots = [{key: item[key] for key in args["prior_snapshots"][0]} for item in leases]
+    acquisition = {
+        "run_id": rid, "task_id": intent["task_id"], "owner_id": intent["lease_owner_id"],
+        "claim_intent_sha256": intent["intent_sha256"],
+        "resource_keys": intent["required_resource_keys"], "leases": snapshots,
+    }
+    acquisition["acquisition_sha256"] = legacy.sha256_json(acquisition)
+    name = f"active-scope-acquired-{legacy.sha256_json(snapshots)}.json"
+    write(name, amendment_sha256="0" * 64, acquisition=acquisition)
+    with pytest.raises(legacy.StateError, match="journal"):
+        dispatcher.apply_active_scope(rid, **args)
+    assert store.run(rid) == run
+    write(name, amendment_sha256=proof["preview_sha256"], acquisition=acquisition)
     applied = dispatcher.apply_active_scope(rid, **args)
     assert applied["status"] == "scope-amended"
     assert applied["scope_amendment"]["previous_envelope_sha256"] == run["envelope_sha256"]

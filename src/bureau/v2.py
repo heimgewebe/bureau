@@ -11756,11 +11756,16 @@ def _check_terminal_release(
 
 
 def _exclude_terminal_writers(
-    resources: sqlite3.Connection, intent: dict[str, Any], workspace: Path, repository: Path,
+    resources: sqlite3.Connection, intent: dict[str, Any], workspace: Path,
 ) -> None:
     keys = set(intent["required_resource_keys"])
-    roots = {workspace, repository}
-    roots.update(Path(k[5:]) for k in keys if k.startswith("path:"))
+    # The physical checkout is always exclusive. Only a declared repo
+    # guard covers all files in its canonical source repository.
+    roots = {workspace}
+    roots.update(
+        Path(k.split(":", 1)[1]) for k in keys
+        if k.startswith(("path:", "repo:")) and ":branch:" not in k
+    )
     now = datetime.now(timezone.utc).timestamp()
     if resources.execute(
         "SELECT 1 FROM metadata WHERE key=?", ("bureau-pr-owner-release-v1:" + intent["run_id"],)
@@ -11891,7 +11896,7 @@ def _record_pr_verification_handoff(
                 raise legacy.StateError(reason)
             if _runtime_registry_snapshot_identity(registry) is None:
                 raise legacy.StateError("terminal PR requires authoritative registry")
-            _exclude_terminal_writers(resources, intent, workspace, Path(repository_path))
+            _exclude_terminal_writers(resources, intent, workspace)
         else:
             lease = _coordinated_live_lease_status(run["state"], intent, resource_db=resource_db)
             if lease.get("status") != "active-bound":

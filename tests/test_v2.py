@@ -8158,6 +8158,34 @@ def test_pr_verification_handoff_native_reconcile_and_closeout(
     assert store.replay_projection()["matches_current"] is True
 
 
+@pytest.mark.parametrize(("broad", "other", "blocked"), [
+    (False, "path:/repo/src/unrelated", False),
+    (False, "path:/repo/src/owned/child", True),
+    (False, "path:/repo/src", True),
+    (False, "repo:/repo", True),
+    (False, "path:/checkout/unrelated", True),
+    (True, "path:/repo/src/unrelated", True),
+    (True, "path:/another/src/owned", False),
+])
+def test_terminal_pr_conflicts_follow_original_scope(broad, other, blocked):
+    keys = ["path:/repo/src/owned"]
+    if broad:
+        keys.append("repo:/repo")
+    intent = {"required_resource_keys": keys, "lease_owner_id": "original", "run_id": "run"}
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("CREATE TABLE leases (resource_key TEXT, owner_id TEXT, expires_at_unix INT)")
+        db.execute("INSERT INTO leases VALUES (?, 'foreign', ?)", (other, int(time.time()) + 600))
+        if blocked:
+            with pytest.raises(StateError, match="competing writer"):
+                bureau_v2._exclude_terminal_writers(db, intent, Path("/checkout"))
+        else:
+            bureau_v2._exclude_terminal_writers(db, intent, Path("/checkout"))
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("case", [
     "lost-reply", "missing", "tampered", "claim", "scope", "checkout", "head", "audit",
     "writer", "process", "registry", "rollback", "generation", "release", "drift",

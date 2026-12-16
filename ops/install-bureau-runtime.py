@@ -604,9 +604,36 @@ def _restore_install_preimage(
     return failures
 
 
+# Waits are bounded so that the sum stays inside the 300 s installer subprocess
+# limit: 180 s before the initial backup plus 3 x 20 s inside the transaction.
+INITIAL_BACKUP_LOCK_WAIT_SECONDS = 180.0
+TRANSACTION_LOCK_WAIT_SECONDS = 20.0
+
+
 @contextlib.contextmanager
-def _initial_backup_lock(prefix: Path, *, timeout: float = 180.0) -> Iterator[bool]:
+def _initial_backup_lock(
+    prefix: Path, *, timeout: float = INITIAL_BACKUP_LOCK_WAIT_SECONDS
+) -> Iterator[bool]:
     """Wait only for a busy retention lock, within the installer's 300s budget."""
+    with _bounded_reference_lock(prefix, timeout=timeout) as waited:
+        yield waited
+
+
+@contextlib.contextmanager
+def _transaction_lock(prefix: Path) -> Iterator[bool]:
+    """Serialize one manifest/rollback write against retention for a short time.
+
+    Failing immediately here would abort a transaction that has already begun
+    and, for the rollback itself, leave the preimage unrestored. Waiting only
+    delays the single pending write; nothing is replayed.
+    """
+    with _bounded_reference_lock(prefix, timeout=TRANSACTION_LOCK_WAIT_SECONDS) as waited:
+        yield waited
+
+
+@contextlib.contextmanager
+def _bounded_reference_lock(prefix: Path, *, timeout: float) -> Iterator[bool]:
+    """Acquire the cooperative prefix lock, waiting only while it is busy."""
     from bureau.retention_coordination import ReferenceMutationLockError, reference_mutation_lock
 
     deadline = time.monotonic() + timeout
@@ -920,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def write_candidate_install() -> None:
         final_launcher_mutations = validate_launcher_effect()
-        with reference_mutation_lock(prefix):
+        with _transaction_lock(prefix):
             validate_registry_reference()
             _candidate_manifest, candidate_bytes = build_manifest()
             atomic_write(manifest_path, candidate_bytes)
@@ -991,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
             "scheduler": scheduler,
         }
         transaction["receipt_path"] = receipt_path
-        with reference_mutation_lock(prefix):
+        with _transaction_lock(prefix):
             validate_registry_reference()
             atomic_write(manifest_path, final_manifest_bytes)
         atomic_write(receipt_path, canonical(receipt))
@@ -1019,7 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
         transaction["reported"] = True
 
     def rollback_install() -> list[dict[str, Any]]:
-        with reference_mutation_lock(prefix):
+        with _transaction_lock(prefix):
             return _restore_install_preimage(
                 backup=backup,
                 manifest_path=manifest_path,
@@ -1118,5 +1145,44 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _report_lock_error(exc: BaseException) -> int | None:
+    """Turn an escaped retention-lock error into the installer's typed error.
+
+    Without this the caller only sees ``installer-returned-nonzero`` and the
+    actual cause stays buried in a traceback inside the attempt result.
+    """
+    module = sys.modules.get("bureau.retention_coordination")
+    lock_error = getattr(module, "ReferenceMutationLockError", None)
+    if lock_error is None or not isinstance(exc, lock_error):
+        return None
+    busy = isinstance(exc.__cause__, BlockingIOError)
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "bureau_runtime_install_error",
+                "error": {
+                    "code": (
+                        "reference-mutation-lock-busy"
+                        if busy
+                        else "reference-mutation-lock-failed"
+                    ),
+                    "message": str(exc),
+                    "details": {},
+                },
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+    return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except RuntimeError as exc:
+        code = _report_lock_error(exc)
+        if code is None:
+            raise
+        raise SystemExit(code) from exc

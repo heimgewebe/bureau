@@ -1442,3 +1442,26 @@ def test_remove_directory_candidate_leaves_quarantine_on_interruption(
 
     assert not target.exists()
     assert quarantine.is_dir()
+
+
+def test_restore_keeps_initial_discrepancy_and_requires_every_external_fact(
+    registry_factory, tmp_path, monkeypatch
+):
+    from bureau import github_observer
+
+    root, state_root, _registry, _store, dispatcher = _setup(registry_factory, tmp_path)
+    run = _claim(dispatcher)
+    bundle = state_backup.create_backup(
+        state_root=state_root, backup_root=tmp_path / "backups",
+    )
+    issues = [{"run_id": run["run_id"], "system": "github-pr"}]
+    monkeypatch.setattr(Dispatcher, "reconcile", lambda self, stale_after: {"unobserved": issues})
+    fact = {"run_id": run["run_id"], "basis": "exact-head-on-main"}
+    monkeypatch.setattr(github_observer, "observe_restored_pr_lineage", lambda row: fact)
+    options = dict(bundle=Path(bundle["bundle"]), registry_root=root, adapters=AdapterRegistry())
+    proof = state_backup.restore_test(**options)["post_restore_reconcile"]
+    assert proof["result"]["unobserved"] == issues
+    assert proof["restored_pr_lineage"] == [fact]
+    issues.append({"run_id": "unavailable", "system": "grabowski-task"})
+    with pytest.raises(state_backup.StateBackupError, match="unobserved"):
+        state_backup.restore_test(**options)

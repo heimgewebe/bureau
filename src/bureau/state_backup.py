@@ -607,7 +607,17 @@ def _post_restore_reconcile(
         )
         reconcile = dispatcher.reconcile(stale_after=0)
         unobserved = reconcile.get("unobserved", [])
-        if unobserved:
+        lineage = []
+        for problem in unobserved:
+            if problem.get("system") != "github-pr":
+                break
+            # Keep the original discrepancy in the receipt. Only fresh, positive
+            # ancestry proof can resolve it for restore, never for a live run.
+            from .github_observer import observe_restored_pr_lineage
+
+            run = restored_store.run(problem["run_id"])
+            lineage.append(observe_restored_pr_lineage(run))
+        if len(lineage) != len(unobserved):
             raise StateBackupError(
                 "post-restore external reconciliation is unobserved: "
                 + legacy.canonical_json(unobserved)
@@ -639,6 +649,7 @@ def _post_restore_reconcile(
         "default": "fail-closed",
         "lease_reactivation": False,
         "result": reconcile,
+        "restored_pr_lineage": lineage,
         "remaining_nonterminal_runs": remaining,
         "remaining_reservation_count": reservation_count,
         "post_reconcile_authoritative_root_sha256": post_projection["authoritative_root_sha256"],

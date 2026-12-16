@@ -670,3 +670,71 @@ def test_cli_github_observe_task_filter_recomputes_binding_health(
     assert {item["code"] for item in value["hard_findings"]} == {
         "ambiguous-github-binding"
     }
+
+
+@pytest.mark.parametrize("merged", [True, False])
+@pytest.mark.parametrize("valid", [True, False])
+def test_restore_lineage_requires_proven_history_and_keeps_live_binding(monkeypatch, merged, valid):
+    from bureau import github_observer
+    from bureau.v2 import OpenPullRequestObservationError
+
+    run, repo, pr = _publication_fixture()
+    bound, newer, merge, tip = (letter * 40 for letter in "abcd")
+    run.update(state="verifying", external_system="github-pr",
+               external_id=f"github-pr:{repo}#7@{bound}")
+    pr.update(state="closed", merged=merged)
+    if merged:
+        pr.update(merged_at="2026-12-15T20:16:51Z", merge_commit_sha=merge)
+        pr["head"]["sha"] = newer
+    comparisons = []
+
+    def observe(endpoint, *, diagnostic):
+        if endpoint == f"repos/{repo}/pulls/7":
+            return pr
+        if endpoint == f"repos/{repo}/commits/main":
+            return {"sha": tip}
+        comparisons.append(endpoint)
+        base = endpoint.split("/compare/")[1].split("...")[0]
+        return {
+            "status": "ahead", "behind_by": 0, "base_commit": {"sha": base},
+            "merge_base_commit": {"sha": base if valid else "f" * 40},
+        }
+
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", observe)
+    with pytest.raises(OpenPullRequestObservationError):
+        observe_run_pr_publication(run, repo, 7, bound)
+    if not valid:
+        with pytest.raises(OpenPullRequestObservationError, match="ancestry"):
+            github_observer.observe_restored_pr_lineage(run)
+        return
+    fact = github_observer.observe_restored_pr_lineage(run)
+    assert fact["integrated_sha"] == (merge if merged else bound)
+    assert "run_completion" in fact["does_not_establish"]
+    edges = [(bound, newer), (merge, tip)] if merged else [(bound, tip)]
+    assert comparisons == [f"repos/{repo}/compare/{a}...{b}?per_page=1" for a, b in edges]
+
+
+@pytest.mark.parametrize("case", ["foreign", "open", "changed", "outage"])
+def test_restore_lineage_rejects_unproven_publications(monkeypatch, case):
+    from bureau import github_observer
+    from bureau.v2 import OpenPullRequestObservationError
+
+    run, repo, pr = _publication_fixture()
+    run.update(state="verifying", external_system="github-pr",
+               external_id=f"github-pr:{repo}#7@" + "a" * 40)
+    if case != "open":
+        pr["state"] = "closed"
+    if case == "foreign":
+        pr["body"] = "Bureau-Run: other\nBureau-Task: TASK-1"
+    if case == "changed":
+        pr["head"]["sha"] = "c" * 40
+
+    def observe(endpoint, *, diagnostic):
+        if endpoint.endswith("/pulls/7"):
+            return pr
+        assert case == "outage"
+        raise OpenPullRequestObservationError("API unavailable")
+
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", observe)
+    with pytest.raises(OpenPullRequestObservationError):
+        github_observer.observe_restored_pr_lineage(run)

@@ -13,17 +13,39 @@ For work already coordinated by Bureau:
 3. Respect live resource reservations; expand authority before expanding scope.
 4. Mutating Git work uses the recorded run-specific worktree unless explicitly exempted.
 5. Never overwrite, clean or remove an unknown dirty worktree.
-6. Keep the active task and plan revisions frozen for the duration of a run.
+6. Freeze the plan for the entire run. Freeze the task revision except for the
+   pre-executor file addition defined below.
 7. Bind the external executor before reporting that execution started.
 8. Treat an unavailable external adapter as an explicit blocked observation, never as success.
 9. Process exit is not completion; use primary Git, CI or runtime evidence for acceptance.
-10. Never edit an active execution envelope.
+10. Never edit an issued execution envelope in place. Only Bureau may install a new
+    generation under the pre-executor contract below.
 11. Integrate implementation, review, merge and delivery in the same lane when they share
     a resource scope. Keep the actual exclusive technical operations protected; separate
     Bureau tasks are not required merely because the operations differ.
 12. Remove a workspace only after a terminal run and a clean, merged status unless force is explicit.
 13. AI or local model output is advisory; it cannot establish operational truth or authority.
 14. Do not add a Bureau secretary, scout, queue assistant or daemon.
+
+### One additional file before executor binding
+
+An owner-authorized change may append exactly one tracked file to an assigned run
+with no external binding. The reviewed TaskSpec must be a direct child of the
+assigned revision. Only the added path and intake provenance may differ. The plan,
+goal, acceptance criteria, worker, attempt, checkout and existing reservations stay
+fixed. Running, externally bound and terminal runs are ineligible.
+
+Use only the coordinated Bureau and Grabowski transition. Bind the preview to the
+original envelope, retained changes, current PR scope and exact live owner leases.
+Reject changes outside the original grant, including edits to the requested file.
+Require the journaled successor lease generation and recheck the run by compare
+and swap. Record the complete previous envelope and both digests in the same
+transaction as the new assignment. Preserve the original issuance and all evidence.
+A proposal, a lease receipt or this contract alone grants no permission to edit the
+added path. Wait for matching Bureau and Grabowski readback. If either component
+lacks the transition or the outcome is uncertain, stop writes and reconcile.
+
+### Acceptance and evidence
 
 For a running task, persist each completed manual criterion immediately with
 `bureau acceptance-record RUN CRITERION --worker-id WORKER --evidence ITEM.json`.

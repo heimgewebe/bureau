@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import shutil
 import sqlite3
 import stat
@@ -552,3 +553,81 @@ def test_missing_state_uses_ephemeral_read_only_schema(tmp_path: Path) -> None:
     with store.connect() as read, pytest.raises(sqlite3.OperationalError):
         read.execute("CREATE TABLE forbidden(value TEXT)")
     assert not state_root.exists()
+
+
+def test_initial_backup_lock_waits_only_before_entry(tmp_path: Path, monkeypatch) -> None:
+    from bureau.retention_coordination import ReferenceMutationLockError, reference_mutation_lock
+
+    installer = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "ops/install-bureau-runtime.py")
+    )
+    lock = installer["_initial_backup_lock"]
+    busy = reference_mutation_lock(tmp_path)
+    busy.__enter__()
+    sleeps = []
+
+    def unlock(seconds):
+        sleeps.append(seconds)
+        busy.__exit__(None, None, None)
+
+    monkeypatch.setitem(
+        lock.__wrapped__.__globals__,
+        "time",
+        SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=unlock),
+    )
+    with pytest.raises(ReferenceMutationLockError, match="inside backup"), lock(tmp_path) as waited:
+        assert waited
+        with (
+            pytest.raises(ReferenceMutationLockError, match="busy"),
+            reference_mutation_lock(tmp_path),
+        ):
+            pytest.fail("lost exclusive lock")
+        raise ReferenceMutationLockError("inside backup") from BlockingIOError()
+    assert sleeps == [0.5]
+    with lock(tmp_path) as waited:
+        assert not waited
+
+
+def test_initial_backup_lock_deadline_and_bad_root(tmp_path: Path, monkeypatch) -> None:
+    from bureau.retention_coordination import ReferenceMutationLockError, reference_mutation_lock
+
+    installer = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "ops/install-bureau-runtime.py")
+    )
+    lock = installer["_initial_backup_lock"]
+    sleeps = []
+    clock = SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    monkeypatch.setitem(lock.__wrapped__.__globals__, "time", clock)
+    with (
+        reference_mutation_lock(tmp_path),
+        pytest.raises(ReferenceMutationLockError, match="busy"),
+        lock(tmp_path, timeout=0.75),
+    ):
+        pytest.fail("contended backup entered")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path)
+    with pytest.raises(ReferenceMutationLockError, match="symlink"), lock(link):
+        pytest.fail("unsafe root accepted")
+    assert sleeps == [0.5, 0.25]
+
+
+def test_install_rechecks_authority_after_retention(tmp_path: Path, monkeypatch) -> None:
+    import time
+
+    from bureau.retention_coordination import reference_mutation_lock
+
+    source = make_installable_source(tmp_path)
+    prefix = tmp_path / "runtime"
+    prefix.mkdir()
+    busy = reference_mutation_lock(prefix)
+    busy.__enter__()
+
+    def invalidate_and_release(seconds):
+        busy.__exit__(None, None, None)
+        (tmp_path / "runtime-approval-canonical.json").write_text("{}")
+
+    monkeypatch.setattr(time, "sleep", invalidate_and_release)
+    with pytest.raises(subprocess.CalledProcessError, match="non-zero") as exc:
+        install_runtime(tmp_path, source)
+    assert "runtime approval denied" in exc.value.stderr
+    assert not (prefix / "deployment-manifest.json").exists()

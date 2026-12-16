@@ -13,6 +13,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -602,6 +604,32 @@ def _restore_install_preimage(
     return failures
 
 
+@contextlib.contextmanager
+def _initial_backup_lock(prefix: Path, *, timeout: float = 180.0) -> Iterator[bool]:
+    """Wait only for a busy retention lock, within the installer's 300s budget."""
+    from bureau.retention_coordination import ReferenceMutationLockError, reference_mutation_lock
+
+    deadline = time.monotonic() + timeout
+    original = prefix.stat()
+    waited = False
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(reference_mutation_lock(prefix))
+                break
+            except ReferenceMutationLockError as exc:
+                remaining = deadline - time.monotonic()
+                if not isinstance(exc.__cause__, BlockingIOError) or remaining <= 0:
+                    raise
+                waited = True
+                time.sleep(min(0.5, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+        if not os.path.samestat(original, prefix.stat()):
+            raise ReferenceMutationLockError("runtime prefix changed during lock acquisition")
+        yield waited
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     source = Path(args.source).expanduser().resolve()
@@ -665,28 +693,32 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     manifest_path = prefix / "deployment-manifest.json"
-    try:
-        if args.approval_intent:
-            runtime_approval = validate_runtime_install_authority(
-                Path(args.approval_intent).expanduser().resolve(),
-                expected_source_commit=head,
-                prefix=prefix,
-                bin_dir=bin_dir,
-                user_unit_dir=user_unit_dir,
-                libexec_dir=libexec_dir,
-                runtime_user_unit_dir=runtime_user_unit_dir,
-            )
-        else:
-            runtime_approval = validate_legacy_runtime_refresh_bootstrap(
-                state_root=Path(args.runtime_refresh_state_root).expanduser().resolve(),
-                resource_db=Path(args.resource_db).expanduser().resolve(),
-                expected_source_commit=head,
-                prefix=prefix,
-                bin_dir=bin_dir,
-                manifest_path=manifest_path,
-            )
-    except RuntimeRefreshError as exc:
-        raise SystemExit(f"runtime approval denied: {exc.code}: {exc.message}") from exc
+
+    def check_approval() -> dict[str, Any]:
+        try:
+            if args.approval_intent:
+                return validate_runtime_install_authority(
+                    Path(args.approval_intent).expanduser().resolve(),
+                    expected_source_commit=head,
+                    prefix=prefix,
+                    bin_dir=bin_dir,
+                    user_unit_dir=user_unit_dir,
+                    libexec_dir=libexec_dir,
+                    runtime_user_unit_dir=runtime_user_unit_dir,
+                )
+            else:
+                return validate_legacy_runtime_refresh_bootstrap(
+                    state_root=Path(args.runtime_refresh_state_root).expanduser().resolve(),
+                    resource_db=Path(args.resource_db).expanduser().resolve(),
+                    expected_source_commit=head,
+                    prefix=prefix,
+                    bin_dir=bin_dir,
+                    manifest_path=manifest_path,
+                )
+        except RuntimeRefreshError as exc:
+            raise SystemExit(f"runtime approval denied: {exc.code}: {exc.message}") from exc
+
+    runtime_approval = check_approval()
     if args.converge_user_systemd:
         if not args.approval_intent:
             raise SystemExit("scheduler convergence requires a typed runtime-refresh intent")
@@ -796,7 +828,9 @@ def main(argv: list[str] | None = None) -> int:
         "bin-dir": (bin_dir, _path_lexists(bin_dir)),
         "receipts-dir": (receipts_dir, _path_lexists(receipts_dir)),
     }
-    with reference_mutation_lock(prefix):
+    with _initial_backup_lock(prefix) as waited:
+        if waited and check_approval() != runtime_approval:
+            raise SystemExit("runtime approval changed during retention wait")
         backup = _backup_existing(
             prefix,
             manifest_path,

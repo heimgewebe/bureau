@@ -1,10 +1,64 @@
 {
-  "schema_version": 1,
-  "kind": "bureau_public_state_pointer",
+  "counts": {
+    "tasks_by_state": {
+      "blocked": 1,
+      "cancelled": 419,
+      "inbox": 1,
+      "planned": 26,
+      "ready": 239,
+      "superseded": 223,
+      "verified": 1012
+    },
+    "tasks_total": 1921
+  },
+  "event_checkpoint": {
+    "id": 26861
+  },
+  "frontier": {
+    "blocked": 1918,
+    "eligible": 3,
+    "tasks_by_effective_state": {
+      "blocked": 1,
+      "cancelled": 419,
+      "inbox": 1,
+      "planned": 26,
+      "ready": 40,
+      "stale": 0,
+      "superseded": 223,
+      "verified": 1211
+    },
+    "tasks_total": 1921
+  },
+  "generated_at": "2026-12-18T11:40:09.736001Z",
+  "kind": "bureau_public_state_snapshot",
+  "redaction": {
+    "fail_closed": true,
+    "forbidden_categories": [
+      "local_paths",
+      "secrets_and_credentials",
+      "prompt_material",
+      "raw_logs_and_traces",
+      "personally_identifying_information"
+    ],
+    "profile": "public-safe-v1",
+    "scanner": "recursive-key-and-value-marker-scan-v1",
+    "schema_version": 1
+  },
+  "release": {
+    "commit": "da2ca13978167d04b3fcf1aaebd596c0f04a9779",
+    "schema_version": 1
+  },
   "repository": "heimgewebe/bureau",
-  "snapshot_branch": "automation/bureau-state-snapshot",
-  "snapshot_path": "registry/public-state.json",
-  "snapshot_url": "https://github.com/heimgewebe/bureau/blob/automation/bureau-state-snapshot/registry/public-state.json",
-  "authority": "non-authoritative public transparency projection",
-  "note": "This file on main is a pointer, not a state snapshot. Read the dedicated snapshot branch for the latest published aggregate counts and checkpoint; use the live Bureau StateStore for operational decisions."
+  "roots": {
+    "public_receipt_identities": {
+      "count": 347,
+      "merkle_sha256": "5e402f44c7793373d8b93f8b1b90dd4d1407e22ebbebb32da596f4c9212f721a"
+    },
+    "public_task_identities": {
+      "count": 1921,
+      "merkle_sha256": "4ab27f9fcb813eb50545a4e93dad2675d83ed9855a84993ab399114698263238"
+    }
+  },
+  "schema_version": 1,
+  "snapshot_sha256": "9beac8525b95c8dbb589faae6154153458b67a08490f5d45cfdc5054039cd1fb"
 }

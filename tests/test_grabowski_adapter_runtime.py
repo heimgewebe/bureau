@@ -332,3 +332,41 @@ def test_reserved_runtime_refresh_dispatch_keeps_explicit_resume_policy_for_grab
     assert adapter.dispatch(_reserved_request(resume_policy="verify-then-retry")) == "t"
     assert captured["resume_policy"] == "verify-then-retry"
     assert "resource_keys" not in captured and "operation_identity" not in captured
+
+
+def test_direct_dispatch_recovers_after_lost_reply(monkeypatch, tmp_path):
+    import json
+
+    import pytest
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"source_commit": "a" * 40}), encoding="utf-8")
+    monkeypatch.setenv("BUREAU_RUNTIME_MANIFEST", str(manifest))
+    run = "BUR-RUN-20261221T070000Z-0123456789"
+    request = {
+        "host": "heim-pc", "argv": ["true"], "cwd": str(tmp_path),
+        "request_id": run + ":dispatch-1", "origin_ref": "bureau:" + run,
+        "task_sha256": "1" * 64, "plan_sha256": "2" * 64, "envelope_sha256": "3" * 64,
+    }
+    starts = []
+
+    def start(*, operation_identity=None, **kwargs):
+        starts.append(operation_identity)
+        raise TimeoutError("reply lost")
+
+    def find(request_id):
+        if starts[0]["purpose"] == "bureau-dispatch:" + request_id:
+            return {"task_id": "original"}
+
+    adapter = grabowski_adapter.GrabowskiTaskAdapter.__new__(grabowski_adapter.GrabowskiTaskAdapter)
+    adapter.tasks = SimpleNamespace(
+        grabowski_task_start=start, grabowski_task_find_by_request_id=find,
+    )
+    with pytest.raises(TimeoutError):
+        adapter.dispatch(request)
+    assert starts == [grabowski_adapter._bureau_operation_identity(request)]
+    assert adapter.recover(request["request_id"]) == "original"
+    assert adapter.recover("other:dispatch-1") is None
+    with pytest.raises(ValueError, match="request/origin"):
+        adapter.dispatch(dict(request, origin_ref="bureau:another"))
+    assert len(starts) == 1

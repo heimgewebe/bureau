@@ -11316,6 +11316,15 @@ def _receipt_binds_current_revision(registry: Registry, receipt: dict[str, Any])
     return revision.digests == (receipt.get("task_sha256"), receipt.get("plan_sha256"))
 
 
+def grabowski_execution_pending(run: dict[str, Any]) -> bool:
+    """A verified result cannot stand in for an unobserved external execution."""
+    return run.get("external_system") in {"grabowski-task", "grabowski-job"} and not (
+        run.get("external_id")
+        and run.get("external_state") == "succeeded"
+        and run.get("state") == "verifying"
+    )
+
+
 def _complete_run_after_typed_evaluation(
     registry: Registry,
     store: StateStore,
@@ -11391,6 +11400,12 @@ def _complete_run_after_typed_evaluation(
                     },
                 )
             run = store.public_run(run_row)
+            if grabowski_execution_pending(run):
+                raise RunStateConflict(
+                    "grabowski-execution-pending",
+                    "Recover and observe the original Grabowski dispatch before closeout",
+                    run_id=run_id,
+                )
             if run.get("external_system") == PR_VERIFICATION_SYSTEM:
                 if not _merged_pr_publication_matches(run, pr_publication):
                     raise RunStateConflict(

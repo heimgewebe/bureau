@@ -2501,6 +2501,24 @@ def main(argv: list[str] | None = None) -> int:
                 }
             acceptance_closeout = reconcile_state_evidence(registry, store)
             runtime_reconcile = dispatcher.reconcile(args.stale_after)
+            # Preserve acceptance before stale-worker retirement for unbound runs.
+            # Only newly verified Grabowski executions need their first evidence read.
+            observations = acceptance_closeout.get("observations", [])
+            verified = set(runtime_reconcile.get("verifying", ()))
+            ready = [
+                item["run_id"] for item in observations
+                if item.get("reason") == "grabowski-execution-pending"
+                and item["run_id"] in verified
+            ]
+            if ready:
+                final = reconcile_state_evidence(registry, store, run_ids=ready)
+                updates = {item["run_id"]: item for item in final["observations"]}
+                acceptance_closeout["observations"] = [
+                    updates.get(item["run_id"], item) for item in observations
+                ]
+                acceptance_closeout["terminalized_count"] += final["terminalized_count"]
+                acceptance_closeout["open_count"] += final["open_count"] - len(ready)
+                acceptance_closeout["post_dispatch_retirement"] = final["evidence_retirement"]
             value = {
                 **runtime_reconcile,
                 "acceptance_closeout": acceptance_closeout,

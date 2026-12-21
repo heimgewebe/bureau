@@ -44,8 +44,10 @@ with contextlib.redirect_stdout(io.StringIO()):
     import grabowski_tasks
     if method == "_probe":
         result = {"python": list(sys.version_info[:2])}
-    elif method == "grabowski_task_find_by_request_id":
-        # The active Grabowski API does not export a request-id finder.
+    elif method == "grabowski_task_find_by_request_id" and not hasattr(
+        grabowski_tasks, method
+    ):
+        # Compatibility with older operators during rollout or rollback.
         # Recover against its existing signed operation identity, read-only.
         request_id = request["args"][0]
         purpose = "bureau-dispatch:" + request_id
@@ -275,12 +277,12 @@ class GrabowskiTaskAdapter:
         else:
             kwargs["resource_keys"] = list(request.get("resource_keys", []))
         parameters = inspect.signature(start).parameters
-        if isinstance(self.tasks, _NixTasksBridge):
+        if isinstance(self.tasks, _NixTasksBridge) or "operation_identity" in parameters:
             if not reserved and (
                 request.get("request_id") is not None or request.get("origin_ref") is not None
             ):
                 kwargs["operation_identity"] = _bureau_operation_identity(request)
-        else:
+        elif not reserved:
             for key in ("origin_ref", "request_id"):
                 if key in parameters and key in request:
                     kwargs[key] = request[key]

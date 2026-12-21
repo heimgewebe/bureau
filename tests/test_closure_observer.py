@@ -3097,6 +3097,79 @@ def test_native_runtime_evidence_uses_existing_cas_without_caller_bundle(
         assert receipt["evidence"]["runtime"]["_source_authentication"]["authority"] == "grabowski"
 
 
+@pytest.mark.parametrize("system", ["grabowski-task", "grabowski-job"])
+def test_dispatch_must_be_observed_before_runtime_closeout(
+    registry_factory, tmp_path, monkeypatch, system, capsys
+):
+    from bureau.adapters import AdapterRegistry, Observation
+
+    root = registry_factory(1)
+    task_path = root / "registry/tasks/BUR-TEST-001-T001.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    task["acceptance"] = [runtime_containment_criterion()]
+    task_path.write_text(json.dumps(task), encoding="utf-8")
+    state = tmp_path / "dispatch-state"
+    monkeypatch.setenv("BUREAU_STATE_DIR", str(state))
+    registry = Registry.load(root)
+    store = StateStore(state / "bureau.sqlite3")
+    run = Dispatcher(registry, store).claim_next("worker", ("repository",))["run"]
+    rid = run["run_id"]
+
+    class Adapter:
+        system = "grabowski-task"
+        aliases = ("grabowski-job",)
+        status = "running"
+
+        def recover(self, request_id):
+            assert request_id == run["dispatch_request_id"]
+            return "original"
+
+        def observe(self, external_id):
+            assert external_id == "original"
+            return Observation(self.status, {})
+
+    adapter = Adapter()
+    dispatcher = Dispatcher(registry, store, AdapterRegistry([adapter]))
+    store.prepare_dispatch(rid, system)
+    store.mark_dispatch_uncertain(rid, "response lost")
+
+    def unexpected_read(required):
+        pytest.fail("execution still pending")
+
+    for phase in ("dispatch-uncertain", "running"):
+        assert store.run(rid)["external_state"] == phase
+        result = reconcile_state_evidence(registry, store, now=NOW, runtime_reader=unexpected_read)
+        assert result["observations"][0]["reason"] == "grabowski-execution-pending"
+        assert store.receipt(rid) is None
+        with store.connect() as connection:
+            assert store.reservations(connection)
+        if phase == "dispatch-uncertain":
+            assert dispatcher.reconcile()["recovered"] == [rid]
+
+    adapter.status = "succeeded"
+    monkeypatch.setattr(bureau_cli, "adapters", lambda args: AdapterRegistry([adapter]))
+
+    def observe(registry, store, **kwargs):
+        return reconcile_state_evidence(
+            registry, store, now=NOW,
+            runtime_reader=lambda required: runtime_containment_observation(contains=True),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(bureau_cli, "reconcile_state_evidence", observe)
+    args = ["--root", str(root), "--state-root", str(state), "--json", "reconcile"]
+    assert bureau_cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    result = payload.get("result", payload)["acceptance_closeout"]
+    assert result["terminalized_count"] == 1
+    assert result["open_count"] == 0
+    assert result["observed_run_count"] == 1
+    assert result["observations"][0]["state"] == "terminalized"
+    assert store.run(rid)["external_state"] == "succeeded"
+    assert store.run(rid)["external_id"] == "original"
+    assert reconcile_state_evidence(registry, store, now=NOW)["terminalized_count"] == 0
+
+
 def test_exact_runtime_git_ancestry_and_origin(tmp_path):
     import subprocess
 

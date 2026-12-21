@@ -36,6 +36,7 @@ from bureau.v2 import (
     _load_validated_stored_receipt,
     _merged_pr_publication_matches,
     _observe_bound_run_pr,
+    grabowski_execution_pending,
     pr_handoff_release_confirmed,
     reconcile_pr_handoff_release,
 )
@@ -383,6 +384,18 @@ def reconcile_runs(
     observations: list[dict[str, Any]] = []
     for run_id in run_ids:
         run = store.run(run_id)
+        if run.get("state") in ACTIVE_CLOSEOUT_STATES and grabowski_execution_pending(run):
+            observations.append({
+                "schema_version": 1,
+                "kind": "bureau.closeout_observation",
+                "run_id": run_id,
+                "task_id": run.get("task_id"),
+                "state": "open",
+                "reason": "grabowski-execution-pending",
+                "external_state": run.get("external_state"),
+                "mutated": False,
+            })
+            continue
         try:
             envelope = _load_envelope(store, run_id, run.get("envelope_sha256"))
             task = envelope.get("task")
@@ -2660,6 +2673,7 @@ def reconcile_state_evidence(
     registry: Any,
     store: StateStore,
     *,
+    run_ids: list[str] | None = None,
     now: str | None = None,
     completion: Completion = _complete_run_after_typed_evaluation,
     github: GitHubReader = runtime_refresh.gh_json,
@@ -2711,6 +2725,7 @@ def reconcile_state_evidence(
         registry,
         store,
         provider,
+        run_ids=run_ids,
         now=now,
         completion=completion,
         authentication_provider=authentication_provider,

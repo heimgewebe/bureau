@@ -336,6 +336,7 @@ def test_reserved_runtime_refresh_dispatch_keeps_explicit_resume_policy_for_grab
 
 def test_direct_dispatch_recovers_after_lost_reply(monkeypatch, tmp_path):
     import json
+
     import pytest
 
     manifest = tmp_path / "manifest.json"

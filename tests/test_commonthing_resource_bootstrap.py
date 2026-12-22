@@ -15,7 +15,7 @@ class CommonThingResourceBootstrapTests(unittest.TestCase):
         self.assertEqual(commonthing["id"], "repo.commonthing")
         self.assertEqual(commonthing["type"], "git-repository")
         self.assertEqual(commonthing["path"], "/home/alex/repos/commonthing")
-        self.assertEqual(commonthing["github_slug"], "heimgewebe/commonthing")
+        self.assertEqual(commonthing["github_slug"], "alexdermohr/commonthing")
         self.assertEqual(commonthing["grabowski_key"], "repo:/home/alex/repos/commonthing")
 
         weltgewebe = load("registry/resources/weltgewebe.json")
@@ -51,7 +51,7 @@ class CommonThingResourceBootstrapTests(unittest.TestCase):
                 "/home/alex/repos/commonthing",
                 "/home/alex/repos/weltgewebe",
             } or resource.get("github_slug") in {
-                "heimgewebe/commonthing",
+                "alexdermohr/commonthing",
                 "heimgewebe/weltgewebe",
             }:
                 current_coordinates.append(resource["id"])

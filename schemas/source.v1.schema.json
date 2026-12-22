@@ -133,7 +133,7 @@
       }
     },
     "repository": {
-      "const": "heimgewebe/commonthing"
+      "const": "alexdermohr/commonthing"
     }
   },
   "$defs": {

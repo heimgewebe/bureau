@@ -3,7 +3,7 @@
   "id": "repo.commonthing",
   "parent": "repo",
   "path": "/home/alex/repos/commonthing",
-  "github_slug": "heimgewebe/commonthing",
+  "github_slug": "alexdermohr/commonthing",
   "schema_version": 1,
   "type": "git-repository"
 }

@@ -27,7 +27,7 @@ jobs:
       - name: Check out commonThing
         uses: actions/checkout@v7
         with:
-          repository: heimgewebe/commonthing
+          repository: alexdermohr/commonthing
           ref: main
           path: .source/commonthing
           fetch-depth: 1

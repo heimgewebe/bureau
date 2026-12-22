@@ -237,7 +237,7 @@ def test_source_sync_apply_is_valid_and_idempotent(registry_factory, source_repo
     assert target.stat().st_mtime_ns == before
     snapshot = json.loads(target.read_text(encoding="utf-8"))
     assert snapshot["active_task_ids"] == ["TASK-ONE-001"]
-    assert snapshot["repository"] == "heimgewebe/commonthing"
+    assert snapshot["repository"] == "alexdermohr/commonthing"
     assert str(source_repo) not in target.read_text(encoding="utf-8")
     assert snapshot["entries"][0]["source_task"]["id"] == "TASK-ONE-001"
     assert "bureau_task_materialization" in snapshot["does_not_establish"]

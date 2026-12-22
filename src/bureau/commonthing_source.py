@@ -19,7 +19,7 @@ from .schema_validation import DocumentSchemaError, SchemaSet
 
 SOURCE_NAME = "commonthing"
 SOURCE_SYSTEM = "commonthing-task-control"
-SOURCE_REPOSITORY = "heimgewebe/commonthing"
+SOURCE_REPOSITORY = "alexdermohr/commonthing"
 INDEX_PATH = "docs/tasks/index.json"
 SCHEMA_PATH = "docs/tasks/schema.json"
 MAX_SOURCE_BYTES = 8 * 1024 * 1024

@@ -12015,6 +12015,42 @@ def pr_handoff_release_confirmed(store: StateStore, run: dict[str, Any]) -> bool
 
 
 VERIFICATION_SUCCESSOR_MIN_STALE_SECONDS = 24 * 60 * 60
+VERIFICATION_PRODUCER_PROGRESS_SOURCE = "verification-producer-progress"
+
+
+def record_verification_producer_activity(
+    store: StateStore, connection: sqlite3.Connection, run: dict[str, Any],
+    *, worker_id: str, criterion_id: str, evidence_sha256: str,
+) -> None:
+    """Journal staged progress of a verifying PR run's producer.
+
+    The retired writer's heartbeat is frozen by the schema fence, so producer
+    liveness for successor staleness is recorded as its own activity event.
+    """
+    if (
+        run.get("state") != "verifying"
+        or run.get("external_system") != PR_VERIFICATION_SYSTEM
+    ):
+        return
+    store.event(connection, "run-heartbeat", {
+        "source": VERIFICATION_PRODUCER_PROGRESS_SOURCE,
+        "worker_id": worker_id,
+        "criterion_id": criterion_id,
+        "evidence_sha256": evidence_sha256,
+    }, run["run_id"])
+
+
+def _last_producer_activity(
+    connection: sqlite3.Connection, run_id: str, producer: str,
+) -> str | None:
+    rows = connection.execute(
+        "SELECT created_at FROM events WHERE run_id=? AND event_type='run-heartbeat' "
+        "AND json_extract(payload_json,'$.source')=? "
+        "AND json_extract(payload_json,'$.worker_id')=? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (run_id, VERIFICATION_PRODUCER_PROGRESS_SOURCE, producer),
+    ).fetchone()
+    return rows[0] if rows else None
 
 
 def _validated_event_payloads(
@@ -12148,6 +12184,9 @@ def bind_verification_successor(
                 (run_id, state_events.VERIFICATION_SUCCESSOR_EVENT_TYPE),
             ).fetchone()[0]
             last_activity = max(last_activity, legacy.parse_time(bound_at))
+        progressed_at = _last_producer_activity(connection, run_id, producers[-1])
+        if progressed_at:
+            last_activity = max(last_activity, legacy.parse_time(progressed_at))
         if (current - last_activity).total_seconds() < stale_after_seconds:
             raise legacy.StateError("active producer is not stale")
         payload = {

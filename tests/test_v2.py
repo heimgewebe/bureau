@@ -11450,7 +11450,19 @@ def test_orphaned_verification_successor_stages_evidence_but_never_reviews(
     # A successor that just took over is not orphaned yet.
     with pytest.raises(StateError, match="not stale"):
         bind("third", "chatgpt-successor", 0.5)
-    second = bind("third", "chatgpt-successor", 2)
+    # Staged progress is producer activity, recorded separately from the
+    # retired writer's frozen heartbeat. Model it 1.8 days after takeover.
+    with store.immediate() as connection:
+        changed = connection.execute(
+            "UPDATE events SET created_at=? WHERE run_id=? AND event_type='run-heartbeat' "
+            "AND json_extract(payload_json,'$.source')='verification-producer-progress' "
+            "AND json_extract(payload_json,'$.worker_id')='chatgpt-successor'",
+            (_days_after(heartbeat, 1.8), run_id),
+        ).rowcount
+    assert changed == 1
+    with pytest.raises(StateError, match="not stale"):
+        bind("third", "chatgpt-successor", 2)
+    second = bind("third", "chatgpt-successor", 2.9)
     assert second["producers"] == [worker, "chatgpt-successor", "third"]
     with pytest.raises(StateError, match="differ from every earlier producer"):
         bind(worker, "third", 9)

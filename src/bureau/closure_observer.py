@@ -40,6 +40,7 @@ from bureau.v2 import (
     pr_handoff_release_confirmed,
     pr_head_successor,
     reconcile_pr_handoff_release,
+    record_verification_producer_activity,
     verification_producers,
 )
 
@@ -1910,6 +1911,11 @@ def record_manual_acceptance_progress(
             content = legacy.canonical_json(bundle) + "\n"
             if len(content.encode("utf-8")) > MAX_EVIDENCE_BUNDLE_BYTES:
                 raise legacy.StateError("acceptance evidence bundle exceeds size limit")
+            # Same transaction: a failed bundle write rolls the activity back.
+            record_verification_producer_activity(
+                store, connection, run, worker_id=worker_id,
+                criterion_id=criterion_id, evidence_sha256=digest,
+            )
             try:
                 if _evidence_directory(store) is None:
                     (store.state_root / EVIDENCE_DIRECTORY).mkdir(mode=0o700, exist_ok=True)

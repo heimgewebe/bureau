@@ -38,7 +38,9 @@ from bureau.v2 import (
     _observe_bound_run_pr,
     grabowski_execution_pending,
     pr_handoff_release_confirmed,
+    pr_head_successor,
     reconcile_pr_handoff_release,
+    verification_producers,
 )
 
 ACTIVE_CLOSEOUT_STATES = {"assigned", "running", "verifying"}
@@ -165,7 +167,9 @@ def _bind_run_pr(criteria, publication):
         ):
             raise legacy.StateError("run PR differs from frozen repository or base")
         target = {key: value for key, value in config.items() if key != "binding"}
-        target.update(pull_request=publication["pull_request"], head_sha=publication["head_sha"])
+        # A journaled head successor names the head that was actually merged.
+        head_sha = publication.get("merged_head_sha") or publication["head_sha"]
+        target.update(pull_request=publication["pull_request"], head_sha=head_sha)
         bound.append({**criterion, "verifier_config": target})
     return bound
 
@@ -239,8 +243,11 @@ def evaluate_run(
         try:
             if not pr_handoff_release_confirmed(store, run):
                 return {**pending, "reason": "pr-verification-owner-release-pending"}
-            publication = _observe_bound_run_pr(run)
-            if not _merged_pr_publication_matches(run, publication):
+            successor_head = pr_head_successor(store, run)
+            publication = _observe_bound_run_pr(run, successor_head=successor_head)
+            if not _merged_pr_publication_matches(
+                run, publication, successor_head=successor_head
+            ):
                 return {**pending, "reason": "pr-verification-merge-pending"}
             bound = _bind_run_pr(late, publication)
             observations = observe_prs(bound, _now(now).isoformat().replace("+00:00", "Z"))
@@ -300,7 +307,9 @@ def evaluate_run(
             if not pr_handoff_release_confirmed(store, run):
                 result.update(state="open", reason="pr-verification-owner-release-pending")
                 return result
-            publication = _observe_bound_run_pr(run)
+            publication = _observe_bound_run_pr(
+                run, successor_head=pr_head_successor(store, run)
+            )
         except (legacy.StateError, OpenPullRequestObservationError) as exc:
             result.update(state="open", reason="pr-verification-observation-unavailable",
                           detail=str(exc))
@@ -1830,7 +1839,10 @@ def record_manual_acceptance_progress(
         raise legacy.StateError("exactly one evidence item or prior run is required")
     with store.immediate() as connection:
         run, envelope = _progress_run_envelope(store, connection, run_id)
-        if run.get("state") not in ACTIVE_CLOSEOUT_STATES or run.get("worker_id") != worker_id:
+        if (
+            run.get("state") not in ACTIVE_CLOSEOUT_STATES
+            or verification_producers(connection, run)[-1] != worker_id
+        ):
             raise legacy.StateError("manual progress requires the active producer's run")
         task = envelope.get("task")
         if not isinstance(task, Mapping):
@@ -1996,7 +2008,7 @@ def record_manual_acceptance_authentication(
         )
         facts = item["facts"]
         assert isinstance(facts, Mapping)
-        if reviewer in {facts.get("observer"), run.get("worker_id")}:
+        if reviewer in {facts.get("observer"), *verification_producers(connection, run)}:
             raise legacy.StateError(
                 "manual acceptance reviewer must differ from the evidence producer "
                 "and run worker"

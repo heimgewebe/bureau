@@ -3275,7 +3275,10 @@ def test_run_pr_retains_manual_gate_and_rechecks_merge_and_ci(tmp_path, monkeypa
         "repository": "heimgewebe/test",
         "pull_request": 7,
     }
-    monkeypatch.setattr(closure_observer, "_observe_bound_run_pr", lambda _: publication)
+    monkeypatch.setattr(closure_observer, "pr_head_successor", lambda *_: None)
+    monkeypatch.setattr(
+        closure_observer, "_observe_bound_run_pr", lambda _, **__: publication
+    )
     calls = []
     detail = {**merged_pr_detail(), "url": "https://github.com/heimgewebe/test/pull/7"}
     monkeypatch.setattr(

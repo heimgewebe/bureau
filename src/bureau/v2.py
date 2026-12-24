@@ -9315,7 +9315,11 @@ class Dispatcher(legacy.Dispatcher):
                     # PR observation is not external execution. Keep the same
                     # verification run even on a closed/unmerged PR or outage.
                     try:
-                        publication = _observe_bound_run_pr(self.store.public_run(row))
+                        bound_run = self.store.public_run(row)
+                        publication = _observe_bound_run_pr(
+                            bound_run,
+                            successor_head=_pr_head_successor(connection, bound_run),
+                        )
                     except (legacy.StateError, OpenPullRequestObservationError) as exc:
                         unobserved.append({
                             "run_id": row["run_id"],
@@ -11407,7 +11411,10 @@ def _complete_run_after_typed_evaluation(
                     run_id=run_id,
                 )
             if run.get("external_system") == PR_VERIFICATION_SYSTEM:
-                if not _merged_pr_publication_matches(run, pr_publication):
+                if not _merged_pr_publication_matches(
+                    run, pr_publication,
+                    successor_head=_pr_head_successor(connection, run),
+                ):
                     raise RunStateConflict(
                         "pr-verification-merge-unproven",
                         "PR handoff requires an exact primary merged observation",
@@ -11867,10 +11874,7 @@ def _unfenced_pr_verification_exists(connection: sqlite3.Connection) -> bool:
     return False
 
 
-def _observe_bound_run_pr(run: dict[str, Any]) -> dict[str, Any]:
-    """Resolve the immutable external binding through the existing PR observer."""
-    from .github_observer import observe_run_pr_publication
-
+def _bound_pr_identity(run: dict[str, Any]) -> tuple[str, int, str]:
     external_id = run.get("external_id")
     match = re.fullmatch(
         r"github-pr:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40})",
@@ -11883,11 +11887,28 @@ def _observe_bound_run_pr(run: dict[str, Any]) -> dict[str, Any]:
     ):
         raise legacy.StateError("invalid PR verification binding")
     repository, number, head_sha = match.groups()
-    return observe_run_pr_publication(run, repository, int(number), head_sha)
+    return repository, int(number), head_sha
+
+
+def _observe_bound_run_pr(
+    run: dict[str, Any], *, successor_head: str | None = None
+) -> dict[str, Any]:
+    """Resolve the immutable external binding through the existing PR observer.
+
+    A journaled PR head successor (proven descendant of the bound head on the
+    same merged PR) replaces only the head that the observer expects.
+    """
+    from .github_observer import observe_run_pr_publication
+
+    repository, number, head_sha = _bound_pr_identity(run)
+    return observe_run_pr_publication(
+        run, repository, number, head_sha, successor_head=successor_head
+    )
 
 
 def _merged_pr_publication_matches(
-    run: dict[str, Any], publication: dict[str, Any] | None
+    run: dict[str, Any], publication: dict[str, Any] | None,
+    *, successor_head: str | None = None,
 ) -> bool:
     """Bind the primary observation to the exact active run at completion CAS."""
     if not isinstance(publication, dict):
@@ -11908,6 +11929,8 @@ def _merged_pr_publication_matches(
             f"github-pr:{publication.get('repository')}#"
             f"{publication.get('pull_request')}@{publication.get('head_sha')}"
         )
+        # Only a journaled successor may name a later merged head.
+        and publication.get("merged_head_sha") == successor_head
     )
 
 
@@ -11989,6 +12012,243 @@ def _pr_handoff_release_confirmed(
 def pr_handoff_release_confirmed(store: StateStore, run: dict[str, Any]) -> bool:
     with store.connect() as connection:
         return _pr_handoff_release_confirmed(connection, run)
+
+
+VERIFICATION_SUCCESSOR_MIN_STALE_SECONDS = 24 * 60 * 60
+
+
+def _validated_event_payloads(
+    connection: sqlite3.Connection, run: dict[str, Any], event_type: str,
+) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT payload_json FROM events WHERE run_id=? AND event_type=? ORDER BY event_id",
+        (run["run_id"], event_type),
+    ).fetchall()
+    payloads = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        try:
+            state_events.validate_event(event_type, payload, run["run_id"])
+        except state_events.StateEventError as exc:
+            raise legacy.StateError(str(exc)) from exc
+        if any(payload[key] != run.get(key) for key in (
+            "task_id", "envelope_sha256", "external_id"
+        )):
+            raise legacy.StateError(f"{event_type} binding drift")
+        payloads.append(payload)
+    return payloads
+
+
+def _verification_successors(
+    connection: sqlite3.Connection, run: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The journaled producer chain of one verification run, oldest first."""
+    chain = _validated_event_payloads(
+        connection, run, state_events.VERIFICATION_SUCCESSOR_EVENT_TYPE
+    )
+    producer = run.get("worker_id")
+    seen = {producer}
+    for payload in chain:
+        if (
+            payload["predecessor_worker_id"] != producer
+            or payload["successor_worker_id"] in seen
+        ):
+            raise legacy.StateError("verification successor chain drift")
+        producer = payload["successor_worker_id"]
+        seen.add(producer)
+    return chain
+
+
+def verification_producers(
+    connection: sqlite3.Connection, run: dict[str, Any]
+) -> list[str]:
+    """Original worker followed by every bound successor; the last one is active."""
+    return [
+        str(run.get("worker_id")),
+        *(item["successor_worker_id"] for item in _verification_successors(connection, run)),
+    ]
+
+
+def _pr_head_successor(
+    connection: sqlite3.Connection, run: dict[str, Any]
+) -> str | None:
+    if run.get("external_system") != PR_VERIFICATION_SYSTEM:
+        return None
+    facts = _validated_event_payloads(
+        connection, run, state_events.PR_HEAD_SUCCESSOR_EVENT_TYPE
+    )
+    if len(facts) > 1:
+        raise legacy.StateError("PR head successor binding is ambiguous")
+    return facts[0]["successor_head_sha"] if facts else None
+
+
+def pr_head_successor(store: StateStore, run: dict[str, Any]) -> str | None:
+    with store.connect() as connection:
+        return _pr_head_successor(connection, run)
+
+
+def _verification_run(connection: sqlite3.Connection, store: StateStore, run_id: str):
+    row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        raise legacy.StateError(f"unknown run: {run_id}")
+    run = store.public_run(row)
+    if (
+        run.get("state") != "verifying"
+        or run.get("external_system") != PR_VERIFICATION_SYSTEM
+    ):
+        raise legacy.StateError("successor binding requires a verifying PR run")
+    return row, run
+
+
+def bind_verification_successor(
+    store: StateStore,
+    run_id: str,
+    *,
+    successor_worker_id: str,
+    expected_producer: str,
+    approval_source: str,
+    stale_after_seconds: int = VERIFICATION_SUCCESSOR_MIN_STALE_SECONDS,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Hand an orphaned manual acceptance to a successor producer.
+
+    Only a verifying PR run whose writer is retired and released, and whose
+    active producer has been silent for at least a day, qualifies. The frozen
+    envelope and original worker stay unchanged; the successor may stage
+    evidence but, like every earlier producer, can never authenticate it.
+    """
+    successor = successor_worker_id.strip() if isinstance(successor_worker_id, str) else ""
+    if not successor or len(successor) > 200:
+        raise legacy.StateError("successor worker id is invalid")
+    if not isinstance(approval_source, str) or not approval_source.strip():
+        raise legacy.StateError("successor binding requires an approval source")
+    if stale_after_seconds < VERIFICATION_SUCCESSOR_MIN_STALE_SECONDS:
+        raise legacy.StateError("successor staleness bound is below one day")
+    current = legacy.parse_time(now) if now else legacy.parse_time(legacy.utc_now())
+    with store.immediate() as connection:
+        row, run = _verification_run(connection, store, run_id)
+        if not _pr_handoff_release_confirmed(connection, run):
+            raise legacy.StateError("successor binding requires a released PR writer")
+        chain = _verification_successors(connection, run)
+        producers = [str(run.get("worker_id")), *(i["successor_worker_id"] for i in chain)]
+        if producers[-1] != expected_producer:
+            raise legacy.StateError(
+                f"active producer changed: expected {expected_producer!r}, "
+                f"observed {producers[-1]!r}"
+            )
+        if successor in producers:
+            raise legacy.StateError("successor must differ from every earlier producer")
+        heartbeat_at = row["heartbeat_at"]
+        if not heartbeat_at:
+            raise legacy.StateError("run has no producer heartbeat")
+        last_activity = legacy.parse_time(heartbeat_at)
+        if chain:
+            bound_at = connection.execute(
+                "SELECT MAX(created_at) FROM events WHERE run_id=? AND event_type=?",
+                (run_id, state_events.VERIFICATION_SUCCESSOR_EVENT_TYPE),
+            ).fetchone()[0]
+            last_activity = max(last_activity, legacy.parse_time(bound_at))
+        if (current - last_activity).total_seconds() < stale_after_seconds:
+            raise legacy.StateError("active producer is not stale")
+        payload = {
+            "schema_version": state_events.EVENT_SCHEMA_VERSION,
+            "kind": state_events.VERIFICATION_SUCCESSOR_KIND,
+            "run_id": run_id,
+            "task_id": run["task_id"],
+            "envelope_sha256": run["envelope_sha256"],
+            "external_id": run["external_id"],
+            "predecessor_worker_id": producers[-1],
+            "successor_worker_id": successor,
+            "heartbeat_at": heartbeat_at,
+            "approval_source": approval_source.strip(),
+        }
+        store.event(
+            connection, state_events.VERIFICATION_SUCCESSOR_EVENT_TYPE, payload, run_id
+        )
+    return {
+        "schema_version": 1,
+        "kind": "bureau.verification_successor_receipt",
+        "binding": payload,
+        "producers": [*producers, successor],
+        "does_not_establish": [
+            "acceptance", "reviewer_authority", "envelope_change", "lease_authority",
+        ],
+    }
+
+
+def bind_pr_head_successor(
+    store: StateStore,
+    run_id: str,
+    *,
+    approval_source: str,
+    observer: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Rebind a verifying run to its merged PR's final, descendant head.
+
+    The original external binding and handoff facts stay untouched. GitHub's
+    compare API must prove the bound head an ancestor of the merged final head
+    on the same PR, branch and markers; acceptance stays fully open.
+    """
+    if not isinstance(approval_source, str) or not approval_source.strip():
+        raise legacy.StateError("PR head successor requires an approval source")
+    if observer is None:
+        from .github_observer import observe_pr_head_successor as observer
+    with store.connect() as connection:
+        _, run = _verification_run(connection, store, run_id)
+        existing = _pr_head_successor(connection, run)
+    repository, number, bound_head = _bound_pr_identity(run)
+    try:
+        observation = observer(run, repository, number, bound_head)
+    except OpenPullRequestObservationError as exc:
+        raise legacy.StateError(f"PR head successor unproven: {exc}") from exc
+    if (
+        not isinstance(observation, dict)
+        or observation.get("kind") != "bureau.pr_head_successor_observation"
+        or observation.get("run_id") != run_id
+        or observation.get("repository") != repository
+        or observation.get("pull_request") != number
+        or observation.get("bound_head_sha") != bound_head
+    ):
+        raise legacy.StateError("PR head successor observation mismatch")
+    payload = {
+        "schema_version": state_events.EVENT_SCHEMA_VERSION,
+        "kind": state_events.PR_HEAD_SUCCESSOR_KIND,
+        "run_id": run_id,
+        "task_id": run["task_id"],
+        "envelope_sha256": run["envelope_sha256"],
+        "external_id": run["external_id"],
+        "repository": repository,
+        "pull_request": number,
+        "bound_head_sha": bound_head,
+        "successor_head_sha": observation.get("successor_head_sha"),
+        "merge_commit_sha": observation.get("merge_commit_sha"),
+        "merged_at": observation.get("merged_at"),
+        "approval_source": approval_source.strip(),
+    }
+    if existing is not None:
+        if existing != payload["successor_head_sha"]:
+            raise legacy.StateError("PR head successor already bound to another head")
+        return {
+            "schema_version": 1, "kind": "bureau.pr_head_successor_receipt",
+            "idempotent": True, "successor_head_sha": existing,
+        }
+    with store.immediate() as connection:
+        _, current = _verification_run(connection, store, run_id)
+        if any(current.get(k) != run.get(k) for k in (
+            "external_id", "envelope_sha256", "task_id", "state"
+        )):
+            raise legacy.StateError("run changed during PR head successor observation")
+        if _pr_head_successor(connection, current) is not None:
+            raise legacy.StateError("PR head successor was bound concurrently")
+        store.event(connection, state_events.PR_HEAD_SUCCESSOR_EVENT_TYPE, payload, run_id)
+    return {
+        "schema_version": 1,
+        "kind": "bureau.pr_head_successor_receipt",
+        "idempotent": False,
+        "binding": payload,
+        "observation": observation,
+        "does_not_establish": ["acceptance", "ci_success", "deployment"],
+    }
 
 
 @dataclass(frozen=True)

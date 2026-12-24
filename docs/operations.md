@@ -273,6 +273,23 @@ bureau --state-root "$HOME/.local/state/bureau" --json \
   verification-stamp <task-id>
 ```
 
+If the producing session of a verifying PR run is gone (retired and released
+writer, producer silent for at least 24 h), bind a successor instead of reusing
+its identity, and rebind a merged PR's later final head only through proven
+ancestry:
+
+```bash
+bureau --state-root "$HOME/.local/state/bureau" --json \
+  verification-successor-bind <run-id> --successor-worker-id <new-producer> \
+  --expected-producer <current-producer> --approval-source <approval-reference>
+bureau --state-root "$HOME/.local/state/bureau" --json \
+  pr-head-successor-bind <run-id> --approval-source <approval-reference>
+```
+
+Both commands write one journaled event, keep the run, envelope and original
+external binding unchanged and confer no acceptance. Every producer in the
+chain stays excluded as reviewer.
+
 Only authenticate genuine `manual_observation` evidence; other verifiers
 require their own sources. Reconcile must report the actual terminal result,
 and `verification-stamp` must confirm the current TaskSpec revision.

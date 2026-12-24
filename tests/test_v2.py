@@ -11354,3 +11354,230 @@ def test_declared_multirepo_coordinated_intent_and_commit(
     assert set(handoff["resource_keys"]) == expected
     with store.connect() as connection:
         assert {r.resource for r in store.reservations(connection)} >= {"repo", "repo.secondary"}
+
+
+def _released_pr_verification(registry_factory, tmp_path, monkeypatch):
+    registry, store, dispatcher, run, intent, database, head, pr = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    bureau_v2._record_pr_verification_handoff(
+        registry, store, run["run_id"], 7, head,
+        verify_writer_retired=lambda *_: None, resource_db=database,
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM leases WHERE owner_id=?", (intent["lease_owner_id"],))
+    bureau_v2._confirm_pr_handoff_owner_release(
+        store, run["run_id"], resource_db=database,
+        verify_native_release=lambda *_: _native_pr_release_fixture(intent),
+    )
+    return registry, store, dispatcher, store.run(run["run_id"]), head, pr
+
+
+def _proof_item(run, observer="fixture-observer"):
+    scope = f"test:{run['task_id']}:proof"
+    return {
+        "schema_version": 1,
+        "kind": "bureau.acceptance_evidence",
+        "criterion_id": "proof",
+        "evidence_type": "manual_observation",
+        "source": {"authority": "manual", "reference": "fixture:production"},
+        "observed_at": legacy.utc_now(),
+        "revision": {
+            "task_sha256": run["task_sha256"],
+            "plan_sha256": run["plan_sha256"],
+            "observation_scope": scope,
+        },
+        "facts": {
+            "accepted": True, "observer": observer,
+            "observation": "fixture function accepted",
+            "observation_scope": scope,
+        },
+    }
+
+
+def _days_after(timestamp: str, days: float) -> str:
+    from datetime import timedelta
+
+    moment = legacy.parse_time(timestamp) + timedelta(days=days)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_orphaned_verification_successor_stages_evidence_but_never_reviews(
+    registry_factory, tmp_path, monkeypatch
+):
+    _, store, _, run, _, _ = _released_pr_verification(registry_factory, tmp_path, monkeypatch)
+    run_id, worker = run["run_id"], run["worker_id"]
+    heartbeat = run["heartbeat_at"]
+
+    def bind(successor, expected, days):
+        return bureau_v2.bind_verification_successor(
+            store, run_id, successor_worker_id=successor, expected_producer=expected,
+            approval_source="operator:test", now=_days_after(heartbeat, days),
+        )
+
+    with pytest.raises(StateError, match="not stale"):
+        bind("chatgpt-successor", worker, 0.5)
+    with pytest.raises(StateError, match="active producer changed"):
+        bind("chatgpt-successor", "someone-else", 2)
+    with pytest.raises(StateError, match="differ from every earlier producer"):
+        bind(worker, worker, 2)
+    with pytest.raises(StateError, match="approval source"):
+        bureau_v2.bind_verification_successor(
+            store, run_id, successor_worker_id="x", expected_producer=worker,
+            approval_source=" ",
+        )
+    receipt = bind("chatgpt-successor", worker, 2)
+    assert receipt["producers"] == [worker, "chatgpt-successor"]
+    # The frozen run and its envelope are untouched.
+    assert store.run(run_id) == run
+
+    item = _proof_item(run)
+    with pytest.raises(StateError, match="active producer"):
+        closure_observer.record_manual_acceptance_progress(
+            store, run_id, "proof", worker_id=worker, item=item,
+        )
+    staged = closure_observer.record_manual_acceptance_progress(
+        store, run_id, "proof", worker_id="chatgpt-successor", item=item,
+    )
+    assert staged["requires_independent_authentication"] is True
+    for producer in (worker, "chatgpt-successor"):
+        with pytest.raises(StateError, match="reviewer must differ"):
+            closure_observer.record_manual_acceptance_authentication(
+                store, run_id, "proof",
+                expected_evidence_sha256=staged["evidence_sha256"], reviewer=producer,
+            )
+
+    # A successor that just took over is not orphaned yet.
+    with pytest.raises(StateError, match="not stale"):
+        bind("third", "chatgpt-successor", 0.5)
+    second = bind("third", "chatgpt-successor", 2)
+    assert second["producers"] == [worker, "chatgpt-successor", "third"]
+    with pytest.raises(StateError, match="differ from every earlier producer"):
+        bind(worker, "third", 9)
+    with pytest.raises(StateError, match="reviewer must differ"):
+        closure_observer.record_manual_acceptance_authentication(
+            store, run_id, "proof",
+            expected_evidence_sha256=staged["evidence_sha256"], reviewer="chatgpt-successor",
+        )
+    authenticated = closure_observer.record_manual_acceptance_authentication(
+        store, run_id, "proof",
+        expected_evidence_sha256=staged["evidence_sha256"], reviewer="independent",
+    )
+    assert authenticated["status"] == "authenticated"
+    assert store.replay_projection()["matches_current"] is True
+
+
+def test_verification_successor_requires_released_pr_writer(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, _, run, _, database, head, _ = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch
+    )
+    with pytest.raises(StateError, match="verifying PR run"):
+        bureau_v2.bind_verification_successor(
+            store, run["run_id"], successor_worker_id="s",
+            expected_producer=run["worker_id"], approval_source="operator:test",
+            now=_days_after(run["heartbeat_at"], 3),
+        )
+    bureau_v2._record_pr_verification_handoff(
+        registry, store, run["run_id"], 7, head,
+        verify_writer_retired=lambda *_: None, resource_db=database,
+    )
+    with pytest.raises(StateError, match="released PR writer"):
+        bureau_v2.bind_verification_successor(
+            store, run["run_id"], successor_worker_id="s",
+            expected_producer=run["worker_id"], approval_source="operator:test",
+            now=_days_after(run["heartbeat_at"], 3),
+        )
+
+
+def test_merged_pr_head_successor_unblocks_closeout_only_with_proven_ancestry(
+    registry_factory, tmp_path, monkeypatch
+):
+    from bureau import github_observer
+
+    registry, store, dispatcher, run, head, pr = _released_pr_verification(
+        registry_factory, tmp_path, monkeypatch
+    )
+    run_id = run["run_id"]
+    final = "c" * 40
+    comparison = {
+        "status": "ahead", "behind_by": 0,
+        "merge_base_commit": {"sha": head}, "base_commit": {"sha": head},
+    }
+
+    def github(path, **_):
+        return comparison if "/compare/" in path else pr
+
+    monkeypatch.setattr(github_observer, "_workspace_github_api_json", github)
+    item = _proof_item(run)
+    evidence = {"proof": item}
+
+    def close():
+        return closure_observer.reconcile_run(
+            registry, store, run_id, evidence, authenticated_criterion_ids={"proof"},
+        )
+
+    def bind():
+        return bureau_v2.bind_pr_head_successor(
+            store, run_id, approval_source="operator:test",
+        )
+
+    with pytest.raises(StateError, match="proven merge"):
+        bind()
+    # Further commits were merged after the handoff: the bound head is stale.
+    pr["head"]["sha"] = final
+    pr.update(state="closed", merged=True, merged_at=legacy.utc_now(),
+              merge_commit_sha="b" * 40)
+    assert any(i["run_id"] == run_id for i in dispatcher.reconcile()["unobserved"])
+    assert close()["reason"] == "pr-verification-observation-unavailable"
+
+    for change in ({"status": "diverged"}, {"behind_by": 1},
+                   {"merge_base_commit": {"sha": "d" * 40}}):
+        original = dict(comparison)
+        comparison.update(change)
+        with pytest.raises(StateError, match="PR head successor unproven"):
+            bind()
+        comparison.clear()
+        comparison.update(original)
+    assert bureau_v2.pr_head_successor(store, store.run(run_id)) is None
+
+    receipt = bind()
+    assert receipt["binding"]["successor_head_sha"] == final
+    assert receipt["binding"]["external_id"] == run["external_id"]
+    assert bind()["idempotent"] is True
+    assert store.run(run_id)["external_id"] == run["external_id"]
+    assert run_id in dispatcher.reconcile()["verifying"]
+    result = close()
+    assert result["state"] == "terminalized"
+    assert store.run(run_id)["state"] == "succeeded"
+    assert store.replay_projection()["matches_current"] is True
+
+
+def test_pr_head_successor_event_must_extend_the_bound_identity():
+    from bureau import state_events
+
+    payload = {
+        "schema_version": 1,
+        "kind": state_events.PR_HEAD_SUCCESSOR_KIND,
+        "run_id": "RUN",
+        "task_id": "TASK",
+        "envelope_sha256": "a" * 64,
+        "external_id": "github-pr:o/r#7@" + "1" * 40,
+        "repository": "o/r",
+        "pull_request": 7,
+        "bound_head_sha": "1" * 40,
+        "successor_head_sha": "2" * 40,
+        "merge_commit_sha": "3" * 40,
+        "merged_at": "2026-12-15T00:00:00Z",
+        "approval_source": "operator:test",
+    }
+    state_events.validate_event(state_events.PR_HEAD_SUCCESSOR_EVENT_TYPE, payload, "RUN")
+    for change in (
+        {"pull_request": 8}, {"successor_head_sha": "1" * 40}, {"approval_source": ""},
+        {"run_id": "OTHER"}, {"extra": True},
+    ):
+        with pytest.raises(state_events.StateEventError):
+            state_events.validate_event(
+                state_events.PR_HEAD_SUCCESSOR_EVENT_TYPE, {**payload, **change}, "RUN",
+            )

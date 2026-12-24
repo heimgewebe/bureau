@@ -62,6 +62,18 @@ transfers leases, or infers acceptance from a partial report.
 Use `bureau run RUN --progress` for current and reusable criteria rather than
 mining old error text.
 
+A verifying PR run whose writer is retired and released can outlive the agent
+session that produced it. When its active producer has been silent for at
+least a day, an operator hands the remaining manual acceptance to a successor
+with `bureau verification-successor-bind RUN --successor-worker-id NEW
+--expected-producer CURRENT --approval-source SOURCE`. The original worker,
+envelope and run stay unchanged; the successor may stage items with
+`acceptance-record --worker-id NEW`, but no earlier or current producer may
+authenticate them. When further commits were merged after the handoff,
+`bureau pr-head-successor-bind RUN --approval-source SOURCE` journals the merged
+final head, only after GitHub's compare API proves the bound head its ancestor
+on the same PR. Neither command confers acceptance.
+
 Preserve existing valid TaskSpecs, claims and reservations until their regular termination
 or migration. A direct lane never overrides a foreign reservation or authorizes destructive
 cleanup. Independent work may proceed without a global queue or repository-wide serial gate.

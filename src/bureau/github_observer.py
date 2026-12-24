@@ -443,6 +443,48 @@ def observe_restored_pr_lineage(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def observe_pr_head_successor(
+    run: dict[str, Any],
+    repository: str,
+    pull_request: int,
+    bound_head: str,
+    *,
+    base_ref: str = "main",
+) -> dict[str, Any]:
+    """Prove that a merged run PR's final head descends from the bound head.
+
+    The PR keeps its exact run/task markers, branch and base. Only a real merge
+    with a strictly newer head whose ancestry GitHub's compare API confirms is a
+    successor. This proves lineage, not acceptance, CI or deployment.
+    """
+    pr = _read_bound_publication(run, repository, pull_request, bound_head, base_ref=base_ref)
+    head = pr["head"]["sha"]
+    merged_at, merge_sha = pr.get("merged_at"), pr.get("merge_commit_sha")
+    if not (
+        pr.get("state") == "closed"
+        and pr.get("merged") is True
+        and isinstance(merged_at, str) and merged_at
+        and isinstance(merge_sha, str) and re.fullmatch(r"[0-9a-f]{40}", merge_sha)
+    ):
+        raise OpenPullRequestObservationError("PR head successor requires a proven merge")
+    if head == bound_head:
+        raise OpenPullRequestObservationError("PR head is still the bound head")
+    _require_ancestor(repository, bound_head, head)
+    return {
+        "schema_version": 1,
+        "kind": "bureau.pr_head_successor_observation",
+        "run_id": run["run_id"],
+        "repository": repository,
+        "pull_request": pull_request,
+        "bound_head_sha": bound_head,
+        "successor_head_sha": head,
+        "merge_commit_sha": merge_sha,
+        "merged_at": merged_at,
+        "observed_at": _utc_now(),
+        "does_not_establish": ["acceptance", "ci_success", "deployment", "lease_authority"],
+    }
+
+
 def observe_run_pr_publication(
     run: dict[str, Any],
     repository: str,
@@ -450,6 +492,7 @@ def observe_run_pr_publication(
     expected_head: str,
     *,
     base_ref: str = "main",
+    successor_head: str | None = None,
 ) -> dict[str, Any]:
     """Observe one exact published run PR, without inferring completion.
 
@@ -457,9 +500,12 @@ def observe_run_pr_publication(
     The caller must obtain the run, repository and expected head from the
     authoritative claim and checkout. Publication alone proves neither a
     stopped writer nor lease release, CI, merge readiness or acceptance.
+    A journaled head successor makes the merged PR's head the successor while
+    ``head_sha`` keeps naming the bound publication head.
     """
-    pr = _read_bound_publication(run, repository, pull_request, expected_head, base_ref=base_ref)
-    if pr["head"]["sha"] != expected_head:
+    observed_head = successor_head or expected_head
+    pr = _read_bound_publication(run, repository, pull_request, observed_head, base_ref=base_ref)
+    if pr["head"]["sha"] != observed_head:
         raise OpenPullRequestObservationError("run publication PR identity mismatch")
     oid = re.compile(r"[0-9a-f]{40}")
     run_id, task_id, branch = run["run_id"], run["task_id"], run["workspace_branch"]
@@ -479,6 +525,9 @@ def observe_run_pr_publication(
         publication_state = "merged"
     else:
         raise OpenPullRequestObservationError("run publication is not open or proven merged")
+    if successor_head is not None and publication_state != "merged":
+        raise OpenPullRequestObservationError("PR head successor requires a proven merge")
+    lineage = {} if successor_head is None else {"merged_head_sha": successor_head}
     return {
         "schema_version": 1,
         "kind": "bureau.run_pr_publication_observation",
@@ -495,6 +544,7 @@ def observe_run_pr_publication(
         "publication_state": publication_state,
         "merged_at": merged_at,
         "merge_commit_sha": merge_sha,
+        **lineage,
         "observed_at": _utc_now(),
         "does_not_establish": [
             "writer_stopped",

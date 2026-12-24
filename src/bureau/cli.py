@@ -546,6 +546,20 @@ def parser() -> argparse.ArgumentParser:
     acceptance_authenticate.add_argument("criterion_id")
     acceptance_authenticate.add_argument("--expected-evidence-sha256", required=True)
     acceptance_authenticate.add_argument("--reviewer", required=True)
+    successor_bind = sub.add_parser(
+        "verification-successor-bind",
+        help="Hand an orphaned manual acceptance of a verifying PR run to a successor",
+    )
+    successor_bind.add_argument("run_id")
+    successor_bind.add_argument("--successor-worker-id", required=True)
+    successor_bind.add_argument("--expected-producer", required=True)
+    successor_bind.add_argument("--approval-source", required=True)
+    head_successor_bind = sub.add_parser(
+        "pr-head-successor-bind",
+        help="Rebind a verifying run to its merged PR's proven descendant head",
+    )
+    head_successor_bind.add_argument("run_id")
+    head_successor_bind.add_argument("--approval-source", required=True)
     task_no_run_closeout = sub.add_parser("task-no-run-closeout")
     task_no_run_closeout.add_argument("task_id")
     task_no_run_closeout.add_argument("--evidence", required=True)
@@ -2538,6 +2552,21 @@ def main(argv: list[str] | None = None) -> int:
                 args.criterion_id,
                 expected_evidence_sha256=args.expected_evidence_sha256,
                 reviewer=args.reviewer,
+            )
+        elif args.command == "verification-successor-bind":
+            from .v2 import bind_verification_successor
+
+            value = bind_verification_successor(
+                store, args.run_id,
+                successor_worker_id=args.successor_worker_id,
+                expected_producer=args.expected_producer,
+                approval_source=args.approval_source,
+            )
+        elif args.command == "pr-head-successor-bind":
+            from .v2 import bind_pr_head_successor
+
+            value = bind_pr_head_successor(
+                store, args.run_id, approval_source=args.approval_source,
             )
         elif args.command == "runtime-closeout-prepare":
             value = runtime_closeout_prepare(store, args.run_id)

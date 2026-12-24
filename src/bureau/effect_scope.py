@@ -24,6 +24,7 @@ _COORDINATION_STATE_MUTATION_COMMANDS = frozenset(
         "projection-repair",
         "lifecycle-reconcile-apply",
         "orphan-resume",
+        "pr-head-successor-bind",
         "operator-task-propose",
         "operator-task-publish",
         "operator-task-review",
@@ -31,6 +32,7 @@ _COORDINATION_STATE_MUTATION_COMMANDS = frozenset(
         "receipt-normalize",
         "reconcile",
         "task-no-run-closeout",
+        "verification-successor-bind",
         "workspace-cleanup",
         "workspace-preserve",
     }

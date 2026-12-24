@@ -21,6 +21,10 @@ MANUAL_ACCEPTANCE_AUTHENTICATION_KIND = (
 LEGACY_VERIFIED_DISPOSITION_EVENT_TYPE = "legacy-verified-disposition"
 LEGACY_VERIFIED_DISPOSITION_KIND = "bureau.legacy_verified_disposition"
 LEGACY_VERIFIED_DISPOSITION_VALUE = "historical_unverifiable"
+VERIFICATION_SUCCESSOR_EVENT_TYPE = "verification-successor-bound"
+VERIFICATION_SUCCESSOR_KIND = "bureau.verification_successor_binding"
+PR_HEAD_SUCCESSOR_EVENT_TYPE = "pr-head-successor-bound"
+PR_HEAD_SUCCESSOR_KIND = "bureau.pr_head_successor_binding"
 
 # Version-1 writers are deliberately closed over this vocabulary. Historical
 # rows migrated from schema 3 remain event_schema_version=0 and are replayed
@@ -37,6 +41,8 @@ OPERATIONAL_EVENT_TYPES = frozenset(
         "initiative-state-set",
         MANUAL_ACCEPTANCE_AUTHENTICATION_EVENT_TYPE,
         LEGACY_VERIFIED_DISPOSITION_EVENT_TYPE,
+        VERIFICATION_SUCCESSOR_EVENT_TYPE,
+        PR_HEAD_SUCCESSOR_EVENT_TYPE,
         "run-claimed",
         "run-claimed-coordinated",
         "run-completed",
@@ -566,6 +572,86 @@ def validate_manual_acceptance_authentication_payload(
             )
 
 
+def _bounded_text(value: Any, limit: int = 240) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+
+
+def _successor_common(
+    payload: Mapping[str, Any], run_id: str | None, *, label: str, kind: str,
+    extra_fields: set[str],
+) -> None:
+    expected_fields = {
+        "schema_version", "kind", "run_id", "task_id", "envelope_sha256",
+        "external_id", "approval_source", *extra_fields,
+    }
+    if set(payload) != expected_fields:
+        raise StateEventError(f"{label} event fields are not exact")
+    if payload.get("schema_version") != EVENT_SCHEMA_VERSION:
+        raise StateEventError(f"{label} schema version is unsupported")
+    if payload.get("kind") != kind:
+        raise StateEventError(f"{label} kind is invalid")
+    if run_id is None or payload.get("run_id") != run_id:
+        raise StateEventError(f"{label} run binding mismatches")
+    if not _bounded_text(payload.get("task_id")):
+        raise StateEventError(f"{label} task_id is invalid")
+    if not _valid_digest(payload.get("envelope_sha256")):
+        raise StateEventError(f"{label} envelope_sha256 is invalid")
+    if not _bounded_text(payload.get("external_id"), 400):
+        raise StateEventError(f"{label} external_id is invalid")
+    if not _bounded_text(payload.get("approval_source"), 2000):
+        raise StateEventError(f"{label} approval_source is invalid")
+
+
+def validate_verification_successor_payload(
+    payload: Mapping[str, Any], run_id: str | None
+) -> None:
+    """A successor producer for an orphaned verification; never a reviewer."""
+    label = "verification successor"
+    _successor_common(
+        payload, run_id, label=label, kind=VERIFICATION_SUCCESSOR_KIND,
+        extra_fields={"predecessor_worker_id", "successor_worker_id", "heartbeat_at"},
+    )
+    for field in ("predecessor_worker_id", "successor_worker_id", "heartbeat_at"):
+        if not _bounded_text(payload.get(field), 200):
+            raise StateEventError(f"{label} {field} is invalid")
+    if payload["predecessor_worker_id"] == payload["successor_worker_id"]:
+        raise StateEventError(f"{label} must name a different worker")
+
+
+def validate_pr_head_successor_payload(
+    payload: Mapping[str, Any], run_id: str | None
+) -> None:
+    """A merged PR's final head, proven to descend from the bound head."""
+    label = "PR head successor"
+    _successor_common(
+        payload, run_id, label=label, kind=PR_HEAD_SUCCESSOR_KIND,
+        extra_fields={
+            "repository", "pull_request", "bound_head_sha", "successor_head_sha",
+            "merge_commit_sha", "merged_at",
+        },
+    )
+    if not _bounded_text(payload.get("repository"), 200) or "/" not in payload["repository"]:
+        raise StateEventError(f"{label} repository is invalid")
+    number = payload.get("pull_request")
+    if type(number) is not int or number < 1:
+        raise StateEventError(f"{label} pull_request is invalid")
+    for field in ("bound_head_sha", "successor_head_sha", "merge_commit_sha"):
+        value = payload.get(field)
+        if (
+            not isinstance(value, str) or len(value) != 40
+            or any(c not in "0123456789abcdef" for c in value)
+        ):
+            raise StateEventError(f"{label} {field} is invalid")
+    if payload["bound_head_sha"] == payload["successor_head_sha"]:
+        raise StateEventError(f"{label} must name a different head")
+    if payload["external_id"] != (
+        f"github-pr:{payload['repository']}#{number}@{payload['bound_head_sha']}"
+    ):
+        raise StateEventError(f"{label} does not extend the bound PR identity")
+    if not _bounded_text(payload.get("merged_at"), 64):
+        raise StateEventError(f"{label} merged_at is invalid")
+
+
 def validate_legacy_verified_disposition_payload(
     payload: Mapping[str, Any], run_id: str | None
 ) -> None:
@@ -614,6 +700,10 @@ def validate_event(event_type: str, payload: Mapping[str, Any], run_id: str | No
         validate_manual_acceptance_authentication_payload(payload, run_id)
     elif event_type == LEGACY_VERIFIED_DISPOSITION_EVENT_TYPE:
         validate_legacy_verified_disposition_payload(payload, run_id)
+    elif event_type == VERIFICATION_SUCCESSOR_EVENT_TYPE:
+        validate_verification_successor_payload(payload, run_id)
+    elif event_type == PR_HEAD_SUCCESSOR_EVENT_TYPE:
+        validate_pr_head_successor_payload(payload, run_id)
     elif event_type == "run-scope-amended":
         change = payload.get("scope_amendment")
         if not run_id or not isinstance(change, dict) or change.get("run_id") != run_id:

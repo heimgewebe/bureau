@@ -329,7 +329,32 @@ def _queue_lane(registry: Registry, task_id: str) -> str | None:
     return None
 
 
-def _read_runtime_counts(state_path: Path) -> dict[str, Any]:
+def _completed_runs_72h(connection: sqlite3.Connection, observed_at: str) -> int | None:
+    """Count distinct completions in (start, end] only with a full event window."""
+    try:
+        # Use the same timestamp as the projection. No fallback to registry deltas.
+        row = connection.execute(
+            """
+            WITH window AS (SELECT julianday(?) AS finish)
+            SELECT CASE WHEN MIN(julianday(created_at)) <= finish - 3
+                        AND COUNT(*) = COUNT(julianday(created_at))
+                        AND COUNT(CASE WHEN event_type = 'run-completed'
+                                       AND NULLIF(run_id, '') IS NULL THEN 1 END) = 0
+                   THEN COUNT(DISTINCT CASE WHEN event_type = 'run-completed'
+                               AND julianday(created_at) > finish - 3
+                               AND julianday(created_at) <= finish THEN run_id END)
+                   END
+            FROM events CROSS JOIN window
+            """,
+            (observed_at,),
+        ).fetchone()
+        return row[0] if row is not None else None
+    except sqlite3.Error:
+        # An absent event source must not erase the other StateStore metrics.
+        return None
+
+
+def _read_runtime_counts(state_path: Path, observed_at: str) -> dict[str, Any]:
     """Read bounded aggregate runtime counts without taking write locks."""
     if not state_path.is_file():
         return {"available": False, "error": "state-store-unavailable"}
@@ -386,6 +411,7 @@ def _read_runtime_counts(state_path: Path) -> dict[str, Any]:
         return {
             "available": True,
             "run_states": run_states,
+            "completed_runs_72h": _completed_runs_72h(connection, observed_at),
             "active_run_count": sum(run_states.get(state, 0) for state in ACTIVE_RUN_STATES),
             "reservation_count": reservation_count,
             "active_workspace_count": active_workspace_count,
@@ -491,6 +517,11 @@ def control_plane_summary(
     state_store = state_store if isinstance(state_store, dict) else {}
     state_ok = bool(state_store.get("available")) and runtime_counts.get("available") is not False
     metrics = {
+        "completed_runs_72h": _metric(
+            runtime_counts.get("completed_runs_72h") if state_ok else None,
+            definition="distinct completed runs in (generated_at - 72h, generated_at]",
+            source="Bureau StateStore events: run-completed",
+        ),
         "intake": _metric(
             intake,
             definition=(
@@ -972,7 +1003,7 @@ def status_projection(
         if finding.get("severity") == "blocker"
     )
     next_actions = _next_actions(tasks, repository_balls, projection_findings)
-    runtime_counts = _read_runtime_counts(state_path)
+    runtime_counts = _read_runtime_counts(state_path, generated_at)
     healthy = hard_findings == 0
     projection = {
         "schema_version": STATUS_PROJECTION_SCHEMA_VERSION,

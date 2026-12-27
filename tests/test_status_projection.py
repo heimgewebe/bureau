@@ -11,6 +11,7 @@ from bureau.status_projection import (
     AI_AUTHORITY_BOUNDARY,
     PROJECTION_DOES_NOT_ESTABLISH,
     STATUS_PROJECTION_SCHEMA_VERSION,
+    _completed_runs_72h,
     status_projection,
 )
 from bureau.v2 import Registry, StateStore, authoritative_task_registry, plan_sha256
@@ -1066,3 +1067,32 @@ def test_explicit_repository_health_requires_identity_and_available_state(regist
     assert project(root, repository_scope="repo.alpha")["healthy"] is False
     make_state(root)
     assert project(root, repository_scope="unknown")["healthy"] is False
+
+
+def test_completed_runs_use_events_once_and_require_full_window() -> None:
+    end = "2026-12-27T12:00:00Z"
+    connection = sqlite3.connect(":memory:")
+    try:
+        assert _completed_runs_72h(connection, end) is None
+        connection.execute("CREATE TABLE events (created_at TEXT, event_type TEXT, run_id TEXT)")
+        assert _completed_runs_72h(connection, end) is None
+        add = "INSERT INTO events VALUES (?, ?, ?)"
+        connection.execute(add, ("2026-12-26T01:00:00Z", "external-succeeded", "delivery"))
+        assert _completed_runs_72h(connection, end) is None
+        connection.execute(add, ("2026-12-24T12:00:00Z", "run-completed", "before"))
+        assert _completed_runs_72h(connection, end) == 0
+        connection.executemany(
+            add,
+            [
+                ("2026-12-26T21:30:53.594451Z", "run-completed", "concept-intake"),
+                ("2026-12-26T21:31:00Z", "run-completed", "concept-intake"),
+                ("2026-12-27T12:00:00Z", "run-completed", "second"),
+                ("2026-12-27T12:00:01Z", "run-completed", "later"),
+            ],
+        )
+        assert _completed_runs_72h(connection, end) == 2
+        assert _completed_runs_72h(connection, "invalid") is None
+        connection.execute(add, ("invalid", "run-completed", "unknown"))
+        assert _completed_runs_72h(connection, end) is None
+    finally:
+        connection.close()

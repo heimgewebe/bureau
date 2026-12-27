@@ -475,7 +475,13 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("runs")
     run = sub.add_parser("run")
     run.add_argument("run_id")
-    run.add_argument("--progress", action="store_true")
+    run_view = run.add_mutually_exclusive_group()
+    run_view.add_argument("--progress", action="store_true")
+    run_view.add_argument(
+        "--summary",
+        action="store_true",
+        help="Show run and delivery status only. Use --progress for acceptance evidence.",
+    )
     bind = sub.add_parser("bind")
     bind.add_argument("run_id")
     bind.add_argument("--system", required=True)
@@ -2412,9 +2418,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "runs":
             value = _runs_with_heartbeat_projections(store, store.list_runs())
         elif args.command == "run":
-            value = _runs_with_heartbeat_projections(store, [store.run(args.run_id)])[0]
-            if args.progress:
-                value["acceptance_progress"] = manual_acceptance_progress(store, args.run_id)
+            run = store.run(args.run_id)
+            if args.summary:
+                fields = (
+                    "run_id", "task_id", "worker_id", "state", "external_state",
+                    "external_system", "attempt", "updated_at", "task_sha256",
+                )
+                value = {field: run[field] for field in fields}
+                value["reservation_count"] = len(run["reservations"])
+            else:
+                value = _runs_with_heartbeat_projections(store, [run])[0]
+                if args.progress:
+                    value["acceptance_progress"] = manual_acceptance_progress(store, args.run_id)
         elif args.command == "bind":
             value = store.bind(args.run_id, args.system, args.external_id)
         elif args.command == "heartbeat":

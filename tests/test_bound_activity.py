@@ -944,6 +944,38 @@ def test_run_and_runs_cli_include_common_heartbeat_projection(
         assert projected_run["heartbeat_projection"]["activity_id"] == ("normal-run-output")
 
 
+def test_run_summary_is_bounded_and_separate_from_acceptance(
+    registry_factory, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    root, store, run = _claim(registry_factory, tmp_path)
+    identity = _canonical_runtime_identity(root)
+    monkeypatch.setattr(bureau_cli, "bureau_runtime_identity", lambda *a, **kw: identity)
+    args = [
+        "--root", str(root), "--state-root", str(store.state_root),
+        "--json", "run", run["run_id"],
+    ]
+    assert bureau_cli.main(args) == 0
+    full = json.loads(capsys.readouterr().out)["result"]
+    monkeypatch.setattr(
+        bureau_cli, "_runs_with_heartbeat_projections",
+        lambda *a: pytest.fail("summary must skip heartbeat enrichment"),
+    )
+    assert bureau_cli.main([*args, "--summary"]) == 0
+    response = json.loads(capsys.readouterr().out)
+    expected = {
+        key: full[key]
+        for key in (
+            "run_id", "task_id", "worker_id", "state", "external_state",
+            "external_system", "attempt", "updated_at", "task_sha256",
+        )
+    }
+    assert response["result"] == {**expected, "reservation_count": len(full["reservations"])}
+    assert response["runtime_identity"] == identity
+    with pytest.raises(SystemExit) as exc:
+        bureau_cli.main([*args, "--summary", "--progress"])
+    assert exc.value.code == 2
+
+
 def test_reconcile_reports_projection_for_unobserved_bound_run(
     registry_factory, tmp_path: Path
 ) -> None:

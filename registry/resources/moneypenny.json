@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "repo.moneypenny",
+  "type": "git-repository",
+  "parent": "repo",
+  "path": "/home/alex/repos/moneypenny",
+  "github_slug": "heimgewebe/moneypenny",
+  "grabowski_key": "repo:/home/alex/repos/moneypenny",
+  "metadata": {
+    "registered_at": "2026-12-28",
+    "purpose": "Canonical Moneypenny coordination service sources, tests and documentation; production authority, task claims and deployment remain separately governed."
+  }
+}

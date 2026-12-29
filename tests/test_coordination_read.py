@@ -271,6 +271,24 @@ def test_event_cursor_advances_across_filtered_pages_and_pins_high_water(store):
     assert newest["next_after_event_id"] == 7
 
 
+@pytest.mark.parametrize("payload", [b'{"x":true}', b"", "ü" * 32768, "a" * 131073])
+def test_anchor_binds_opaque_type_and_all_bytes_without_payload_export(store, payload):
+    _seed_run(store)
+    with store.immediate() as connection:
+        connection.execute("UPDATE events SET payload_json=? WHERE event_id=1", (payload,))
+    first = _events(store, limit=1)
+    assert first["status"] == "ok" and "payload_json" not in json.dumps(first)
+    cursor = EventCursor(1, None, 2, first["next_anchor_sha256"])
+    assert coordination_events(store.path, store.state_root, cursor)["anchor_verified"]
+    # Preserve bytes and change only storage type, or vary a byte after the first block.
+    changed = payload.decode() if isinstance(payload, bytes) else payload + "!"
+    with store.immediate() as connection:
+        connection.execute("UPDATE events SET payload_json=? WHERE event_id=1", (changed,))
+    result = coordination_events(store.path, store.state_root, cursor)
+    assert result["status"] == "cursor_rewound"
+    assert result["next_after_event_id"] is None
+
+
 def test_event_anchor_detects_same_id_restore_and_survives_filtered_page(store):
     _seed_run(store)
     first = _events(store, limit=1)

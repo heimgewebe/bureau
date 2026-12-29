@@ -8,6 +8,7 @@ history. Reconcile on startup and after a gap or rewind before choosing a cursor
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 import stat
@@ -361,6 +362,7 @@ WITH page AS (
            (event_type = 'run-heartbeat' AND event_schema_version = :version
             AND run_id IS NOT NULL AND activity_id IS NULL AND payload_json = '{}') AS heartbeat,
            CASE WHEN event_type IN (:spec, :claim, :legacy, :projection, 'receipt_normalization')
+                AND typeof(payload_json) = 'text'
                 AND length(CAST(payload_json AS BLOB)) <= 65536
                 THEN CASE WHEN json_valid(payload_json) THEN payload_json END
            END AS hint
@@ -431,11 +433,41 @@ def _event_anchor(connection: sqlite3.Connection, event_id: int) -> str | None:
         return None
     row = connection.execute(
         "SELECT event_id,event_type,run_id,event_schema_version,activity_id,"
-        "payload_json,created_at "
+        "typeof(payload_json) AS payload_type,created_at "
         "FROM events WHERE event_id=?",
         (event_id,),
     ).fetchone()
-    return legacy.sha256_json(dict(row)) if row is not None else None
+    if row is None:
+        return None
+    if row["payload_type"] not in ("text", "blob"):
+        raise _ReadFailure("cursor_payload_invalid")
+
+    # Never parse opaque bytes or copy a large payload into canonical JSON.
+    # Both reads belong to the same snapshot. A pre-upgrade anchor safely
+    # triggers one cursor reconciliation under the existing rewind contract.
+    digest = hashlib.sha256()
+    block = 65536
+    open_blob = getattr(connection, "blobopen", None)
+    if open_blob is not None:
+        with open_blob("events", "payload_json", event_id, readonly=True) as blob:
+            while chunk := blob.read(block):
+                digest.update(chunk)
+    else:
+        # Python 3.10 has no sqlite3.Blob. Offset in bytes, not codepoints.
+        offset = 1
+        while True:
+            chunk = connection.execute(
+                "SELECT substr(CAST(payload_json AS BLOB),?,?) FROM events WHERE event_id=?",
+                (offset, block, event_id),
+            ).fetchone()[0] or b""
+            digest.update(chunk)
+            if len(chunk) < block:
+                break
+            offset += block
+    try:
+        return legacy.sha256_json({**dict(row), "payload_sha256": digest.hexdigest()})
+    except (TypeError, ValueError) as exc:
+        raise _ReadFailure("cursor_metadata_invalid") from exc
 
 
 def _event_page(connection: sqlite3.Connection, cursor: EventCursor) -> _CursorPage:

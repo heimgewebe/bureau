@@ -3677,10 +3677,89 @@ def test_uncertain_dispatch_is_recovered_by_reconcile(registry_factory, tmp_path
         )
     run = store.list_runs()[0]
     assert run["external_state"] == "dispatch-uncertain"
+    _, _, successor = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    with pytest.raises(StateError, match="reconcile only"):
+        successor.checkout_next("worker", ("repository",), dispatch=True)
+    assert len(adapter.dispatched) == 1
     adapter.recover_id = "external-later"
     result = dispatcher.reconcile()
     assert result["recovered"] == [run["run_id"]]
     assert store.run(run["run_id"])["external_id"] == "external-later"
+
+
+def test_dispatch_intent_is_single_use_across_store_reopen(registry_factory, tmp_path, monkeypatch):
+    from bureau.v2 import grabowski_handoff
+
+    root = registry_factory(1)
+    adapter = FakeAdapter("succeeded")
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    run_id = dispatcher.claim_next("worker", ("repository",))["run"]["run_id"]
+    handoff = grabowski_handoff(registry, store, run_id)
+    _, other, successor = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    fields = ("request_id", "task_sha256", "plan_sha256", "envelope_sha256", "run_id", "task_id")
+    for field in fields:
+        with pytest.raises(StateError, match="handoff changed"):
+            store.prepare_dispatch(run_id, adapter.system, handoff={**handoff, field: "foreign"})
+    store.prepare_dispatch(run_id, adapter.system, handoff=handoff)
+    # Loss before send and loss after send look identical until the executor is observed.
+    assert successor.reconcile()["unobserved"]
+    with pytest.raises(StateError, match="reconcile only"):
+        other.prepare_dispatch(run_id, adapter.system, handoff=handoff)
+    external_id = adapter.dispatch(handoff)
+    assert successor.reconcile()["recovered"] == [run_id]
+    with pytest.raises(StateError, match="reconcile only"):
+        store.prepare_dispatch(run_id, adapter.system, handoff=handoff)
+    # Late success or timeout must never roll a recovered run back to running or uncertain.
+    assert store.bind(run_id, adapter.system, external_id)["state"] == "verifying"
+    assert store.mark_dispatch_uncertain(run_id, "late")["external_state"] == "succeeded"
+    assert len(adapter.dispatched) == 1
+
+
+@pytest.mark.parametrize("phase", ["dispatching", "dispatch-uncertain", "interrupted", "missing"])
+def test_pending_dispatch_keeps_original_attempt(registry_factory, tmp_path, monkeypatch, phase):
+    root = registry_factory(1)
+    adapter = FakeAdapter(phase)
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    rid = run["run_id"]
+    store.prepare_dispatch(rid, adapter.system)
+    if phase == "dispatch-uncertain":
+        store.mark_dispatch_uncertain(rid, "response lost")
+    with pytest.raises(StateError, match="original request"):
+        store.bind(rid, adapter.system, "unrelated")
+    if phase in {"interrupted", "missing"}:
+        store.bind(rid, adapter.system, "original", request_id=run["dispatch_request_id"])
+    assert dispatcher.reconcile()["unobserved"]
+    for state in ("cancelled", "failed", "orphaned"):
+        with pytest.raises(StateError, match="reconcile only"):
+            fail_run(store, rid, "unobserved", state)
+    with pytest.raises(NoEligibleTask):
+        dispatcher.claim_next("contender", ("repository",))
+    assert store.run(rid)["reservations"]
+    assert len(store.list_runs()) == 1
+
+
+def test_dispatch_first_sender_race(registry_factory, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root = registry_factory(1)
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch)
+    _, successor, _ = setup(root, tmp_path, monkeypatch)
+    rid = dispatcher.claim_next("worker", ("repository",))["run"]["run_id"]
+    barrier = Barrier(2, timeout=10)
+
+    def prepare(client):
+        barrier.wait()
+        try:
+            client.prepare_dispatch(rid, "grabowski-task")
+        except StateError as exc:
+            assert "reconcile only" in str(exc)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sum(workers.map(prepare, [store, successor])) == 1
 
 
 def test_checkout_existing_binding_does_not_redispatch(registry_factory, tmp_path, monkeypatch):
@@ -3731,7 +3810,9 @@ def test_reconcile_observes_bound_run_without_waiting_for_stale_timeout(
     )
     run = dispatcher.claim_next("worker", ("repository",))["run"]
     store.prepare_dispatch(run["run_id"], adapter.system)
-    store.bind(run["run_id"], adapter.system, "external-1")
+    store.bind(
+        run["run_id"], adapter.system, "external-1", request_id=run["dispatch_request_id"]
+    )
     result = dispatcher.reconcile(stale_after=999999)
     assert result["verifying"] == [run["run_id"]]
 

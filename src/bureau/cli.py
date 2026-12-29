@@ -317,6 +317,33 @@ def parser() -> argparse.ArgumentParser:
         "--live-pr", action="store_true",
         help="Explicitly observe live GitHub PR scope (default: local advisory projection)",
     )
+    coordination_snapshot = sub.add_parser(
+        "coordination-snapshot",
+        help="Observe one exact TaskSpec and local coordination state",
+        description="Read committed Bureau state for one exact task ID. A local observation "
+        "provides no live claim, lease, GitHub or acceptance decision.",
+    )
+    coordination_snapshot.add_argument("task_id")
+    coordination_events = sub.add_parser(
+        "coordination-events",
+        help="Read a bounded page of committed event metadata",
+        description="Page committed event metadata. While has_more is true, use "
+        "next_after_event_id and keep through_event_id fixed, even on a filtered page. "
+        "A gap or rewind requires reconciliation before choosing a new cursor.",
+    )
+    coordination_events.add_argument(
+        "--after", type=int, default=0, help="Exclusive event ID cursor (default: 0)"
+    )
+    coordination_events.add_argument(
+        "--through", type=int, help="Inclusive high water returned by the first page"
+    )
+    coordination_events.add_argument(
+        "--limit", type=int, default=50, help="Raw event IDs to scan (1-100, default: 50)"
+    )
+    coordination_events.add_argument(
+        "--anchor-sha256",
+        help="Exact previous next_anchor_sha256; required for a verified nonzero cursor",
+    )
     explain = sub.add_parser("explain-next")
     explain.add_argument("--capability", action="append", default=[])
     explain.add_argument("--resource")
@@ -946,6 +973,8 @@ _READ_ONLY_COMMANDS = frozenset(
         "authority-inventory",
         "check",
         "conflicts",
+        "coordination-events",
+        "coordination-snapshot",
         "cycle-deployment",
         "explain-next",
         "frontier",
@@ -1224,6 +1253,31 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_arguments(argv)
     args.json = bool(args.json or args.json_envelope)
     try:
+        if args.command in {"coordination-snapshot", "coordination-events"}:
+            from .coordination_read import EventCursor, coordination_events, coordination_snapshot
+
+            # These commands only read the StateStore. The generic runtime identity
+            # probes the Registry and opens a separate state connection.
+            _CLI_RUNTIME_IDENTITY = None
+            _CLI_JSON_ENVELOPE = args.json_envelope or os.environ.get("BUREAU_JSON_ENVELOPE") == "1"
+            try:
+                path, state_root = _state_path(args), _state_root_path(args)
+                if args.command == "coordination-snapshot":
+                    result = coordination_snapshot(path, state_root, args.task_id)
+                else:
+                    cursor = EventCursor(args.after, args.through, args.limit, args.anchor_sha256)
+                    result = coordination_events(path, state_root, cursor)
+            except ValueError as exc:
+                raise StateError(str(exc)) from exc
+            if _CLI_JSON_ENVELOPE:
+                source = result["source"]
+                _CLI_RUNTIME_IDENTITY = {
+                    "module": {"package_version": source["package_version"]},
+                    "state": {"schema_version": source["state_schema_version"]},
+                    "command_effect_scope": _command_effect_scope(args),
+                }
+            emit(result, args.json)
+            return 0 if result["status"] == "ok" else 2
         root, registry_selection = resolve_registry_root(args.root)
 
         state_path = Path(args.state_db).expanduser() if args.state_db else None

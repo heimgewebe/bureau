@@ -249,8 +249,9 @@ class GrabowskiTaskAdapter:
 
     @staticmethod
     def _record(value: dict[str, Any]) -> dict[str, Any]:
-        nested = value.get("task")
-        return nested if isinstance(nested, dict) else value
+        if not isinstance(value, dict) or ("task" in value and not isinstance(value["task"], dict)):
+            raise RuntimeError("invalid Grabowski task record")
+        return value.get("task", value)
 
     def dispatch(self, request: dict[str, Any]) -> str:
         start = self.tasks.grabowski_task_start

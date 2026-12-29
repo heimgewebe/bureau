@@ -55,6 +55,18 @@ from .state_root_artifacts import (
     reviewed_plan_directory_valid,
 )
 
+# The native task bridge reports transport and response failures as RuntimeError.
+_DISPATCH_ERRORS = (
+    RuntimeError, OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError,
+)
+
+
+def _dispatch_id(value: object) -> str:
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise RuntimeError("missing or invalid external dispatch id")
+    return value
+
+
 # Version 7 is needed only once the new PR verification lifecycle is used.
 # An installation without such runs remains compatible with version 6.
 BASE_SCHEMA_VERSION = 6
@@ -6629,7 +6641,9 @@ class StateStore:
                 for row in connection.execute("SELECT * FROM runs ORDER BY created_at DESC")
             ]
 
-    def bind(self, run_id: str, system: str, external_id: str) -> dict[str, Any]:
+    def bind(
+        self, run_id: str, system: str, external_id: str, *, request_id: str | None = None
+    ) -> dict[str, Any]:
         if system == PR_VERIFICATION_SYSTEM:
             raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
@@ -6639,8 +6653,15 @@ class StateStore:
                 raise legacy.StateError(f"run {run_id} is not active")
             if row["external_system"] and row["external_system"] != system:
                 raise legacy.StateError("run already targets another external system")
-            if row["external_id"] and row["external_id"] != external_id:
-                raise legacy.StateError("run already has another external binding")
+            if row["external_id"]:
+                if row["external_id"] != external_id:
+                    raise legacy.StateError("run already has another external binding")
+                # A concurrent recovery may already have reached verification.
+                return self.public_run(row)
+            if row["external_state"] in {"dispatching", "dispatch-uncertain"} and (
+                not request_id or row["dispatch_request_id"] != request_id
+            ):
+                raise legacy.StateError("dispatch requires original request; reconcile only")
             connection.execute(
                 """
                 UPDATE runs SET external_system=?,external_id=?,external_state='running',
@@ -6658,7 +6679,10 @@ class StateStore:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         return self.public_run(row)
 
-    def prepare_dispatch(self, run_id: str, system: str) -> dict[str, Any]:
+    def prepare_dispatch(
+        self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Only the transaction installing the first intent may call the executor."""
         if system == PR_VERIFICATION_SYSTEM:
             raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
@@ -6666,10 +6690,19 @@ class StateStore:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None or row["state"] not in legacy.ACTIVE_STATES:
                 raise legacy.StateError(f"run {run_id} is not active")
-            if row["external_id"]:
-                return self.public_run(row)
-            if row["external_system"] and row["external_system"] != system:
-                raise legacy.StateError("run already targets another external system")
+            # BEGIN IMMEDIATE serializes this check with bind, recovery and other senders.
+            # A missing executor ID is not proof of non-delivery, even after restart.
+            fields = ("external_id", "external_system", "external_state")
+            if any(row[k] is not None for k in fields):
+                raise legacy.StateError("dispatch already prepared or bound; reconcile only")
+            if handoff is not None and (
+                not row["dispatch_request_id"]
+                or handoff.get("request_id") != row["dispatch_request_id"]
+                or any(handoff.get(k) != row[k] for k in (
+                    "run_id", "task_id", "task_sha256", "plan_sha256", "envelope_sha256"
+                ))
+            ):
+                raise legacy.StateError("dispatch handoff changed; reconcile only")
             connection.execute(
                 """
                 UPDATE runs SET external_system=?,external_state='dispatching',
@@ -6691,6 +6724,10 @@ class StateStore:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None or row["state"] not in legacy.ACTIVE_STATES:
                 raise legacy.StateError(f"run {run_id} is not active")
+            if row["external_id"]:
+                return self.public_run(row)
+            if row["external_state"] != "dispatching":
+                raise legacy.StateError("no pending dispatch; reconcile only")
             connection.execute(
                 """
                 UPDATE runs SET external_state='dispatch-uncertain',error=?,
@@ -8388,6 +8425,7 @@ class Dispatcher(legacy.Dispatcher):
                 self.store,
                 run["run_id"],
                 f"coordinated claim envelope materialization failed: {exc}",
+                require_unbound=True,
             )
             raise
         return {
@@ -8419,13 +8457,16 @@ class Dispatcher(legacy.Dispatcher):
                     self.store,
                     run_id,
                     f"coordinated workspace creation failed: {exc}",
+                    require_unbound=True,
                 )
             raise
         if isinstance(expected, dict) and (
             run.get("workspace_path") != expected.get("workspace_path")
             or run.get("workspace_branch") != expected.get("workspace_branch")
         ):
-            fail_run(self.store, run_id, "coordinated workspace identity mismatch")
+            fail_run(
+                self.store, run_id, "coordinated workspace identity mismatch", require_unbound=True
+            )
             raise legacy.StateError("coordinated workspace identity mismatch")
         return {
             **claimed,
@@ -8655,7 +8696,10 @@ class Dispatcher(legacy.Dispatcher):
             try:
                 brief_gate = validate_agent_brief(task, worker_id, kind)
             except legacy.StateError as exc:
-                fail_run(self.store, run["run_id"], f"agent brief preflight failed: {exc}")
+                fail_run(
+                    self.store, run["run_id"], f"agent brief preflight failed: {exc}",
+                    require_unbound=True,
+                )
                 raise
         repository_approval: dict[str, Any] | None = None
         if any(claim.isolation == "worktree" for claim in task.claims):
@@ -8713,18 +8757,29 @@ class Dispatcher(legacy.Dispatcher):
                         "approval": dispatch_approval,
                     }
                 else:
-                    self.store.prepare_dispatch(run["run_id"], adapter.system)
+                    self.store.prepare_dispatch(run["run_id"], adapter.system, handoff=handoff)
                     try:
-                        external_id = adapter.dispatch(handoff)
-                    except Exception as exc:
-                        recovered = adapter.recover(handoff["request_id"])
-                        if recovered is None:
-                            self.store.mark_dispatch_uncertain(run["run_id"], str(exc))
-                            raise legacy.StateError(
-                                "external dispatch is uncertain; reconcile before retrying"
-                            ) from exc
-                        external_id = recovered
-                    result["run"] = self.store.bind(run["run_id"], adapter.system, external_id)
+                        external_id = _dispatch_id(adapter.dispatch(handoff))
+                    except _DISPATCH_ERRORS as exc:
+                        try:
+                            external_id = _dispatch_id(adapter.recover(handoff["request_id"]))
+                        except _DISPATCH_ERRORS as recovery:
+                            # The executor may already have accepted the original request.
+                            # Record only error types, never payloads or subprocess arguments.
+                            reason = (
+                                f"dispatch: {type(exc).__name__}, "
+                                f"recovery: {type(recovery).__name__}"
+                            )
+                            current = self.store.mark_dispatch_uncertain(run["run_id"], reason)
+                            external_id = current["external_id"]
+                            if not external_id:
+                                raise legacy.StateError(
+                                    f"external dispatch is uncertain ({reason}); reconcile only"
+                                ) from recovery
+                    result["run"] = self.store.bind(
+                        run["run_id"], adapter.system, external_id,
+                        request_id=handoff["request_id"],
+                    )
                     result["dispatch"] = {
                         "status": "started",
                         "system": adapter.system,
@@ -9372,12 +9427,14 @@ class Dispatcher(legacy.Dispatcher):
                 if not external_id:
                     try:
                         external_id = adapter.recover(row["dispatch_request_id"])
-                    except Exception as exc:
+                        if external_id is not None:
+                            _dispatch_id(external_id)
+                    except _DISPATCH_ERRORS as exc:
                         unobserved.append(
                             {
                                 "run_id": row["run_id"],
                                 "system": row["external_system"],
-                                "reason": f"dispatch recovery failed: {exc}",
+                                "reason": f"dispatch recovery failed: {type(exc).__name__}",
                             }
                         )
                         continue
@@ -9463,6 +9520,15 @@ class Dispatcher(legacy.Dispatcher):
                         row["run_id"],
                     )
                     verifying.append(row["run_id"])
+                elif (
+                    row["external_system"] in {"grabowski-task", "grabowski-job"}
+                    and observation.state in {"interrupted", "missing"}
+                ):
+                    unobserved.append({
+                        "run_id": row["run_id"],
+                        "system": row["external_system"],
+                        "reason": f"recover original execution: {observation.state}",
+                    })
                 elif observation.state in {"failed", "cancelled", "interrupted", "missing"}:
                     final = "cancelled" if observation.state == "cancelled" else "failed"
                     connection.execute(
@@ -12879,13 +12945,21 @@ def _confirm_pr_handoff_owner_release(
             "release_receipt_sha256": digest}
 
 
-def fail_run(store: StateStore, run_id: str, error: str, state: str = "failed") -> dict[str, Any]:
+def fail_run(
+    store: StateStore, run_id: str, error: str, state: str = "failed", *,
+    require_unbound: bool = False,
+) -> dict[str, Any]:
     if state not in {"failed", "cancelled", "orphaned"}:
         raise legacy.StateError(f"invalid terminal state {state}")
     with store.immediate() as connection:
-        row = connection.execute("SELECT state FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if row is None or row["state"] not in legacy.ACTIVE_STATES:
             raise legacy.StateError(f"run {run_id} is not active")
+        # A concurrent sender may already have reached verification since preflight.
+        if require_unbound and row["external_system"] is not None:
+            raise legacy.StateError("external dispatch superseded preflight; reconcile only")
+        if grabowski_execution_pending(store.public_run(row)):
+            raise legacy.StateError("Grabowski execution pending; reconcile only")
         connection.execute(
             "UPDATE runs SET state=?,error=?,updated_at=? WHERE run_id=?",
             (state, error, legacy.utc_now(), run_id),

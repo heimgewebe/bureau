@@ -464,19 +464,29 @@ def test_external_binding_drift_requires_rebind(registry_factory, tmp_path: Path
     root, store, claimed = _claim(registry_factory, tmp_path)
     bound = store.bind(claimed["run_id"], "grabowski-task", "external-001")
     arguments = _activity_arguments(bound)
-    store.mark_dispatch_uncertain(bound["run_id"], "observer unavailable")
-    before = _effects(store, bound)
-    adapter_registry, _adapter = _adapter_registry()
+    # A late dispatch error cannot invalidate an already confirmed binding.
+    current = store.mark_dispatch_uncertain(bound["run_id"], "observer unavailable")
+    assert current["external_state"] == bound["external_state"] == "running"
+    assert current["external_id"] == bound["external_id"]
+    assert current["external_observed_at"] == bound["external_observed_at"]
 
-    with pytest.raises(StateError, match=r"external_(state|observed_at)"):
+    # A fresh executor observation does change the binding, even in the same second.
+    adapters, adapter = _adapter_registry("succeeded")
+    result = Dispatcher(Registry.load(root), store, adapters).reconcile(stale_after=999999)
+    assert bound["run_id"] in result["verifying"]
+    assert store.run(bound["run_id"])["external_state"] == "succeeded"
+    before = _effects(store, bound)
+
+    with pytest.raises(StateError, match="external_state"):
         bound_activity_heartbeat(
             store,
             root,
             bound["run_id"],
             **arguments,
-            adapter_registry=adapter_registry,
+            adapter_registry=adapters,
         )
 
+    assert adapter.observed == [bound["external_id"]]
     assert _effects(store, bound) == before
 
 

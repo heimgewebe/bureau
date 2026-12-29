@@ -3687,6 +3687,106 @@ def test_uncertain_dispatch_is_recovered_by_reconcile(registry_factory, tmp_path
     assert store.run(run["run_id"])["external_id"] == "external-later"
 
 
+def _dispatch_registry(registry_factory):
+    root = registry_factory(1)
+    path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(path.read_text())
+    task["execution"].update(
+        mode="grabowski-task", argv=["/usr/bin/true"], grabowski_resources=["repo:/tmp/test-repo"]
+    )
+    task["claims"][0]["isolation"] = "none"
+    path.write_text(json.dumps(task))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("start", "readback"),
+    [
+        (RuntimeError("lost"), RuntimeError("offline")),
+        (TimeoutError(), subprocess.TimeoutExpired(["private-argument"], 1)),
+        (None, ""),
+        ({"bad": True}, 42),
+        (" ", " invalid "),
+    ],
+)
+def test_double_loss_holds_original_request(
+    registry_factory, tmp_path, monkeypatch, start, readback
+):
+    registry = _dispatch_registry(registry_factory)
+    requests = []
+
+    def reply(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    class Adapter(FakeAdapter):
+        def dispatch(self, request):
+            self.dispatched.append(request)
+            return reply(start)
+
+        def recover(self, request_id):
+            requests.append(request_id)
+            return reply(readback)
+
+    adapter = Adapter()
+    adapters = AdapterRegistry([adapter])
+    _, store, dispatcher = setup(registry, tmp_path, monkeypatch, adapters)
+    with pytest.raises(StateError, match=r"dispatch is uncertain.*reconcile only"):
+        dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+    run, = store.list_runs()
+    rid = run["run_id"]
+    assert store.run(rid)["reservations"]
+    assert run["external_state"] == "dispatch-uncertain"
+    assert not run["external_id"]
+    assert "private-argument" not in str(run)
+    _, _, successor = setup(registry, tmp_path, monkeypatch, adapters)
+    assert successor.reconcile()["unobserved"]
+    with pytest.raises(StateError, match="reconcile only"):
+        successor.checkout_next("worker", ("repository",), dispatch=True)
+    assert store.run(rid)["reservations"]
+    readback = "external-later"
+    assert successor.reconcile()["recovered"] == [rid]
+    assert not successor.reconcile()["recovered"]
+    assert store.run(rid)["external_id"] == readback
+    assert len(adapter.dispatched) == len(store.list_runs()) == 1
+    assert set(requests) == {run["dispatch_request_id"]} == {adapter.dispatched[0]["request_id"]}
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_readback_race_or_programming_error(registry_factory, tmp_path, monkeypatch, concurrent):
+    root = _dispatch_registry(registry_factory)
+    adapter = RecoveringAdapter()
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+
+    def recover(request_id):
+        if not concurrent:
+            raise TypeError("adapter bug")
+        store.bind(
+            adapter.dispatched[0]["run_id"], adapter.system, "confirmed", request_id=request_id
+        )
+        raise TimeoutError()
+
+    monkeypatch.setattr(adapter, "recover", recover)
+    if concurrent:
+        result = dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+        assert result["run"]["external_id"] == "confirmed"
+        assert result["run"]["external_state"] == "running"
+    else:
+        with pytest.raises(TypeError, match="adapter bug"):
+            dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+        assert store.list_runs()[0]["external_state"] == "dispatching"
+    assert len(adapter.dispatched) == 1
+
+
+@pytest.mark.parametrize("record", [None, [], {"task": False}])
+def test_grabowski_rejects_malformed_transport_record(record):
+    from bureau.grabowski_adapter import GrabowskiTaskAdapter
+
+    with pytest.raises(RuntimeError, match="invalid Grabowski task record"):
+        GrabowskiTaskAdapter._record(record)
+
+
 def test_dispatch_intent_is_single_use_across_store_reopen(registry_factory, tmp_path, monkeypatch):
     from bureau.v2 import grabowski_handoff
 

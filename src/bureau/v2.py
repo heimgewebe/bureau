@@ -55,6 +55,18 @@ from .state_root_artifacts import (
     reviewed_plan_directory_valid,
 )
 
+# The native task bridge reports transport and response failures as RuntimeError.
+_DISPATCH_ERRORS = (
+    RuntimeError, OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError,
+)
+
+
+def _dispatch_id(value: object) -> str:
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise RuntimeError("missing or invalid external dispatch id")
+    return value
+
+
 # Version 7 is needed only once the new PR verification lifecycle is used.
 # An installation without such runs remains compatible with version 6.
 BASE_SCHEMA_VERSION = 6
@@ -8747,17 +8759,23 @@ class Dispatcher(legacy.Dispatcher):
                 else:
                     self.store.prepare_dispatch(run["run_id"], adapter.system, handoff=handoff)
                     try:
-                        external_id = adapter.dispatch(handoff)
-                    except Exception as exc:
-                        recovered = adapter.recover(handoff["request_id"])
-                        if recovered is None:
-                            current = self.store.mark_dispatch_uncertain(run["run_id"], str(exc))
-                            recovered = current["external_id"]
-                            if not recovered:
+                        external_id = _dispatch_id(adapter.dispatch(handoff))
+                    except _DISPATCH_ERRORS as exc:
+                        try:
+                            external_id = _dispatch_id(adapter.recover(handoff["request_id"]))
+                        except _DISPATCH_ERRORS as recovery:
+                            # The executor may already have accepted the original request.
+                            # Record only error types, never payloads or subprocess arguments.
+                            reason = (
+                                f"dispatch: {type(exc).__name__}, "
+                                f"recovery: {type(recovery).__name__}"
+                            )
+                            current = self.store.mark_dispatch_uncertain(run["run_id"], reason)
+                            external_id = current["external_id"]
+                            if not external_id:
                                 raise legacy.StateError(
-                                    "external dispatch is uncertain; reconcile only"
-                                ) from exc
-                        external_id = recovered
+                                    f"external dispatch is uncertain ({reason}); reconcile only"
+                                ) from recovery
                     result["run"] = self.store.bind(
                         run["run_id"], adapter.system, external_id,
                         request_id=handoff["request_id"],
@@ -9409,12 +9427,14 @@ class Dispatcher(legacy.Dispatcher):
                 if not external_id:
                     try:
                         external_id = adapter.recover(row["dispatch_request_id"])
-                    except Exception as exc:
+                        if external_id is not None:
+                            _dispatch_id(external_id)
+                    except _DISPATCH_ERRORS as exc:
                         unobserved.append(
                             {
                                 "run_id": row["run_id"],
                                 "system": row["external_system"],
-                                "reason": f"dispatch recovery failed: {exc}",
+                                "reason": f"dispatch recovery failed: {type(exc).__name__}",
                             }
                         )
                         continue

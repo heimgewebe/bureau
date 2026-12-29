@@ -453,17 +453,12 @@ def _event_anchor(connection: sqlite3.Connection, event_id: int) -> str | None:
             while chunk := blob.read(block):
                 digest.update(chunk)
     else:
-        # Python 3.10 has no sqlite3.Blob. Offset in bytes, not codepoints.
-        offset = 1
-        while True:
-            chunk = connection.execute(
-                "SELECT substr(CAST(payload_json AS BLOB),?,?) FROM events WHERE event_id=?",
-                (offset, block, event_id),
-            ).fetchone()[0] or b""
-            digest.update(chunk)
-            if len(chunk) < block:
-                break
-            offset += block
+        # Python 3.10 lacks blobopen. Read bytes once. Repeating substr()
+        # re-reads the full payload for every block on this SQLite build.
+        digest.update(connection.execute(
+            "SELECT CAST(payload_json AS BLOB) FROM events WHERE event_id=?",
+            (event_id,),
+        ).fetchone()[0])
     try:
         return legacy.sha256_json({**dict(row), "payload_sha256": digest.hexdigest()})
     except (TypeError, ValueError) as exc:

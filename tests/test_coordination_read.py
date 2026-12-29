@@ -139,6 +139,7 @@ def test_snapshot_reads_revision_run_status_and_acceptance_in_one_wal_snapshot(s
     }
     assert old["task_status"]["state"] == "ready"
     assert old["active_run"]["state"] == "running"
+    assert old["next_claim_attempt"] == 2
     assert old["recorded_acceptance"]["active_run_receipt_sha256"] is None
     assert before["operational_observation_sha256"] == legacy.sha256_json(old)
     after = _snapshot(store)
@@ -168,6 +169,27 @@ def test_snapshot_keeps_legacy_status_distinct_from_current_spec_and_ignores_hea
     assert legacy_status["observation"]["task_spec"] is None
     assert legacy_status["observation"]["task_status"]["state"] == "ready"
     assert legacy_status["status"] == "task_spec_missing"
+
+
+def test_snapshot_attempt_changes_even_without_task_spec_edit(store):
+    _seed_run(store)
+    before = _snapshot(store)
+    assert before["observation"]["next_claim_attempt"] == 2
+    with store.immediate() as connection:
+        connection.execute("UPDATE runs SET state='failed' WHERE run_id=?", (RUN,))
+        connection.execute(
+            "INSERT INTO runs (run_id,task_id,worker_id,attempt,state,task_sha256,plan_sha256,"
+            "envelope_json,envelope_sha256,external_id,error,created_at,updated_at,heartbeat_at) "
+            "SELECT ?,task_id,worker_id,2,'failed',task_sha256,plan_sha256,envelope_json,"
+            "envelope_sha256,NULL,error,created_at,updated_at,heartbeat_at "
+            "FROM runs WHERE run_id=?",
+            (OTHER_RUN, RUN),
+        )
+    after = _snapshot(store)
+    assert after["observation"]["task_spec"] == before["observation"]["task_spec"]
+    assert after["observation"]["active_run"] is None
+    assert after["observation"]["next_claim_attempt"] == 3
+    assert after["operational_observation_sha256"] != before["operational_observation_sha256"]
 
 
 def test_snapshot_fails_closed_when_current_pointer_is_corrupt(store):
@@ -262,7 +284,9 @@ def test_event_anchor_detects_same_id_restore_and_survives_filtered_page(store):
     assert page["next_anchor_sha256"] != anchor
     # A replacement history can reuse IDs with no high-water rewind.
     with store.immediate() as connection:
-        connection.execute("UPDATE events SET payload_json=? WHERE event_id=3", ('{"different":true}',))
+        connection.execute(
+            "UPDATE events SET payload_json=? WHERE event_id=3", ('{"different":true}',)
+        )
     changed = coordination_events(
         store.path, store.state_root, EventCursor(3, None, 2, page["next_anchor_sha256"])
     )

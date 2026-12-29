@@ -91,6 +91,7 @@ class TaskObservation(TypedDict):
     task_spec: TaskRevision | None
     task_status: TaskStatus | None
     active_run: ActiveRun | None
+    next_claim_attempt: int
     recorded_acceptance: RecordedAcceptance
 
 
@@ -267,6 +268,9 @@ def _task_observation(connection: sqlite3.Connection, task_id: str) -> TaskObser
         "FROM runs WHERE task_id=? AND state IN ('assigned','running','verifying') LIMIT 2",
         (task_id,),
     ).fetchall()
+    next_attempt = connection.execute(
+        "SELECT COUNT(*) + 1 FROM runs WHERE task_id=?", (task_id,)
+    ).fetchone()[0]
     acceptance: RecordedAcceptance = {
         "status_receipt_sha256": _matched(status["receipt_sha256"], _DIGEST) if status else None,
         "active_run_receipt_sha256": None,
@@ -324,6 +328,7 @@ def _task_observation(connection: sqlite3.Connection, task_id: str) -> TaskObser
         if status
         else None,
         "active_run": active_run,
+        "next_claim_attempt": next_attempt,
         "recorded_acceptance": acceptance,
     }
 
@@ -425,7 +430,8 @@ def _event_anchor(connection: sqlite3.Connection, event_id: int) -> str | None:
     if event_id == 0:
         return None
     row = connection.execute(
-        "SELECT event_id,event_type,run_id,event_schema_version,activity_id,payload_json,created_at "
+        "SELECT event_id,event_type,run_id,event_schema_version,activity_id,"
+        "payload_json,created_at "
         "FROM events WHERE event_id=?",
         (event_id,),
     ).fetchone()
@@ -517,7 +523,9 @@ def _event_page(connection: sqlite3.Connection, cursor: EventCursor) -> _CursorP
         "filtered_count": len(rows) - len(events),
         "has_more": end < through,
         "next_after_event_id": end,
-        "next_anchor_sha256": after_anchor if end == cursor.after else _event_anchor(connection, end),
+        "next_anchor_sha256": (
+            after_anchor if end == cursor.after else _event_anchor(connection, end)
+        ),
         "anchor_verified": cursor.anchor_sha256 is not None,
     }
 

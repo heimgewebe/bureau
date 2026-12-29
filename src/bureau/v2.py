@@ -8413,6 +8413,7 @@ class Dispatcher(legacy.Dispatcher):
                 self.store,
                 run["run_id"],
                 f"coordinated claim envelope materialization failed: {exc}",
+                require_unbound=True,
             )
             raise
         return {
@@ -8444,13 +8445,16 @@ class Dispatcher(legacy.Dispatcher):
                     self.store,
                     run_id,
                     f"coordinated workspace creation failed: {exc}",
+                    require_unbound=True,
                 )
             raise
         if isinstance(expected, dict) and (
             run.get("workspace_path") != expected.get("workspace_path")
             or run.get("workspace_branch") != expected.get("workspace_branch")
         ):
-            fail_run(self.store, run_id, "coordinated workspace identity mismatch")
+            fail_run(
+                self.store, run_id, "coordinated workspace identity mismatch", require_unbound=True
+            )
             raise legacy.StateError("coordinated workspace identity mismatch")
         return {
             **claimed,
@@ -8680,8 +8684,10 @@ class Dispatcher(legacy.Dispatcher):
             try:
                 brief_gate = validate_agent_brief(task, worker_id, kind)
             except legacy.StateError as exc:
-                if not run.get("external_system"):
-                    fail_run(self.store, run["run_id"], f"agent brief preflight failed: {exc}")
+                fail_run(
+                    self.store, run["run_id"], f"agent brief preflight failed: {exc}",
+                    require_unbound=True,
+                )
                 raise
         repository_approval: dict[str, Any] | None = None
         if any(claim.isolation == "worktree" for claim in task.claims):
@@ -12919,13 +12925,19 @@ def _confirm_pr_handoff_owner_release(
             "release_receipt_sha256": digest}
 
 
-def fail_run(store: StateStore, run_id: str, error: str, state: str = "failed") -> dict[str, Any]:
+def fail_run(
+    store: StateStore, run_id: str, error: str, state: str = "failed", *,
+    require_unbound: bool = False,
+) -> dict[str, Any]:
     if state not in {"failed", "cancelled", "orphaned"}:
         raise legacy.StateError(f"invalid terminal state {state}")
     with store.immediate() as connection:
         row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if row is None or row["state"] not in legacy.ACTIVE_STATES:
             raise legacy.StateError(f"run {run_id} is not active")
+        # A concurrent sender may already have reached verification since preflight.
+        if require_unbound and row["external_system"] is not None:
+            raise legacy.StateError("external dispatch superseded preflight; reconcile only")
         if grabowski_execution_pending(store.public_run(row)):
             raise legacy.StateError("Grabowski execution pending; reconcile only")
         connection.execute(

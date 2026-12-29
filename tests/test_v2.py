@@ -3739,6 +3739,31 @@ def test_pending_dispatch_keeps_original_attempt(registry_factory, tmp_path, mon
     assert len(store.list_runs()) == 1
 
 
+def test_late_brief_failure_cannot_discard_recovered_run(registry_factory, tmp_path, monkeypatch):
+    from bureau import v2
+
+    root = registry_factory(1)
+    adapter = FakeAdapter("succeeded")
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+
+    def late_failure(*args):
+        run, = store.list_runs()
+        rid = run["run_id"]
+        store.prepare_dispatch(rid, adapter.system)
+        store.bind(rid, adapter.system, "original", request_id=run["dispatch_request_id"])
+        assert dispatcher.reconcile()["verifying"] == [rid]
+        raise StateError("late brief error")
+
+    monkeypatch.setattr(v2, "_requires_agent_brief", lambda *args, **kwargs: True)
+    monkeypatch.setattr(v2, "validate_agent_brief", late_failure)
+    with pytest.raises(StateError, match="superseded preflight"):
+        dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+    run, = store.list_runs()
+    assert run["state"] == "verifying"
+    assert run["external_state"] == "succeeded"
+    assert store.run(run["run_id"])["reservations"]
+
+
 def test_dispatch_first_sender_race(registry_factory, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

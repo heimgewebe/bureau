@@ -11,7 +11,7 @@ import subprocess
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -9519,9 +9519,77 @@ class Dispatcher(legacy.Dispatcher):
         terminal: list[str] = []
         unobserved: list[dict[str, str]] = []
         inspected_run_ids: set[str] = set()
-        with self.store.immediate() as connection:
-            for row in self.store.active_runs(connection):
-                inspected_run_ids.add(row["run_id"])
+        # No external I/O under BEGIN IMMEDIATE. In particular a dispatch
+        # can already hold the native task lock when it needs Bureau.
+        def reservations(db: sqlite3.Connection, rid: str) -> list[sqlite3.Row]:
+            return db.execute(
+                "SELECT * FROM reservations WHERE run_id=? ORDER BY resource_id", (rid,)
+            ).fetchall()
+
+        def successor(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str | None]:
+            if row["external_system"] != PR_VERIFICATION_SYSTEM:
+                return None, None
+            try:
+                return _pr_head_successor(db, self.store.public_run(row)), None
+            except legacy.StateError as exc:
+                return None, str(exc)
+
+        with closing(self.store.connect()) as reader, reader:
+            reader.execute("BEGIN")
+            candidates = [
+                (row, reservations(reader, row["run_id"]), successor(reader, row))
+                for row in self.store.active_runs(reader)
+            ]
+
+        for row, held, previous in candidates:
+            rid = row["run_id"]
+            inspected_run_ids.add(rid)
+            system = row["external_system"]
+            external_id = row["external_id"]
+            issue = None
+            observation = None
+            if system == PR_VERIFICATION_SYSTEM:
+                publication = None
+                head, issue = previous
+                if issue is None:
+                    try:
+                        publication = _observe_bound_run_pr(
+                            self.store.public_run(row), successor_head=head,
+                        )
+                    except (legacy.StateError, OpenPullRequestObservationError) as exc:
+                        issue = str(exc)
+            elif system:
+                adapter = self.adapters.get(system)
+                if adapter is None:
+                    issue = self.adapters.unavailable_reason(system) or "adapter unavailable"
+                else:
+                    if not external_id:
+                        try:
+                            external_id = adapter.recover(row["dispatch_request_id"])
+                            if external_id is not None:
+                                _dispatch_id(external_id)
+                            else:
+                                issue = "dispatch binding missing"
+                        except _DISPATCH_ERRORS as exc:
+                            external_id = None
+                            issue = f"dispatch recovery failed: {type(exc).__name__}"
+                    if issue is None:
+                        try:
+                            observation = adapter.observe(external_id)
+                        except Exception as exc:
+                            issue = f"external observation failed: {exc}"
+
+            with self.store.immediate() as connection:
+                current = connection.execute(
+                    "SELECT * FROM runs WHERE run_id=?", (rid,)
+                ).fetchone()
+                if (current != row or reservations(connection, rid) != held
+                        or successor(connection, row) != previous):
+                    unobserved.append({
+                        "run_id": rid, "system": system or "",
+                        "reason": "assignment changed during reconciliation",
+                    })
+                    continue
                 path = self.store.envelope_path(row["run_id"])
                 if not path.exists():
                     legacy.atomic_write(
@@ -9546,17 +9614,11 @@ class Dispatcher(legacy.Dispatcher):
                 if row["external_system"] == PR_VERIFICATION_SYSTEM:
                     # PR observation is not external execution. Keep the same
                     # verification run even on a closed/unmerged PR or outage.
-                    try:
-                        bound_run = self.store.public_run(row)
-                        publication = _observe_bound_run_pr(
-                            bound_run,
-                            successor_head=_pr_head_successor(connection, bound_run),
-                        )
-                    except (legacy.StateError, OpenPullRequestObservationError) as exc:
+                    if issue is not None:
                         unobserved.append({
                             "run_id": row["run_id"],
                             "system": PR_VERIFICATION_SYSTEM,
-                            "reason": f"PR verification observation unavailable: {exc}",
+                            "reason": f"PR verification observation unavailable: {issue}",
                         })
                         if row["external_state"] != "unknown":
                             connection.execute(
@@ -9588,42 +9650,7 @@ class Dispatcher(legacy.Dispatcher):
                     )
                     continue
 
-                adapter = self.adapters.get(row["external_system"])
-                if adapter is None:
-                    reason = self.adapters.unavailable_reason(row["external_system"])
-                    unobserved.append(
-                        {
-                            "run_id": row["run_id"],
-                            "system": row["external_system"],
-                            "reason": reason or "adapter unavailable",
-                        }
-                    )
-                    continue
-
-                external_id = row["external_id"]
-                if not external_id:
-                    try:
-                        external_id = adapter.recover(row["dispatch_request_id"])
-                        if external_id is not None:
-                            _dispatch_id(external_id)
-                    except _DISPATCH_ERRORS as exc:
-                        unobserved.append(
-                            {
-                                "run_id": row["run_id"],
-                                "system": row["external_system"],
-                                "reason": f"dispatch recovery failed: {type(exc).__name__}",
-                            }
-                        )
-                        continue
-                    if external_id is None:
-                        unobserved.append(
-                            {
-                                "run_id": row["run_id"],
-                                "system": row["external_system"],
-                                "reason": "dispatch binding missing",
-                            }
-                        )
-                        continue
+                if not row["external_id"] and external_id:
                     observed_at = legacy.utc_now()
                     connection.execute(
                         """
@@ -9640,16 +9667,12 @@ class Dispatcher(legacy.Dispatcher):
                     )
                     recovered.append(row["run_id"])
 
-                try:
-                    observation = adapter.observe(external_id)
-                except Exception as exc:
-                    unobserved.append(
-                        {
-                            "run_id": row["run_id"],
-                            "system": row["external_system"],
-                            "reason": f"external observation failed: {exc}",
-                        }
-                    )
+                if issue is not None or observation is None:
+                    unobserved.append({
+                        "run_id": rid,
+                        "system": system,
+                        "reason": issue or "external observation unavailable",
+                    })
                     continue
 
                 observed_at = legacy.utc_now()
@@ -13124,7 +13147,7 @@ def _confirm_pr_handoff_owner_release(
 
 def fail_run(
     store: StateStore, run_id: str, error: str, state: str = "failed", *,
-    require_unbound: bool = False,
+    require_unbound: bool = False, expected_assignment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if state not in {"failed", "cancelled", "orphaned"}:
         raise legacy.StateError(f"invalid terminal state {state}")
@@ -13132,6 +13155,24 @@ def fail_run(
         row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if row is None or row["state"] not in legacy.ACTIVE_STATES:
             raise legacy.StateError(f"run {run_id} is not active")
+        if expected_assignment is not None:
+            # Only the operator can attest absence of external effects. Match
+            # its exact unstarted assignment again under our writer lock.
+            current = store._run_on(connection, run_id)
+            if (not isinstance(expected_assignment, dict)
+                    or legacy.canonical_json(current) != legacy.canonical_json(expected_assignment)
+                    or state != "cancelled" or row["state"] != "assigned"
+                    or row["dispatch_request_id"] != f"{run_id}:dispatch-1"
+                    or not current["reservations"] or row["error"] is not None
+                    or any(row[key] is not None for key in (
+                        "external_system", "external_id", "external_state",
+                        "external_observed_at",
+                    ))):
+                raise legacy.StateError("unstarted assignment changed")
+            frozen = json.loads(row["envelope_json"])
+            if (legacy.sha256_json(frozen) != row["envelope_sha256"]
+                    or frozen["task"]["execution"]["mode"] != "interactive-agent"):
+                raise legacy.StateError("expected an interactive assignment")
         # A concurrent sender may already have reached verification since preflight.
         if require_unbound and row["external_system"] is not None:
             raise legacy.StateError("external dispatch superseded preflight; reconcile only")

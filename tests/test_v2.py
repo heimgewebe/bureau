@@ -12125,3 +12125,127 @@ def test_pr_head_successor_event_must_extend_the_bound_identity():
             state_events.validate_event(
                 state_events.PR_HEAD_SUCCESSOR_EVENT_TYPE, {**payload, **change}, "RUN",
             )
+
+
+@pytest.mark.parametrize("change", ["heartbeat", "reservation", "external_id", "state"])
+def test_reconcile_observes_without_writer_and_discards_drift(
+    registry_factory, tmp_path, monkeypatch, change,
+):
+    adapter = FakeAdapter("failed")
+    store, dispatcher, run = stale_bound_run(
+        registry_factory(1), tmp_path, monkeypatch, adapter
+    )
+    rid = run["run_id"]
+    actual = adapter.observe
+    wrote = []
+
+    def competing_observation(external_id):
+        # A second writer must make immediate progress before observe returns.
+        with store.connect() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            other.execute("BEGIN IMMEDIATE")
+            if change == "reservation":
+                other.execute("UPDATE reservations SET amount=amount+1 WHERE run_id=?", (rid,))
+            else:
+                value = {"heartbeat": "2001-01-01T00:00:00Z",
+                         "state": "verifying", "external_id": "replacement"}[change]
+                key = "heartbeat_at" if change == "heartbeat" else change
+                other.execute(f"UPDATE runs SET {key}=? WHERE run_id=?", (value, rid))
+            wrote.append(rid)
+        return actual(external_id)
+
+    monkeypatch.setattr(adapter, "observe", competing_observation)
+    result = dispatcher.reconcile(1)
+    assert wrote == [rid]
+    assert result["terminal"] == result["refreshed"] == []
+    assert result["unobserved"][0]["reason"] == "assignment changed during reconciliation"
+    assert store.run(rid)["reservations"]
+    assert adapter.dispatched == []
+
+
+def test_reconcile_releases_bureau_before_waiting_for_task_lock(
+    registry_factory, tmp_path, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    adapter = FakeAdapter("succeeded")
+    store, dispatcher, run = stale_bound_run(
+        registry_factory(1), tmp_path, monkeypatch, adapter
+    )
+    rid = run["run_id"]
+    waiting, registration = Event(), Lock()
+    actual = adapter.observe
+
+    def observe(external_id):
+        waiting.set()
+        with registration:
+            return actual(external_id)
+
+    monkeypatch.setattr(adapter, "observe", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with registration:
+            result = pool.submit(dispatcher.reconcile, 1)
+            assert waiting.wait(5)
+            with store.connect() as other:
+                other.execute("PRAGMA busy_timeout=0")
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("UPDATE runs SET external_id='replacement' WHERE run_id=?", (rid,))
+        assert not result.result(timeout=5)["verifying"]
+    assert store.run(rid)["external_id"] == "replacement"
+    assert adapter.dispatched == []
+
+
+def test_reconcile_recovery_rechecks_before_binding(
+    registry_factory, tmp_path, monkeypatch,
+):
+    adapter = FakeAdapter()
+    store, dispatcher, run = stale_bound_run(
+        registry_factory(1), tmp_path, monkeypatch, adapter
+    )
+    rid = run["run_id"]
+    with store.immediate() as db:
+        db.execute("UPDATE runs SET external_id=NULL WHERE run_id=?", (rid,))
+
+    def recover(request_id):
+        with store.connect() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE runs SET external_id='winner' WHERE run_id=?", (rid,))
+        return "stale"
+
+    monkeypatch.setattr(adapter, "recover", recover)
+    result = dispatcher.reconcile(1)
+    assert result["recovered"] == result["refreshed"] == []
+    assert store.run(rid)["external_id"] == "winner"
+    assert adapter.dispatched == []
+
+def test_exact_voluntary_return_never_closes_a_changed_assignment(
+    registry_factory, tmp_path, monkeypatch,
+):
+    from bureau.v2 import fail_run
+
+    _, store, dispatcher = setup(registry_factory(1), tmp_path, monkeypatch)
+    rid = dispatcher.claim_next("worker", ("repository",))["run"]["run_id"]
+    before = store.run(rid)
+    for change in ({"attempt": True}, {"attempt": 2}, {"worker_id": "foreign"},
+                   {"reservations": []}, {"heartbeat_at": "old"}, {"envelope_sha256": "0"*64}):
+        with pytest.raises(StateError, match="unstarted assignment changed"):
+            fail_run(store, rid, "no effects", "cancelled", expected_assignment={**before, **change})
+    assert store.run(rid) == before
+    result = fail_run(store, rid, "no effects", "cancelled", expected_assignment=before)
+    assert result["state"] == "cancelled"
+    assert result["reservations"] == []
+
+
+def test_voluntary_return_after_binding_is_rejected(registry_factory, tmp_path, monkeypatch):
+    from bureau.v2 import fail_run
+
+    _, store, dispatcher = setup(registry_factory(1), tmp_path, monkeypatch)
+    rid = dispatcher.claim_next("worker", ("repository",))["run"]["run_id"]
+    old = store.run(rid)
+    store.bind(rid, "grabowski-task", "registered")
+    for snapshot in (old, store.run(rid)):
+        with pytest.raises(StateError, match="unstarted assignment changed"):
+            fail_run(store, rid, "no effects", "cancelled", expected_assignment=snapshot)
+    assert store.run(rid)["external_id"] == "registered"

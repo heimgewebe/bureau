@@ -273,9 +273,11 @@ reissue the command on the strength of a timeout.
 During initial preparation the callback runs after the update in the same
 write transaction. A separate WAL reader sees the last committed state. Keep
 the callback read-only and local. The in-process adapter also holds Grabowski's
-task lock here. Reconciliation may observe an executor while holding the
-Bureau writer lock. Contention can therefore cause a database timeout and
-rollback. Inspect durable state before proceeding.
+task lock here. Reconciliation reads the run and its reservations in one
+snapshot and closes it before adapter recovery and observation. It compares
+the entire run and reservations again under the Bureau write transaction.
+A changed binding discards the result until the next reconciliation. This
+path never initiates a dispatch and never relies on a lock timeout.
 
 ## Complete
 

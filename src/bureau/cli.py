@@ -87,6 +87,7 @@ from .v2 import (
     ORPHANED_STALE_WORKER_ERROR,
     coordinated_claim_intent_readback,
     coordinated_claim_status,
+    pr_head_successor,
     runtime_closeout,
 )
 
@@ -2484,6 +2485,11 @@ def main(argv: list[str] | None = None) -> int:
                 value = _runs_with_heartbeat_projections(store, [run])[0]
                 if args.progress:
                     value["acceptance_progress"] = manual_acceptance_progress(store, args.run_id)
+                    # Preserve the frozen external_id. Only the validated journal
+                    # may supply a later head, never a live branch tip.
+                    successor = pr_head_successor(store, run)
+                    if successor is not None:
+                        value["pr_head_successor_sha"] = successor
         elif args.command == "bind":
             value = store.bind(args.run_id, args.system, args.external_id)
         elif args.command == "heartbeat":

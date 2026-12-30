@@ -11710,7 +11710,7 @@ def test_verification_successor_requires_released_pr_writer(
 
 
 def test_merged_pr_head_successor_unblocks_closeout_only_with_proven_ancestry(
-    registry_factory, tmp_path, monkeypatch
+    registry_factory, tmp_path, monkeypatch, capsys
 ):
     from bureau import github_observer
 
@@ -11760,7 +11760,21 @@ def test_merged_pr_head_successor_unblocks_closeout_only_with_proven_ancestry(
         comparison.update(original)
     assert bureau_v2.pr_head_successor(store, store.run(run_id)) is None
 
+    def progress():
+        capsys.readouterr()
+        args = [
+            "--root", str(registry.root), "--state-root", str(store.state_root),
+            "--json", "--json-envelope", "run", run_id, "--progress",
+        ]
+        assert bureau_cli.main(args) == 0
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["runtime_identity"]["command_effect_scope"] == "read_only"
+        assert answer["result"]["external_id"] == run["external_id"]
+        return answer["result"]
+
+    assert "pr_head_successor_sha" not in progress()
     receipt = bind()
+    assert progress()["pr_head_successor_sha"] == final
     assert receipt["binding"]["successor_head_sha"] == final
     assert receipt["binding"]["external_id"] == run["external_id"]
     assert bind()["idempotent"] is True

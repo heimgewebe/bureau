@@ -3787,6 +3787,73 @@ def test_grabowski_rejects_malformed_transport_record(record):
         GrabowskiTaskAdapter._record(record)
 
 
+def test_dispatch_precommit_rollback_and_resume(registry_factory, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from bureau.approval import explicit_operator_approval
+
+    root = registry_factory(1)
+    task_path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(task_path.read_text())
+    task["execution"].update(
+        mode="grabowski-task", argv=["/usr/bin/true"], grabowski_resources=["repo:/tmp/test-repo"],
+    )
+    task["claims"][0]["isolation"] = "none"
+    task_path.write_text(json.dumps(task))
+    adapter = FakeAdapter()
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    rid = run["run_id"]
+    args = dict(worker_id="worker", expected_envelope_sha256=run["envelope_sha256"],
+                approval=explicit_operator_approval(
+                    source="test", approved=True, reviewer="worker", reference=rid,
+                    task_id=run["task_id"], scope="agent_dispatch",
+                ))
+    before = store.run(rid)
+
+    def reject():
+        raise StateError("local pre-send guard")
+
+    with pytest.raises(StateError, match="local pre-send guard"):
+        dispatcher.dispatch_run(rid, **args, validate_prepared=reject)
+    assert store.run(rid) == before
+    # Fail the post-event read inside the actual preparation transaction.
+    read = store._run_on
+
+    def fail_prepared_read(connection, run_id):
+        row = read(connection, run_id)
+        if row["external_state"] == "dispatching":
+            raise StateError("prepared read failed")
+        return row
+
+    with patch.object(store, "_run_on", side_effect=fail_prepared_read):
+        with pytest.raises(StateError, match="prepared read failed"):
+            dispatcher.dispatch_run(rid, **args)
+    assert not adapter.dispatched
+    _, reopened, successor = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    assert reopened.run(rid) == before
+    with pytest.raises(StateError, match="assignment changed"):
+        successor.dispatch_run(rid, **{**args, "expected_envelope_sha256": "0" * 64})
+    assert not adapter.dispatched
+
+    def missing_receipt(external_id, handoff):
+        assert external_id == "external-1" and handoff["run_id"] == rid
+        raise StateError("receipt unavailable")
+
+    with pytest.raises(StateError, match="receipt unavailable"):
+        successor.dispatch_run(rid, **args, verify_receipt=missing_receipt)
+    assert reopened.run(rid)["external_state"] == "dispatching"
+    assert reopened.run(rid)["external_id"] is None
+    with patch.object(adapter, "recover", return_value=None):
+        with pytest.raises(StateError, match="dispatch binding missing; reconcile only"):
+            successor.dispatch_run(rid, **args)
+    assert len(adapter.dispatched) == 1
+    assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "recovered"
+    assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "existing"
+    assert reopened.run(rid)["external_id"] == "external-1"
+    assert len(adapter.dispatched) == 1
+
+
 def test_dispatch_intent_is_single_use_across_store_reopen(registry_factory, tmp_path, monkeypatch):
     from bureau.v2 import grabowski_handoff
 

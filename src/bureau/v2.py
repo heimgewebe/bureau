@@ -6621,18 +6621,21 @@ class StateStore:
 
     def run(self, run_id: str) -> dict[str, Any]:
         with self.connect() as connection:
-            row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if row is None:
-                raise legacy.StateError(f"unknown run {run_id}")
-            result = self.public_run(row)
-            result["reservations"] = [
-                dict(item)
-                for item in connection.execute(
-                    "SELECT resource_id,mode,amount,created_at FROM reservations WHERE run_id=?",
-                    (run_id,),
-                )
-            ]
-            return result
+            return self._run_on(connection, run_id)
+
+    def _run_on(self, connection: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            raise legacy.StateError(f"unknown run {run_id}")
+        result = self.public_run(row)
+        result["reservations"] = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT resource_id,mode,amount,created_at FROM reservations WHERE run_id=?",
+                (run_id,),
+            )
+        ]
+        return result
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -6680,7 +6683,8 @@ class StateStore:
         return self.public_run(row)
 
     def prepare_dispatch(
-        self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None
+        self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None,
+        validate_prepared: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Only the transaction installing the first intent may call the executor."""
         if system == PR_VERIFICATION_SYSTEM:
@@ -6716,7 +6720,13 @@ class StateStore:
                 {"system": system, "request_id": row["dispatch_request_id"]},
                 run_id,
             )
-        return self.run(run_id)
+            # The winning transaction alone can prove that no send took place.
+            # A local validation exception rolls back both event and intent.
+            if validate_prepared is not None:
+                validate_prepared()
+            # Even a failed readback must roll back before the send right
+            # becomes durable. No new database connection after commit.
+            return self._run_on(connection, run_id)
 
     def mark_dispatch_uncertain(self, run_id: str, error: str) -> dict[str, Any]:
         now = legacy.utc_now()
@@ -8724,69 +8734,96 @@ class Dispatcher(legacy.Dispatcher):
         if brief_gate is not None:
             result["agent_brief"] = {**brief_gate, "status": "valid"}
         if dispatch:
-            dispatch_approval = require_approval(
-                "agent_dispatch",
-                explicit_operator_approval(
-                    source="cli --dispatch",
-                    approved=True,
-                    reviewer=worker_id,
-                    reference=run["run_id"],
-                    task_id=run["task_id"],
-                    scope="agent_dispatch",
-                ),
-                expected_reference=run["run_id"],
-                task_id=run["task_id"],
+            dispatch_evidence = explicit_operator_approval(
+                source="cli --dispatch", approved=True, reviewer=worker_id,
+                reference=run["run_id"], task_id=run["task_id"], scope="agent_dispatch",
             )
             if task.mode != "grabowski-task":
                 result["dispatch"] = {
                     "status": "not-applicable",
                     "mode": task.mode,
-                    "approval": dispatch_approval,
+                    "approval": require_approval(
+                        "agent_dispatch", dispatch_evidence,
+                        expected_reference=run["run_id"], task_id=run["task_id"],
+                    ),
                 }
             else:
-                adapter = self.adapters.get("grabowski-task")
-                if adapter is None:
-                    reason = self.adapters.unavailable_reason("grabowski-task")
-                    suffix = f": {reason}" if reason else ""
-                    raise legacy.StateError(f"grabowski-task adapter is unavailable{suffix}")
-                if run.get("external_id"):
-                    result["dispatch"] = {
-                        "status": "existing",
-                        "system": run["external_system"],
-                        "external_id": run["external_id"],
-                        "approval": dispatch_approval,
-                    }
-                else:
-                    self.store.prepare_dispatch(run["run_id"], adapter.system, handoff=handoff)
-                    try:
-                        external_id = _dispatch_id(adapter.dispatch(handoff))
-                    except _DISPATCH_ERRORS as exc:
-                        try:
-                            external_id = _dispatch_id(adapter.recover(handoff["request_id"]))
-                        except _DISPATCH_ERRORS as recovery:
-                            # The executor may already have accepted the original request.
-                            # Record only error types, never payloads or subprocess arguments.
-                            reason = (
-                                f"dispatch: {type(exc).__name__}, "
-                                f"recovery: {type(recovery).__name__}"
-                            )
-                            current = self.store.mark_dispatch_uncertain(run["run_id"], reason)
-                            external_id = current["external_id"]
-                            if not external_id:
-                                raise legacy.StateError(
-                                    f"external dispatch is uncertain ({reason}); reconcile only"
-                                ) from recovery
-                    result["run"] = self.store.bind(
-                        run["run_id"], adapter.system, external_id,
-                        request_id=handoff["request_id"],
-                    )
-                    result["dispatch"] = {
-                        "status": "started",
-                        "system": adapter.system,
-                        "external_id": external_id,
-                        "approval": dispatch_approval,
-                    }
+                result.update(self.dispatch_run(
+                    run["run_id"], worker_id=worker_id,
+                    expected_envelope_sha256=run["envelope_sha256"],
+                    approval=dispatch_evidence,
+                ))
         return result
+
+    def dispatch_run(
+        self, run_id: str, *, worker_id: str, expected_envelope_sha256: str,
+        approval: ApprovalEvidence, validate_prepared: Callable[[], None] | None = None,
+        verify_receipt: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Deliver this assignment only. Never select or claim another task.
+
+        validate_prepared is a short, read-only local fence inside BEGIN IMMEDIATE.
+        A failure rolls back the intent. Once committed, only the winner may send.
+        A resumed process cannot infer non-delivery from an empty lookup.
+        """
+        run = self.store.run(run_id)
+        if (run["state"] not in legacy.ACTIVE_STATES or not worker_id or run["worker_id"] != worker_id
+                or run["envelope_sha256"] != expected_envelope_sha256):
+            raise legacy.StateError("dispatch assignment changed")
+        approved = require_approval(
+            "agent_dispatch", approval, expected_reference=run_id, task_id=run["task_id"],
+        )
+        handoff = grabowski_handoff(self.registry, self.store, run_id)
+        system = "grabowski-task"
+        if (handoff["mode"] != system or handoff["envelope_sha256"] != expected_envelope_sha256
+                or run["external_system"] not in (None, system)):
+            raise legacy.StateError("dispatch handoff changed")
+        adapter = self.adapters.get(system)
+        if adapter is None:
+            reason = self.adapters.unavailable_reason(system)
+            suffix = f": {reason}" if reason else ""
+            raise legacy.StateError(f"grabowski-task adapter is unavailable{suffix}")
+        request = handoff["request_id"]
+        if run.get("external_id"):
+            external_id = run["external_id"]
+            status = "existing"
+        elif run["external_system"] == system:
+            if run["external_state"] not in {"dispatching", "dispatch-uncertain"}:
+                raise legacy.StateError("unexpected external state; reconcile only")
+            try:
+                external_id = _dispatch_id(adapter.recover(request))
+            except _DISPATCH_ERRORS as exc:
+                raise legacy.StateError("dispatch binding missing; reconcile only") from exc
+            status = "recovered"
+        else:
+            if self.enforce_runtime_gate and self._runtime_execution_truth()["execution_blocked"]:
+                raise legacy.StateError("runtime drift blocks dispatch")
+            self.store.prepare_dispatch(
+                run_id, system, handoff=handoff, validate_prepared=validate_prepared,
+            )
+            try:
+                external_id = _dispatch_id(adapter.dispatch(handoff))
+            except _DISPATCH_ERRORS as exc:
+                try:
+                    external_id = _dispatch_id(adapter.recover(request))
+                except _DISPATCH_ERRORS as recovery:
+                    reason = f"dispatch: {type(exc).__name__}, recovery: {type(recovery).__name__}"
+                    current = self.store.mark_dispatch_uncertain(run_id, reason)
+                    external_id = current["external_id"]
+                    if not external_id:
+                        raise legacy.StateError(
+                            f"external dispatch is uncertain ({reason}); reconcile only"
+                        ) from recovery
+            status = "started"
+        if verify_receipt is not None:
+            verify_receipt(external_id, handoff)
+        if status != "existing":
+            run = self.store.bind(run_id, system, external_id, request_id=request)
+        return {
+            "run": run,
+            "dispatch": {"status": status, "system": system, "external_id": external_id,
+                         "approval": approved},
+        }
 
     def apply_active_scope(
         self, run_id: str, *, prior_snapshots: list[dict[str, Any]], **kwargs: Any,

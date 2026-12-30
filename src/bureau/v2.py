@@ -6682,6 +6682,17 @@ class StateStore:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         return self.public_run(row)
 
+    @staticmethod
+    def _dispatch_binding(snapshot: dict[str, Any]) -> tuple:
+        # A concurrent heartbeat advances timestamps without transferring
+        # authority. Compare all assignment and dispatch fields and treat
+        # reservations as an unordered collection, retaining multiplicity.
+        return (
+            {k: v for k, v in snapshot.items()
+             if k not in {"heartbeat_at", "updated_at", "reservations"}},
+            sorted(tuple(sorted(r.items())) for r in snapshot["reservations"]),
+        )
+
     def prepare_dispatch(
         self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None,
         validate_prepared: Callable[[], None] | None = None,
@@ -6741,18 +6752,9 @@ class StateStore:
         expected = {"system": "grabowski-task", "request_id": run["dispatch_request_id"],
                     "registration_sha256": digest}
 
-        # A concurrent heartbeat advances timestamps without transferring
-        # authority. Compare all assignment and dispatch fields and treat
-        # reservations as an unordered collection, retaining multiplicity.
-        def binding(snapshot):
-            return (
-                {k: v for k, v in snapshot.items()
-                 if k not in {"heartbeat_at", "updated_at", "reservations"}},
-                sorted(tuple(sorted(r.items())) for r in snapshot["reservations"]),
-            )
-
         if (len(events) != 1 or json.loads(events[0][0]) != expected
-                or binding(current) != binding(run) or current["external_state"] != "dispatching"
+                or self._dispatch_binding(current) != self._dispatch_binding(run)
+                or current["external_state"] != "dispatching"
                 or current["external_id"] is not None or current.get("error") is not None):
             raise legacy.StateError("no proof of unchanged registration; reconcile only")
 
@@ -8798,19 +8800,24 @@ class Dispatcher(legacy.Dispatcher):
         adapter = self.adapters.get("grabowski-task")
         guarded = type(adapter) is GrabowskiTaskAdapter and adapter.registration_supported(handoff)
 
+        if guarded:
+            # claim_next may return a public row without reservations. Freeze
+            # the full assignment before the adapter takes its first snapshot.
+            original = self.store.run(rid)
+            supplied = {"reservations": original["reservations"], **run}
+            if self.store._dispatch_binding(supplied) != self.store._dispatch_binding(original):
+                raise legacy.StateError("checkout assignment changed")
+
         def validate() -> None:
             # Read the committed pre-state on a separate connection. No Git,
             # external adapter or write is allowed inside the preparation.
             from .read_only_state import ReadOnlyStateStore
 
             current = ReadOnlyStateStore(self.store.path).run(rid)
-            if (current["worker_id"] != worker_id or current["attempt"] != run["attempt"]
-                    or current["state"] != run["state"]
-                    or current["workspace_path"] != run["workspace_path"]
-                    or current["workspace_branch"] != run["workspace_branch"]
-                    or current["envelope_sha256"] != run["envelope_sha256"]
-                    or current["external_state"] != run["external_state"]
-                    or current["external_id"] is not None):
+            if (current["worker_id"] != worker_id or current["external_id"] is not None
+                    or current["error"] is not None
+                    or self.store._dispatch_binding(current)
+                    != self.store._dispatch_binding(original)):
                 raise legacy.StateError("checkout assignment changed")
 
         def verify(external_id: str, actual: dict[str, Any]) -> None:
@@ -8902,37 +8909,43 @@ class Dispatcher(legacy.Dispatcher):
                             or _git(workspace, "branch", "--show-current").stdout.strip()
                             != run["workspace_branch"]):
                         raise legacy.StateError("isolated workspace binding changed")
+                from .grabowski_adapter import ExistingRegistration, GrabowskiTaskAdapter
+
                 window = nullcontext()
                 if recover_unstarted is True:
-                    from .grabowski_adapter import GrabowskiTaskAdapter
-
                     if (type(adapter) is not GrabowskiTaskAdapter or validate_prepared is None
                             or verify_receipt is None):
                         raise legacy.StateError("guarded native registration required")
                     window = adapter.registration_window(handoff)
                 with window as registration:
-                    digest = None
-                    if registration:
-                        # An ordinary checkout must never inherit the right to
-                        # replay a caller with different validation (e.g. Penny).
-                        digest = hashlib.sha256(json.dumps([
-                            "checkout-next" if _checkout else "guarded-caller",
-                            worker_id, run["attempt"], registration,
-                        ], separators=(",", ":")).encode()).hexdigest()
-                    if pending:
-                        if not digest or validate_prepared is None:
-                            raise legacy.StateError("registration proof missing")
-                        self.store.require_unsent_dispatch(run, digest)
-                        validate_prepared()
+                    if isinstance(registration, ExistingRegistration):
+                        # Another sender registered while we waited. Verify and
+                        # bind outside the task lock without preparing or sending.
+                        external_id = _dispatch_id(registration.task_id)
                     else:
-                        self.store.prepare_dispatch(
-                            run_id, system, handoff=handoff, validate_prepared=validate_prepared,
-                            registration_sha256=digest,
+                        digest = None
+                        if registration:
+                            # An ordinary checkout must never inherit the right to
+                            # replay a caller with different validation (e.g. Penny).
+                            digest = hashlib.sha256(json.dumps([
+                                "checkout-next" if _checkout else "guarded-caller",
+                                worker_id, run["attempt"], registration,
+                            ], separators=(",", ":")).encode()).hexdigest()
+                        if pending:
+                            if not digest or validate_prepared is None:
+                                raise legacy.StateError("registration proof missing")
+                            self.store.require_unsent_dispatch(run, digest)
+                            validate_prepared()
+                        else:
+                            self.store.prepare_dispatch(
+                                run_id, system, handoff=handoff,
+                                validate_prepared=validate_prepared,
+                                registration_sha256=digest,
+                            )
+                        external_id = self._send_prepared(
+                            adapter, run_id, handoff, registration=registration,
                         )
-                    external_id = self._send_prepared(
-                        adapter, run_id, handoff, registration=registration,
-                    )
-                    status = "started"
+                        status = "started"
         if verify_receipt is not None:
             verify_receipt(external_id, handoff)
         if status != "existing":

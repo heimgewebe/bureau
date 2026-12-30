@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -64,9 +65,12 @@ with contextlib.redirect_stdout(io.StringIO()):
                 result = hashlib.sha256(
                     json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest()
-            if grabowski_tasks.grabowski_task_find_by_request_id(handoff["request_id"]) is not None:
-                raise RuntimeError("registration already present")
-            if method == "start_if_unregistered":
+            existing = grabowski_tasks.grabowski_task_find_by_request_id(handoff["request_id"])
+            if existing is not None:
+                if method != "registration_snapshot":
+                    raise RuntimeError("registration already present")
+                result = {"existing": existing}
+            elif method == "start_if_unregistered":
                 if not expected or result != expected:
                     raise RuntimeError("task registration changed")
                 result = grabowski_tasks.grabowski_task_start(**request["kwargs"])
@@ -249,6 +253,13 @@ class _NixTasksBridge:
         return self._call("grabowski_task_resume", task_id)
 
 
+@dataclass(frozen=True)
+class ExistingRegistration:
+    """An observed task, never permission to start one."""
+
+    task_id: str
+
+
 class GrabowskiTaskAdapter:
     """Adapter for Grabowski's persistent task API, with native Python isolation."""
 
@@ -302,6 +313,9 @@ class GrabowskiTaskAdapter:
             raise RuntimeError("no local registration proof for this dispatch")
         if isinstance(tasks, _NixTasksBridge):
             digest = tasks._call("registration_snapshot", handoff, None)
+            if isinstance(digest, dict) and set(digest) == {"existing"}:
+                yield ExistingRegistration(self._registered_id(digest["existing"]))
+                return
             if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
                 raise RuntimeError("invalid native registration snapshot")
             yield digest
@@ -321,9 +335,8 @@ class GrabowskiTaskAdapter:
                 digest = hashlib.sha256(
                     json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest()
-            if self.recover(handoff["request_id"]) is not None:
-                raise RuntimeError("registration already present; read back the original")
-            yield digest
+            existing = self.recover(handoff["request_id"])
+            yield ExistingRegistration(existing) if existing is not None else digest
 
     def dispatch(self, request: dict[str, Any], *, registration: str | None = None) -> str:
         start = self.tasks.grabowski_task_start
@@ -377,6 +390,9 @@ class GrabowskiTaskAdapter:
         result = finder(request_id)
         if result is None:
             return None
+        return self._registered_id(result)
+
+    def _registered_id(self, result: dict[str, Any]) -> str:
         record = self._record(result)
         task_id = record.get("task_id") or record.get("id")
         if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:

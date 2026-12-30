@@ -3787,7 +3787,9 @@ def test_grabowski_rejects_malformed_transport_record(record):
         GrabowskiTaskAdapter._record(record)
 
 
-@pytest.mark.parametrize("drift", ["none", "before", "at_start"])
+@pytest.mark.parametrize("drift", [
+    "none", "before", "at_start", "reservation", "registered_nix", "registered_local",
+])
 def test_checkout_nix_resume_only_original_prepared_run(
     registry_factory, tmp_path, monkeypatch, drift,
 ):
@@ -3839,6 +3841,22 @@ sys.modules["grabowski_tasks"] = types.SimpleNamespace(
     adapter.tasks = native._NixTasksBridge(Path(sys.executable))
     adapters = AdapterRegistry([adapter])
     _, store, dispatcher = setup(root, tmp_path, monkeypatch, adapters)
+    if drift == "reservation":
+        call = adapter.tasks._call
+
+        def change(method, *args, **kwargs):
+            result = call(method, *args, **kwargs)
+            if method == "registration_snapshot":
+                with store.immediate() as db:
+                    assert db.execute("UPDATE reservations SET amount=amount+1").rowcount > 0
+            return result
+
+        monkeypatch.setattr(adapter.tasks, "_call", change)
+        with pytest.raises(StateError, match="checkout assignment changed"):
+            dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+        run, = store.list_runs()
+        assert run["external_system"] is None and not sent.exists()
+        return
     monkeypatch.setattr(dispatcher, "_send_prepared", Mock(side_effect=SystemExit))
     with pytest.raises(SystemExit):
         dispatcher.checkout_next("worker", ("repository",), dispatch=True)
@@ -3850,6 +3868,39 @@ sys.modules["grabowski_tasks"] = types.SimpleNamespace(
     with pytest.raises(StateError, match="no matching prepared"):
         successor.checkout_next("worker", (), dispatch=True, resume_dispatch=(rid, "0" * 64))
     resume = (rid, run["envelope_sha256"])
+    if drift in {"registered_nix", "registered_local"}:
+        # The first read sees no registration. Another task becomes visible
+        # only when acquiring the native snapshot. Neither backend may send.
+        if drift == "registered_nix":
+            call = adapter.tasks._call
+
+            def raced(method, *args, **kwargs):
+                assert method != "start_if_unregistered"
+                if method == "registration_snapshot":
+                    sent.write_text("already registered")
+                return call(method, *args, **kwargs)
+
+            monkeypatch.setattr(adapter.tasks, "_call", raced)
+        else:
+            from contextlib import nullcontext
+            from types import SimpleNamespace
+
+            adapter.tasks = SimpleNamespace(
+                TASK_DB=revision, TASK_RECONCILE_CANDIDATE_STATES=("launching",),
+                _task_readonly_snapshot=nullcontext, _task_mutation_lock=nullcontext,
+                _task_reconcile_revision_contract=lambda db: dict(
+                    contract_version="1", revision=revision.read_text()),
+                grabowski_task_find_by_request_id=Mock(side_effect=[
+                    None, {"task_id": "bound"}, {"task_id": "bound"},
+                ]),
+                grabowski_task_start=Mock(side_effect=AssertionError),
+            )
+        monkeypatch.setattr(successor, "_send_prepared", Mock(side_effect=AssertionError))
+        result = successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+        assert result["dispatch"]["status"] == "recovered"
+        assert reopened.run(rid)["external_id"] == "bound"
+        assert len(reopened.list_runs()) == 1
+        return
     if drift == "at_start":
         call = adapter.tasks._call
 

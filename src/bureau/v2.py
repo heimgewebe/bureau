@@ -11,7 +11,7 @@ import subprocess
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -6621,18 +6621,21 @@ class StateStore:
 
     def run(self, run_id: str) -> dict[str, Any]:
         with self.connect() as connection:
-            row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if row is None:
-                raise legacy.StateError(f"unknown run {run_id}")
-            result = self.public_run(row)
-            result["reservations"] = [
-                dict(item)
-                for item in connection.execute(
-                    "SELECT resource_id,mode,amount,created_at FROM reservations WHERE run_id=?",
-                    (run_id,),
-                )
-            ]
-            return result
+            return self._run_on(connection, run_id)
+
+    def _run_on(self, connection: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            raise legacy.StateError(f"unknown run {run_id}")
+        result = self.public_run(row)
+        result["reservations"] = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT resource_id,mode,amount,created_at FROM reservations WHERE run_id=?",
+                (run_id,),
+            )
+        ]
+        return result
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -6679,10 +6682,24 @@ class StateStore:
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         return self.public_run(row)
 
+    @staticmethod
+    def _dispatch_binding(snapshot: dict[str, Any]) -> tuple:
+        # A concurrent heartbeat advances timestamps without transferring
+        # authority. Compare all assignment and dispatch fields and treat
+        # reservations as an unordered collection, retaining multiplicity.
+        return (
+            {k: v for k, v in snapshot.items()
+             if k not in {"heartbeat_at", "updated_at", "reservations"}},
+            sorted(tuple(sorted(r.items())) for r in snapshot["reservations"]),
+        )
+
     def prepare_dispatch(
-        self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None
+        self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None,
+        validate_prepared: Callable[[], None] | None = None,
+        expected_assignment: dict[str, Any] | None = None,
+        registration_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Only the transaction installing the first intent may call the executor."""
+        """Install the unique intent, optionally bound to a native pre-launch snapshot."""
         if system == PR_VERIFICATION_SYSTEM:
             raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
@@ -6695,6 +6712,14 @@ class StateStore:
             fields = ("external_id", "external_system", "external_state")
             if any(row[k] is not None for k in fields):
                 raise legacy.StateError("dispatch already prepared or bound; reconcile only")
+            if expected_assignment is not None:
+                # The direct guarded API and checkout share the same CAS.
+                # A caller's policy callback cannot replace this comparison.
+                current = self._run_on(connection, run_id)
+                if (current.get("error") is not None
+                        or self._dispatch_binding(current)
+                        != self._dispatch_binding(expected_assignment)):
+                    raise legacy.StateError("dispatch assignment changed before preparation")
             if handoff is not None and (
                 not row["dispatch_request_id"]
                 or handoff.get("request_id") != row["dispatch_request_id"]
@@ -6713,10 +6738,34 @@ class StateStore:
             self.event(
                 connection,
                 "dispatch-prepared",
-                {"system": system, "request_id": row["dispatch_request_id"]},
+                {"system": system, "request_id": row["dispatch_request_id"],
+                 **({"registration_sha256": registration_sha256} if registration_sha256 else {})},
                 run_id,
             )
-        return self.run(run_id)
+            # The winning transaction alone can prove that no send took place.
+            # A local validation exception rolls back both event and intent.
+            if validate_prepared is not None:
+                validate_prepared()
+            # Even a failed readback must roll back before the send right
+            # becomes durable. No new database connection after commit.
+            return self._run_on(connection, run_id)
+
+    def require_unsent_dispatch(self, run: dict[str, Any], digest: str) -> None:
+        """Compare the durable intent. The executor must also guard registration."""
+        with self.connect() as connection:
+            current = self._run_on(connection, run["run_id"])
+            events = connection.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND event_type='dispatch-prepared'",
+                (run["run_id"],),
+            ).fetchall()
+        expected = {"system": "grabowski-task", "request_id": run["dispatch_request_id"],
+                    "registration_sha256": digest}
+
+        if (len(events) != 1 or json.loads(events[0][0]) != expected
+                or self._dispatch_binding(current) != self._dispatch_binding(run)
+                or current["external_state"] != "dispatching"
+                or current["external_id"] is not None or current.get("error") is not None):
+            raise legacy.StateError("no proof of unchanged registration; reconcile only")
 
     def mark_dispatch_uncertain(self, run_id: str, error: str) -> dict[str, Any]:
         now = legacy.utc_now()
@@ -8671,7 +8720,18 @@ class Dispatcher(legacy.Dispatcher):
         base_dir: Path | None = None,
         dispatch: bool = False,
         resource: str | None = None,
+        *, resume_dispatch: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
+        if resume_dispatch is not None:
+            if not dispatch or base_dir or resource or capabilities or kind != "interactive-agent":
+                raise legacy.StateError("exact dispatch resume cannot select new work")
+            rid, expected = resume_dispatch
+            run = self.store.run(rid)
+            if (not worker_id or run["worker_id"] != worker_id
+                    or run["envelope_sha256"] != expected
+                    or run["external_system"] != "grabowski-task"):
+                raise legacy.StateError("no matching prepared dispatch")
+            return self._dispatch_checkout(run, worker_id)
         self._validate_resource_filter(resource)
         runtime_truth = self._runtime_execution_truth()
         runtime_stop = self._runtime_execution_stop(
@@ -8724,69 +8784,209 @@ class Dispatcher(legacy.Dispatcher):
         if brief_gate is not None:
             result["agent_brief"] = {**brief_gate, "status": "valid"}
         if dispatch:
-            dispatch_approval = require_approval(
-                "agent_dispatch",
-                explicit_operator_approval(
-                    source="cli --dispatch",
-                    approved=True,
-                    reviewer=worker_id,
-                    reference=run["run_id"],
-                    task_id=run["task_id"],
-                    scope="agent_dispatch",
-                ),
-                expected_reference=run["run_id"],
-                task_id=run["task_id"],
-            )
             if task.mode != "grabowski-task":
+                dispatch_evidence = explicit_operator_approval(
+                    source="cli --dispatch", approved=True, reviewer=worker_id,
+                    reference=run["run_id"], task_id=run["task_id"], scope="agent_dispatch",
+                )
                 result["dispatch"] = {
                     "status": "not-applicable",
                     "mode": task.mode,
-                    "approval": dispatch_approval,
+                    "approval": require_approval(
+                        "agent_dispatch", dispatch_evidence,
+                        expected_reference=run["run_id"], task_id=run["task_id"],
+                    ),
                 }
             else:
-                adapter = self.adapters.get("grabowski-task")
-                if adapter is None:
-                    reason = self.adapters.unavailable_reason("grabowski-task")
-                    suffix = f": {reason}" if reason else ""
-                    raise legacy.StateError(f"grabowski-task adapter is unavailable{suffix}")
-                if run.get("external_id"):
-                    result["dispatch"] = {
-                        "status": "existing",
-                        "system": run["external_system"],
-                        "external_id": run["external_id"],
-                        "approval": dispatch_approval,
-                    }
-                else:
-                    self.store.prepare_dispatch(run["run_id"], adapter.system, handoff=handoff)
-                    try:
-                        external_id = _dispatch_id(adapter.dispatch(handoff))
-                    except _DISPATCH_ERRORS as exc:
-                        try:
-                            external_id = _dispatch_id(adapter.recover(handoff["request_id"]))
-                        except _DISPATCH_ERRORS as recovery:
-                            # The executor may already have accepted the original request.
-                            # Record only error types, never payloads or subprocess arguments.
-                            reason = (
-                                f"dispatch: {type(exc).__name__}, "
-                                f"recovery: {type(recovery).__name__}"
-                            )
-                            current = self.store.mark_dispatch_uncertain(run["run_id"], reason)
-                            external_id = current["external_id"]
-                            if not external_id:
-                                raise legacy.StateError(
-                                    f"external dispatch is uncertain ({reason}); reconcile only"
-                                ) from recovery
-                    result["run"] = self.store.bind(
-                        run["run_id"], adapter.system, external_id,
-                        request_id=handoff["request_id"],
-                    )
-                    result["dispatch"] = {
-                        "status": "started",
-                        "system": adapter.system,
-                        "external_id": external_id,
-                        "approval": dispatch_approval,
-                    }
+                result.update(self._dispatch_checkout(run, worker_id))
         return result
+
+    def _dispatch_checkout(self, run: dict[str, Any], worker_id: str) -> dict[str, Any]:
+        from .grabowski_adapter import GrabowskiTaskAdapter
+
+        rid = run["run_id"]
+        handoff = grabowski_handoff(self.registry, self.store, rid)
+        adapter = self.adapters.get("grabowski-task")
+        guarded = type(adapter) is GrabowskiTaskAdapter and adapter.registration_supported(handoff)
+
+        if guarded:
+            # claim_next may return a public row without reservations. Freeze
+            # the full assignment before the adapter takes its first snapshot.
+            original = self.store.run(rid)
+            supplied = {"reservations": original["reservations"], **run}
+            if self.store._dispatch_binding(supplied) != self.store._dispatch_binding(original):
+                raise legacy.StateError("checkout assignment changed")
+
+        def validate() -> None:
+            # Read the committed pre-state on a separate connection. No Git,
+            # external adapter or write is allowed inside the preparation.
+            from .read_only_state import ReadOnlyStateStore
+
+            current = ReadOnlyStateStore(self.store.path).run(rid)
+            if (current["worker_id"] != worker_id or current["external_id"] is not None
+                    or current["error"] is not None
+                    or self.store._dispatch_binding(current)
+                    != self.store._dispatch_binding(original)):
+                raise legacy.StateError("checkout assignment changed")
+
+        def verify(external_id: str, actual: dict[str, Any]) -> None:
+            if actual != handoff or adapter.recover(handoff["request_id"]) != external_id:
+                raise legacy.StateError("checkout receipt changed")
+
+        return self.dispatch_run(
+            rid, worker_id=worker_id, expected_envelope_sha256=run["envelope_sha256"],
+            approval=explicit_operator_approval(
+                source="cli --dispatch", approved=True, reviewer=worker_id,
+                reference=rid, task_id=run["task_id"], scope="agent_dispatch",
+            ),
+            validate_prepared=validate if guarded else None,
+            verify_receipt=verify if guarded else None,
+            recover_unstarted=guarded, _checkout=True,
+        )
+
+    def dispatch_run(
+        self, run_id: str, *, worker_id: str, expected_envelope_sha256: str,
+        approval: ApprovalEvidence, validate_prepared: Callable[[], None] | None = None,
+        verify_receipt: Callable[[str, dict[str, Any]], None] | None = None,
+        recover_unstarted: bool = False, _checkout: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver this assignment only. Never select or claim another task.
+
+        validate_prepared must be local and read-only. Initial preparation calls
+        it after UPDATE inside BEGIN IMMEDIATE. External WAL readers see the
+        committed pre-state. Recovery calls it against committed dispatching.
+        A failure rolls back the intent. Recovery normally reads receipts only.
+        Opt-in local recovery additionally requires an identical task-store revision
+        and frozen handoff under Grabowski's native registration lock.
+        """
+        run = self.store.run(run_id)
+        if (run["state"] not in legacy.ACTIVE_STATES or not worker_id
+                or run["worker_id"] != worker_id
+                or run["envelope_sha256"] != expected_envelope_sha256):
+            raise legacy.StateError("dispatch assignment changed")
+        approved = require_approval(
+            "agent_dispatch", approval, expected_reference=run_id, task_id=run["task_id"],
+        )
+        handoff = grabowski_handoff(self.registry, self.store, run_id)
+        system = "grabowski-task"
+        if (handoff["mode"] != system or handoff["envelope_sha256"] != expected_envelope_sha256
+                or run["external_system"] not in (None, system)):
+            raise legacy.StateError("dispatch handoff changed")
+        adapter = self.adapters.get(system)
+        if adapter is None:
+            reason = self.adapters.unavailable_reason(system)
+            suffix = f": {reason}" if reason else ""
+            raise legacy.StateError(f"grabowski-task adapter is unavailable{suffix}")
+        request = handoff["request_id"]
+        if run.get("external_id"):
+            external_id = run["external_id"]
+            status = "existing"
+        else:
+            pending = run["external_system"] == system
+            external_id = None
+            if pending:
+                if run["external_state"] not in {"dispatching", "dispatch-uncertain"}:
+                    raise legacy.StateError("unexpected external state; reconcile only")
+                try:
+                    found = adapter.recover(request)
+                    if found is not None:
+                        external_id = _dispatch_id(found)
+                except _DISPATCH_ERRORS as exc:
+                    raise legacy.StateError("dispatch binding missing; reconcile only") from exc
+                if external_id is None and (
+                    recover_unstarted is not True or run["external_state"] != "dispatching"
+                ):
+                    raise legacy.StateError("dispatch binding missing; reconcile only")
+            status = "recovered"
+            if external_id is None:
+                if (self.enforce_runtime_gate
+                        and self._runtime_execution_truth()["execution_blocked"]):
+                    raise legacy.StateError("runtime drift blocks dispatch")
+                # Receipt recovery must still work after loss of the checkout.
+                # Only a new send needs the frozen task's actual worktree.
+                envelope = _claim_bound_envelope(self.store, run_id, expected_envelope_sha256)
+                task = _task_from_authoritative_spec(envelope["task"], run["task_sha256"])
+                if _task_uses_worktree_workspace(task):
+                    path = run["workspace_path"]
+                    if not path or handoff["cwd"] != path or not run["workspace_branch"]:
+                        raise legacy.StateError("isolated workspace not prepared")
+                    workspace = Path(path)
+                    repo = Path(task.execution["working_repository"]).expanduser().resolve()
+                    if (workspace.name != run_id or workspace.resolve() != workspace
+                            or not workspace.is_dir() or workspace == repo
+                            or workspace not in _worktree_paths(repo)
+                            or _git(workspace, "branch", "--show-current").stdout.strip()
+                            != run["workspace_branch"]):
+                        raise legacy.StateError("isolated workspace binding changed")
+                from .grabowski_adapter import ExistingRegistration, GrabowskiTaskAdapter
+
+                window = nullcontext()
+                if recover_unstarted is True:
+                    if (type(adapter) is not GrabowskiTaskAdapter or validate_prepared is None
+                            or verify_receipt is None):
+                        raise legacy.StateError("guarded native registration required")
+                    window = adapter.registration_window(handoff)
+                with window as registration:
+                    if isinstance(registration, ExistingRegistration):
+                        # Another sender registered while we waited. Verify and
+                        # bind outside the task lock without preparing or sending.
+                        external_id = _dispatch_id(registration.task_id)
+                    else:
+                        digest = None
+                        if registration:
+                            # An ordinary checkout must never inherit the right to
+                            # replay a caller with different validation (e.g. Penny).
+                            digest = hashlib.sha256(json.dumps([
+                                "checkout-next" if _checkout else "guarded-caller",
+                                worker_id, run["attempt"], registration,
+                            ], separators=(",", ":")).encode()).hexdigest()
+                        if pending:
+                            if not digest or validate_prepared is None:
+                                raise legacy.StateError("registration proof missing")
+                            self.store.require_unsent_dispatch(run, digest)
+                            validate_prepared()
+                        else:
+                            self.store.prepare_dispatch(
+                                run_id, system, handoff=handoff,
+                                validate_prepared=validate_prepared,
+                                expected_assignment=run,
+                                registration_sha256=digest,
+                            )
+                        external_id = self._send_prepared(
+                            adapter, run_id, handoff, registration=registration,
+                        )
+                        status = "started"
+        if verify_receipt is not None:
+            verify_receipt(external_id, handoff)
+        if status != "existing":
+            run = self.store.bind(run_id, system, external_id, request_id=request)
+        return {
+            "run": run,
+            "dispatch": {"status": status, "system": system, "external_id": external_id,
+                         "approval": approved},
+        }
+
+    def _send_prepared(
+        self, adapter: Any, run_id: str, handoff: dict[str, Any], *, registration: str | None,
+    ) -> str:
+        request = handoff["request_id"]
+        try:
+            if registration:
+                external_id = _dispatch_id(adapter.dispatch(handoff, registration=registration))
+            else:
+                external_id = _dispatch_id(adapter.dispatch(handoff))
+        except _DISPATCH_ERRORS as exc:
+            try:
+                external_id = _dispatch_id(adapter.recover(request))
+            except _DISPATCH_ERRORS as recovery:
+                reason = f"dispatch: {type(exc).__name__}, recovery: {type(recovery).__name__}"
+                current = self.store.mark_dispatch_uncertain(run_id, reason)
+                external_id = current["external_id"]
+                if not external_id:
+                    raise legacy.StateError(
+                        f"external dispatch is uncertain ({reason}); reconcile only"
+                    ) from recovery
+        return external_id
 
     def apply_active_scope(
         self, run_id: str, *, prior_snapshots: list[dict[str, Any]], **kwargs: Any,
@@ -9342,9 +9542,85 @@ class Dispatcher(legacy.Dispatcher):
         terminal: list[str] = []
         unobserved: list[dict[str, str]] = []
         inspected_run_ids: set[str] = set()
-        with self.store.immediate() as connection:
-            for row in self.store.active_runs(connection):
-                inspected_run_ids.add(row["run_id"])
+        # No external I/O under BEGIN IMMEDIATE. In particular a dispatch
+        # can already hold the native task lock when it needs Bureau.
+        def binding(db: sqlite3.Connection, row: sqlite3.Row) -> tuple:
+            # Include the private envelope and all reservation columns. Only
+            # timestamps advanced by a heartbeat are outside the assignment.
+            held = db.execute(
+                "SELECT * FROM reservations WHERE run_id=?", (row["run_id"],)
+            )
+            return self.store._dispatch_binding({
+                **dict(row), "reservations": [dict(item) for item in held],
+            })
+
+        def successor(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str | None]:
+            if row["external_system"] != PR_VERIFICATION_SYSTEM:
+                return None, None
+            try:
+                return _pr_head_successor(db, self.store.public_run(row)), None
+            except legacy.StateError as exc:
+                return None, str(exc)
+
+        with closing(self.store.connect()) as reader, reader:
+            reader.execute("BEGIN")
+            candidates = [
+                (row, binding(reader, row), successor(reader, row))
+                for row in self.store.active_runs(reader)
+            ]
+
+        for row, expected, previous in candidates:
+            rid = row["run_id"]
+            inspected_run_ids.add(rid)
+            system = row["external_system"]
+            external_id = row["external_id"]
+            issue = None
+            observation = None
+            if system == PR_VERIFICATION_SYSTEM:
+                publication = None
+                head, issue = previous
+                if issue is None:
+                    try:
+                        publication = _observe_bound_run_pr(
+                            self.store.public_run(row), successor_head=head,
+                        )
+                    except (legacy.StateError, OpenPullRequestObservationError) as exc:
+                        issue = str(exc)
+            elif system:
+                adapter = self.adapters.get(system)
+                if adapter is None:
+                    issue = self.adapters.unavailable_reason(system) or "adapter unavailable"
+                else:
+                    if not external_id:
+                        try:
+                            external_id = adapter.recover(row["dispatch_request_id"])
+                            if external_id is not None:
+                                _dispatch_id(external_id)
+                            else:
+                                issue = "dispatch binding missing"
+                        except _DISPATCH_ERRORS as exc:
+                            external_id = None
+                            issue = f"dispatch recovery failed: {type(exc).__name__}"
+                    if issue is None:
+                        try:
+                            observation = adapter.observe(external_id)
+                        except Exception as exc:
+                            issue = f"external observation failed: {exc}"
+
+            with self.store.immediate() as connection:
+                current = connection.execute(
+                    "SELECT * FROM runs WHERE run_id=?", (rid,)
+                ).fetchone()
+                if (current is None or binding(connection, current) != expected
+                        or successor(connection, current) != previous):
+                    unobserved.append({
+                        "run_id": rid, "system": system or "",
+                        "reason": "assignment changed during reconciliation",
+                    })
+                    continue
+                # In particular, never orphan a freshly heartbeating worker
+                # using the timestamp from the earlier read transaction.
+                row = current
                 path = self.store.envelope_path(row["run_id"])
                 if not path.exists():
                     legacy.atomic_write(
@@ -9369,17 +9645,11 @@ class Dispatcher(legacy.Dispatcher):
                 if row["external_system"] == PR_VERIFICATION_SYSTEM:
                     # PR observation is not external execution. Keep the same
                     # verification run even on a closed/unmerged PR or outage.
-                    try:
-                        bound_run = self.store.public_run(row)
-                        publication = _observe_bound_run_pr(
-                            bound_run,
-                            successor_head=_pr_head_successor(connection, bound_run),
-                        )
-                    except (legacy.StateError, OpenPullRequestObservationError) as exc:
+                    if issue is not None:
                         unobserved.append({
                             "run_id": row["run_id"],
                             "system": PR_VERIFICATION_SYSTEM,
-                            "reason": f"PR verification observation unavailable: {exc}",
+                            "reason": f"PR verification observation unavailable: {issue}",
                         })
                         if row["external_state"] != "unknown":
                             connection.execute(
@@ -9411,42 +9681,7 @@ class Dispatcher(legacy.Dispatcher):
                     )
                     continue
 
-                adapter = self.adapters.get(row["external_system"])
-                if adapter is None:
-                    reason = self.adapters.unavailable_reason(row["external_system"])
-                    unobserved.append(
-                        {
-                            "run_id": row["run_id"],
-                            "system": row["external_system"],
-                            "reason": reason or "adapter unavailable",
-                        }
-                    )
-                    continue
-
-                external_id = row["external_id"]
-                if not external_id:
-                    try:
-                        external_id = adapter.recover(row["dispatch_request_id"])
-                        if external_id is not None:
-                            _dispatch_id(external_id)
-                    except _DISPATCH_ERRORS as exc:
-                        unobserved.append(
-                            {
-                                "run_id": row["run_id"],
-                                "system": row["external_system"],
-                                "reason": f"dispatch recovery failed: {type(exc).__name__}",
-                            }
-                        )
-                        continue
-                    if external_id is None:
-                        unobserved.append(
-                            {
-                                "run_id": row["run_id"],
-                                "system": row["external_system"],
-                                "reason": "dispatch binding missing",
-                            }
-                        )
-                        continue
+                if not row["external_id"] and external_id:
                     observed_at = legacy.utc_now()
                     connection.execute(
                         """
@@ -9463,16 +9698,12 @@ class Dispatcher(legacy.Dispatcher):
                     )
                     recovered.append(row["run_id"])
 
-                try:
-                    observation = adapter.observe(external_id)
-                except Exception as exc:
-                    unobserved.append(
-                        {
-                            "run_id": row["run_id"],
-                            "system": row["external_system"],
-                            "reason": f"external observation failed: {exc}",
-                        }
-                    )
+                if issue is not None or observation is None:
+                    unobserved.append({
+                        "run_id": rid,
+                        "system": system,
+                        "reason": issue or "external observation unavailable",
+                    })
                     continue
 
                 observed_at = legacy.utc_now()
@@ -12947,7 +13178,7 @@ def _confirm_pr_handoff_owner_release(
 
 def fail_run(
     store: StateStore, run_id: str, error: str, state: str = "failed", *,
-    require_unbound: bool = False,
+    require_unbound: bool = False, expected_assignment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if state not in {"failed", "cancelled", "orphaned"}:
         raise legacy.StateError(f"invalid terminal state {state}")
@@ -12955,6 +13186,24 @@ def fail_run(
         row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if row is None or row["state"] not in legacy.ACTIVE_STATES:
             raise legacy.StateError(f"run {run_id} is not active")
+        if expected_assignment is not None:
+            # Only the operator can attest absence of external effects. Match
+            # its exact unstarted assignment again under our writer lock.
+            current = store._run_on(connection, run_id)
+            if (not isinstance(expected_assignment, dict)
+                    or legacy.canonical_json(current) != legacy.canonical_json(expected_assignment)
+                    or state != "cancelled" or row["state"] != "assigned"
+                    or row["dispatch_request_id"] != f"{run_id}:dispatch-1"
+                    or not current["reservations"] or row["error"] is not None
+                    or any(row[key] is not None for key in (
+                        "external_system", "external_id", "external_state",
+                        "external_observed_at",
+                    ))):
+                raise legacy.StateError("unstarted assignment changed")
+            frozen = json.loads(row["envelope_json"])
+            if (legacy.sha256_json(frozen) != row["envelope_sha256"]
+                    or frozen["task"]["execution"]["mode"] != "interactive-agent"):
+                raise legacy.StateError("expected an interactive assignment")
         # A concurrent sender may already have reached verification since preflight.
         if require_unbound and row["external_system"] is not None:
             raise legacy.StateError("external dispatch superseded preflight; reconcile only")

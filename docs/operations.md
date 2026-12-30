@@ -243,6 +243,45 @@ bureau --root . checkout-next --worker <stable-session-id> \
 Use a stable session ID. Repeating the command returns the existing active assignment rather than
 claiming another task.
 
+### Recover a prepared dispatch
+
+Read the original run, worker, envelope digest and dispatch request ID. For an
+approved local autonomous checkout with Grabowski resources and resume policy
+`never`, use the original worker and the exact envelope on the same state store.
+
+```bash
+bureau --state-root "$state_root" --json checkout-next --worker "$worker" \
+  --dispatch --resume-dispatch "$run_id" "$envelope_sha256"
+```
+
+This form cannot select another task. A recovered receipt takes precedence. An
+empty lookup permits no launch by itself. A prepared but unsent dispatch also
+requires the original task-store identity, revision and frozen handoff, the
+same worker, attempt and admission path, and an eligible worktree. The Nix
+worker rechecks the proof under the task lock at launch. A heartbeat does
+not change that authority. The ordinary checkout cannot resume a registration
+prepared by a caller with a different guard, including Penny.
+
+For an uncertain dispatch, a stale task-store revision (including unrelated
+task activity), a missing proof or a conflicting identity, keep the run and its
+reservations. Inspect the original request with
+`grabowski_task_find_by_request_id`, verify the persisted operation identity
+and reconcile the existing receipt. Without positive evidence keep the run
+blocked for operator investigation. Never clear the intent, edit SQLite or
+reissue the command on the strength of a timeout.
+
+During initial preparation the callback runs after the update in the same
+write transaction. A separate WAL reader sees the last committed state. Keep
+the callback read-only and local. The in-process adapter also holds Grabowski's
+task lock here. Reconciliation reads the run and its reservations in one
+snapshot and closes it before adapter recovery and observation. It compares
+the full assignment, reservations and successor again under the Bureau write
+transaction. A heartbeat changes only heartbeat_at and updated_at. It does
+not invalidate the observation. Stale-worker detection uses the current
+heartbeat from the write transaction.
+A changed binding discards the result until the next reconciliation. This
+path never initiates a dispatch and never relies on a lock timeout.
+
 ## Complete
 
 For an active Bureau run, `complete` is **receipt replay only**, not a way to

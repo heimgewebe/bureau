@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,7 @@ import sys
 request = json.load(sys.stdin)
 method = request["method"]
 allowed = {
-    "_probe",
+    "_probe", "registration_snapshot", "start_if_unregistered",
     "grabowski_task_start",
     "grabowski_task_find_by_request_id",
     "grabowski_task_status",
@@ -44,6 +46,34 @@ with contextlib.redirect_stdout(io.StringIO()):
     import grabowski_tasks
     if method == "_probe":
         result = {"python": list(sys.version_info[:2])}
+    elif method in ("registration_snapshot", "start_if_unregistered"):
+        # In a separate Nix interpreter the parent cannot retain the flock.
+        # Compare the same snapshot inside the actual child launch lock.
+        import hashlib
+        import re
+        handoff, expected = request["args"]
+        with grabowski_tasks._task_mutation_lock():
+            with grabowski_tasks._task_readonly_snapshot() as db:
+                version = grabowski_tasks._task_reconcile_revision_contract(db)
+                if (not version or version.get("contract_version") != "1"
+                        or not re.fullmatch("[a-f0-9]{64}", version["revision"])
+                        or "launching" not in grabowski_tasks.TASK_RECONCILE_CANDIDATE_STATES):
+                    raise RuntimeError("unverified task revision")
+                path = grabowski_tasks.TASK_DB
+                info = path.stat()
+                proof = [str(path), info.st_dev, info.st_ino, version, handoff]
+                result = hashlib.sha256(
+                    json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+            existing = grabowski_tasks.grabowski_task_find_by_request_id(handoff["request_id"])
+            if existing is not None:
+                if method != "registration_snapshot":
+                    raise RuntimeError("registration already present")
+                result = {"existing": existing}
+            elif method == "start_if_unregistered":
+                if not expected or result != expected:
+                    raise RuntimeError("task registration changed")
+                result = grabowski_tasks.grabowski_task_start(**request["kwargs"])
     elif method == "grabowski_task_find_by_request_id" and not hasattr(
         grabowski_tasks, method
     ):
@@ -223,6 +253,13 @@ class _NixTasksBridge:
         return self._call("grabowski_task_resume", task_id)
 
 
+@dataclass(frozen=True)
+class ExistingRegistration:
+    """An observed task, never permission to start one."""
+
+    task_id: str
+
+
 class GrabowskiTaskAdapter:
     """Adapter for Grabowski's persistent task API, with native Python isolation."""
 
@@ -253,7 +290,55 @@ class GrabowskiTaskAdapter:
             raise RuntimeError("invalid Grabowski task record")
         return value.get("task", value)
 
-    def dispatch(self, request: dict[str, Any]) -> str:
+    @staticmethod
+    def registration_supported(handoff: dict[str, Any]) -> bool:
+        return bool(
+            handoff.get("host") == "heim-pc" and handoff.get("policy") == "autonomous"
+            and handoff.get("resume_policy") == "never"
+            and handoff.get("request_id") == handoff["run_id"] + ":dispatch-1"
+            and handoff.get("resource_keys") and handoff.get("argv")
+            and handoff["argv"][0] != RUNTIME_REFRESH_EXECUTOR_COMMAND
+        )
+
+    @contextmanager
+    def registration_window(self, handoff: dict[str, Any]):
+        """Hold Grabowski's own reentrant task writer through registration.
+
+        A native launch persists 'launching' before lease adoption or execution.
+        The schema-checked trigger changes the revision on that very insert.
+        An unrelated task change can conservatively prevent recovery too.
+        """
+        tasks = self.tasks
+        if not self.registration_supported(handoff):
+            raise RuntimeError("no local registration proof for this dispatch")
+        if isinstance(tasks, _NixTasksBridge):
+            digest = tasks._call("registration_snapshot", handoff, None)
+            if isinstance(digest, dict) and set(digest) == {"existing"}:
+                yield ExistingRegistration(self._registered_id(digest["existing"]))
+                return
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise RuntimeError("invalid native registration snapshot")
+            yield digest
+            return
+        if ("launching" not in tasks.TASK_RECONCILE_CANDIDATE_STATES
+                or not callable(getattr(tasks, "grabowski_task_find_by_request_id", None))):
+            raise RuntimeError("no local registration proof for this dispatch")
+        with tasks._task_mutation_lock():
+            with tasks._task_readonly_snapshot() as db:
+                version = tasks._task_reconcile_revision_contract(db)
+                if (not version or version.get("contract_version") != "1"
+                        or not re.fullmatch("[a-f0-9]{64}", version["revision"])):
+                    raise RuntimeError("unverified task revision")
+                path = tasks.TASK_DB
+                info = path.stat()
+                proof = [str(path), info.st_dev, info.st_ino, version, handoff]
+                digest = hashlib.sha256(
+                    json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+            existing = self.recover(handoff["request_id"])
+            yield ExistingRegistration(existing) if existing is not None else digest
+
+    def dispatch(self, request: dict[str, Any], *, registration: str | None = None) -> str:
         start = self.tasks.grabowski_task_start
         argv = list(request["argv"])
         reserved = bool(argv) and argv[0] == RUNTIME_REFRESH_EXECUTOR_COMMAND
@@ -287,7 +372,12 @@ class GrabowskiTaskAdapter:
             for key in ("origin_ref", "request_id"):
                 if key in parameters and key in request:
                     kwargs[key] = request[key]
-        result = self._record(start(**kwargs))
+        if registration is not None and isinstance(self.tasks, _NixTasksBridge):
+            result = self._record(self.tasks._call(
+                "start_if_unregistered", request, registration, **kwargs,
+            ))
+        else:
+            result = self._record(start(**kwargs))
         task_id = result.get("task_id") or result.get("id")
         if not isinstance(task_id, str) or not task_id:
             raise RuntimeError("Grabowski did not return a task id")
@@ -300,9 +390,14 @@ class GrabowskiTaskAdapter:
         result = finder(request_id)
         if result is None:
             return None
+        return self._registered_id(result)
+
+    def _registered_id(self, result: dict[str, Any]) -> str:
         record = self._record(result)
         task_id = record.get("task_id") or record.get("id")
-        return task_id if isinstance(task_id, str) and task_id else None
+        if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:
+            raise RuntimeError("invalid Grabowski request binding")
+        return task_id
 
     def cancel(self, external_id: str) -> dict[str, Any]:
         return self._record(self.tasks.grabowski_task_cancel(external_id))

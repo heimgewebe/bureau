@@ -6685,8 +6685,9 @@ class StateStore:
     def prepare_dispatch(
         self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None,
         validate_prepared: Callable[[], None] | None = None,
+        registration_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Only the transaction installing the first intent may call the executor."""
+        """Install the unique intent, optionally bound to a native pre-launch snapshot."""
         if system == PR_VERIFICATION_SYSTEM:
             raise legacy.StateError("PR publication binding requires native writer handoff")
         now = legacy.utc_now()
@@ -6717,7 +6718,8 @@ class StateStore:
             self.event(
                 connection,
                 "dispatch-prepared",
-                {"system": system, "request_id": row["dispatch_request_id"]},
+                {"system": system, "request_id": row["dispatch_request_id"],
+                 **({"registration_sha256": registration_sha256} if registration_sha256 else {})},
                 run_id,
             )
             # The winning transaction alone can prove that no send took place.
@@ -6727,6 +6729,21 @@ class StateStore:
             # Even a failed readback must roll back before the send right
             # becomes durable. No new database connection after commit.
             return self._run_on(connection, run_id)
+
+    def require_unsent_dispatch(self, run: dict[str, Any], digest: str) -> None:
+        """Check the original intent under the executor's still-held writer lock."""
+        with self.connect() as connection:
+            current = self._run_on(connection, run["run_id"])
+            events = connection.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND event_type='dispatch-prepared'",
+                (run["run_id"],),
+            ).fetchall()
+        expected = {"system": "grabowski-task", "request_id": run["dispatch_request_id"],
+                    "registration_sha256": digest}
+        if (len(events) != 1 or json.loads(events[0][0]) != expected
+                or current != run or current["external_state"] != "dispatching"
+                or current["external_id"] is not None or current.get("error") is not None):
+            raise legacy.StateError("no proof of unchanged registration; reconcile only")
 
     def mark_dispatch_uncertain(self, run_id: str, error: str) -> dict[str, Any]:
         now = legacy.utc_now()
@@ -8759,12 +8776,14 @@ class Dispatcher(legacy.Dispatcher):
         self, run_id: str, *, worker_id: str, expected_envelope_sha256: str,
         approval: ApprovalEvidence, validate_prepared: Callable[[], None] | None = None,
         verify_receipt: Callable[[str, dict[str, Any]], None] | None = None,
+        recover_unstarted: bool = False,
     ) -> dict[str, Any]:
         """Deliver this assignment only. Never select or claim another task.
 
         validate_prepared is a short, read-only local fence inside BEGIN IMMEDIATE.
-        A failure rolls back the intent. Once committed, only the winner may send.
-        A resumed process cannot infer non-delivery from an empty lookup.
+        A failure rolls back the intent. Recovery normally reads receipts only.
+        Opt-in local recovery additionally requires an identical task-store revision
+        and frozen handoff under Grabowski's native registration lock.
         """
         run = self.store.run(run_id)
         if (run["state"] not in legacy.ACTIVE_STATES or not worker_id
@@ -8788,34 +8807,48 @@ class Dispatcher(legacy.Dispatcher):
         if run.get("external_id"):
             external_id = run["external_id"]
             status = "existing"
-        elif run["external_system"] == system:
-            if run["external_state"] not in {"dispatching", "dispatch-uncertain"}:
-                raise legacy.StateError("unexpected external state; reconcile only")
-            try:
-                external_id = _dispatch_id(adapter.recover(request))
-            except _DISPATCH_ERRORS as exc:
-                raise legacy.StateError("dispatch binding missing; reconcile only") from exc
-            status = "recovered"
         else:
-            if self.enforce_runtime_gate and self._runtime_execution_truth()["execution_blocked"]:
-                raise legacy.StateError("runtime drift blocks dispatch")
-            self.store.prepare_dispatch(
-                run_id, system, handoff=handoff, validate_prepared=validate_prepared,
-            )
-            try:
-                external_id = _dispatch_id(adapter.dispatch(handoff))
-            except _DISPATCH_ERRORS as exc:
+            pending = run["external_system"] == system
+            external_id = None
+            if pending:
+                if run["external_state"] not in {"dispatching", "dispatch-uncertain"}:
+                    raise legacy.StateError("unexpected external state; reconcile only")
                 try:
-                    external_id = _dispatch_id(adapter.recover(request))
-                except _DISPATCH_ERRORS as recovery:
-                    reason = f"dispatch: {type(exc).__name__}, recovery: {type(recovery).__name__}"
-                    current = self.store.mark_dispatch_uncertain(run_id, reason)
-                    external_id = current["external_id"]
-                    if not external_id:
-                        raise legacy.StateError(
-                            f"external dispatch is uncertain ({reason}); reconcile only"
-                        ) from recovery
-            status = "started"
+                    found = adapter.recover(request)
+                    if found is not None:
+                        external_id = _dispatch_id(found)
+                except _DISPATCH_ERRORS as exc:
+                    raise legacy.StateError("dispatch binding missing; reconcile only") from exc
+                if external_id is None and (
+                    recover_unstarted is not True or run["external_state"] != "dispatching"
+                ):
+                    raise legacy.StateError("dispatch binding missing; reconcile only")
+            status = "recovered"
+            if external_id is None:
+                if (self.enforce_runtime_gate
+                        and self._runtime_execution_truth()["execution_blocked"]):
+                    raise legacy.StateError("runtime drift blocks dispatch")
+                window = nullcontext()
+                if recover_unstarted is True:
+                    from .grabowski_adapter import GrabowskiTaskAdapter
+
+                    if (type(adapter) is not GrabowskiTaskAdapter or validate_prepared is None
+                            or verify_receipt is None):
+                        raise legacy.StateError("guarded native registration required")
+                    window = adapter.registration_window(handoff)
+                with window as digest:
+                    if pending:
+                        if not digest or validate_prepared is None:
+                            raise legacy.StateError("registration proof missing")
+                        self.store.require_unsent_dispatch(run, digest)
+                        validate_prepared()
+                    else:
+                        self.store.prepare_dispatch(
+                            run_id, system, handoff=handoff, validate_prepared=validate_prepared,
+                            registration_sha256=digest,
+                        )
+                    external_id = self._send_prepared(adapter, run_id, handoff)
+                    status = "started"
         if verify_receipt is not None:
             verify_receipt(external_id, handoff)
         if status != "existing":
@@ -8825,6 +8858,23 @@ class Dispatcher(legacy.Dispatcher):
             "dispatch": {"status": status, "system": system, "external_id": external_id,
                          "approval": approved},
         }
+
+    def _send_prepared(self, adapter: Any, run_id: str, handoff: dict[str, Any]) -> str:
+        request = handoff["request_id"]
+        try:
+            external_id = _dispatch_id(adapter.dispatch(handoff))
+        except _DISPATCH_ERRORS as exc:
+            try:
+                external_id = _dispatch_id(adapter.recover(request))
+            except _DISPATCH_ERRORS as recovery:
+                reason = f"dispatch: {type(exc).__name__}, recovery: {type(recovery).__name__}"
+                current = self.store.mark_dispatch_uncertain(run_id, reason)
+                external_id = current["external_id"]
+                if not external_id:
+                    raise legacy.StateError(
+                        f"external dispatch is uncertain ({reason}); reconcile only"
+                    ) from recovery
+        return external_id
 
     def apply_active_scope(
         self, run_id: str, *, prior_snapshots: list[dict[str, Any]], **kwargs: Any,

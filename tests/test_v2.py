@@ -3787,6 +3787,84 @@ def test_grabowski_rejects_malformed_transport_record(record):
         GrabowskiTaskAdapter._record(record)
 
 
+def test_resume_requires_exact_unmodified_task_store(registry_factory, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from bureau.approval import explicit_operator_approval
+    from bureau.grabowski_adapter import GrabowskiTaskAdapter
+
+    root = registry_factory(1)
+    path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(path.read_text())
+    task["execution"].update(
+        mode="grabowski-task", argv=["/usr/bin/true"], resume_policy="never",
+        grabowski_resources=["repo:/tmp/test-repo"], preferred_host="heim-pc",
+    )
+    task["claims"][0]["isolation"] = "none"
+    path.write_text(json.dumps(task))
+    # No actual task execution. Reopen Bureau after the commit and before the send.
+    adapter = GrabowskiTaskAdapter.__new__(GrabowskiTaskAdapter)
+    version = {"contract_version": "1", "revision": "a" * 64}
+    adapter.tasks = SimpleNamespace(
+        TASK_DB=path, TASK_RECONCILE_CANDIDATE_STATES=("launching",),
+        _task_mutation_lock=nullcontext, _task_readonly_snapshot=nullcontext,
+        _task_reconcile_revision_contract=lambda db: version,
+    )
+    monkeypatch.setattr(adapter, "recover", Mock(return_value=None))
+    send = Mock(return_value="external-1")
+    monkeypatch.setattr(adapter, "dispatch", send)
+    adapters = AdapterRegistry([adapter])
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, adapters)
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    rid = run["run_id"]
+    guard, verify = Mock(), Mock()
+    args = dict(
+        worker_id="worker", expected_envelope_sha256=run["envelope_sha256"],
+        approval=explicit_operator_approval(
+            source="test", approved=True, reviewer="worker", reference=rid,
+            task_id=run["task_id"], scope="agent_dispatch",
+        ),
+        validate_prepared=guard, verify_receipt=verify, recover_unstarted=True,
+    )
+    monkeypatch.setattr(dispatcher, "_send_prepared", Mock(side_effect=SystemExit))
+    with pytest.raises(SystemExit):
+        dispatcher.dispatch_run(rid, **args)
+    assert store.run(rid)["external_state"] == "dispatching"
+    _, reopened, successor = setup(root, tmp_path, monkeypatch, adapters)
+    # A missing lookup cannot open the recovery path by itself.
+    with pytest.raises(StateError, match="dispatch binding missing"):
+        successor.dispatch_run(rid, **dict(args, recover_unstarted=False))
+    version["revision"] = "b" * 64
+    with pytest.raises(StateError, match="unchanged registration"):
+        successor.dispatch_run(rid, **args)
+    version["revision"] = "a" * 64
+    guard.side_effect = StateError("workspace changed")
+    with pytest.raises(StateError, match="workspace changed"):
+        successor.dispatch_run(rid, **args)
+    guard.side_effect = None
+    send.assert_not_called()
+    assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "started"
+    assert reopened.run(rid)["external_id"] == "external-1"
+    assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "existing"
+    send.assert_called_once()
+    assert verify.call_count == 2
+
+
+def test_malformed_grabowski_receipt_is_not_an_absent_registration():
+    from unittest.mock import Mock
+
+    from bureau.grabowski_adapter import GrabowskiTaskAdapter
+
+    adapter = GrabowskiTaskAdapter.__new__(GrabowskiTaskAdapter)
+    adapter.tasks = Mock()
+    for payload in ({}, {"task_id": 42}, {"task": {"task_id": " "}}):
+        adapter.tasks.grabowski_task_find_by_request_id.return_value = payload
+        with pytest.raises(RuntimeError, match="invalid Grabowski request binding"):
+            adapter.recover("request")
+
+
 def test_dispatch_precommit_rollback_and_resume(registry_factory, tmp_path, monkeypatch):
     from unittest.mock import patch
 

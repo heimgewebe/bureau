@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -253,6 +254,39 @@ class GrabowskiTaskAdapter:
             raise RuntimeError("invalid Grabowski task record")
         return value.get("task", value)
 
+    @contextmanager
+    def registration_window(self, handoff: dict[str, Any]):
+        """Hold Grabowski's own reentrant task writer through registration.
+
+        A native launch persists 'launching' before lease adoption or execution.
+        The schema-checked trigger changes the revision on that very insert.
+        An unrelated task change can conservatively prevent recovery too.
+        """
+        tasks = self.tasks
+        if (isinstance(tasks, _NixTasksBridge) or handoff.get("host") != "heim-pc"
+                or handoff.get("policy") != "autonomous"
+                or handoff.get("resume_policy") != "never"
+                or handoff.get("request_id") != handoff["run_id"] + ":dispatch-1"
+                or not handoff.get("resource_keys") or not handoff.get("argv")
+                or handoff["argv"][0] == RUNTIME_REFRESH_EXECUTOR_COMMAND
+                or "launching" not in tasks.TASK_RECONCILE_CANDIDATE_STATES):
+            raise RuntimeError("no local registration proof for this dispatch")
+        with tasks._task_mutation_lock():
+            with tasks._task_readonly_snapshot() as db:
+                version = tasks._task_reconcile_revision_contract(db)
+                if (not version or version.get("contract_version") != "1"
+                        or not re.fullmatch("[a-f0-9]{64}", version["revision"])):
+                    raise RuntimeError("unverified task revision")
+                path = tasks.TASK_DB
+                info = path.stat()
+                proof = [str(path), info.st_dev, info.st_ino, version, handoff]
+                digest = hashlib.sha256(
+                    json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+            if self.recover(handoff["request_id"]) is not None:
+                raise RuntimeError("registration already present; read back the original")
+            yield digest
+
     def dispatch(self, request: dict[str, Any]) -> str:
         start = self.tasks.grabowski_task_start
         argv = list(request["argv"])
@@ -302,7 +336,9 @@ class GrabowskiTaskAdapter:
             return None
         record = self._record(result)
         task_id = record.get("task_id") or record.get("id")
-        return task_id if isinstance(task_id, str) and task_id else None
+        if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:
+            raise RuntimeError("invalid Grabowski request binding")
+        return task_id
 
     def cancel(self, external_id: str) -> dict[str, Any]:
         return self._record(self.tasks.grabowski_task_cancel(external_id))

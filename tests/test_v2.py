@@ -12231,7 +12231,9 @@ def test_exact_voluntary_return_never_closes_a_changed_assignment(
     for change in ({"attempt": True}, {"attempt": 2}, {"worker_id": "foreign"},
                    {"reservations": []}, {"heartbeat_at": "old"}, {"envelope_sha256": "0"*64}):
         with pytest.raises(StateError, match="unstarted assignment changed"):
-            fail_run(store, rid, "no effects", "cancelled", expected_assignment={**before, **change})
+            fail_run(
+                store, rid, "no effects", "cancelled", expected_assignment={**before, **change},
+            )
     assert store.run(rid) == before
     result = fail_run(store, rid, "no effects", "cancelled", expected_assignment=before)
     assert result["state"] == "cancelled"

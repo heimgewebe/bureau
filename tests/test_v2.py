@@ -3788,7 +3788,8 @@ def test_grabowski_rejects_malformed_transport_record(record):
 
 
 @pytest.mark.parametrize("drift", [
-    "none", "before", "at_start", "reservation", "registered_nix", "registered_local",
+    "none", "before", "at_start", "reservation", "direct_reservation",
+    "registered_nix", "registered_local",
 ])
 def test_checkout_nix_resume_only_original_prepared_run(
     registry_factory, tmp_path, monkeypatch, drift,
@@ -3841,7 +3842,7 @@ sys.modules["grabowski_tasks"] = types.SimpleNamespace(
     adapter.tasks = native._NixTasksBridge(Path(sys.executable))
     adapters = AdapterRegistry([adapter])
     _, store, dispatcher = setup(root, tmp_path, monkeypatch, adapters)
-    if drift == "reservation":
+    if drift in {"reservation", "direct_reservation"}:
         call = adapter.tasks._call
 
         def change(method, *args, **kwargs):
@@ -3852,8 +3853,26 @@ sys.modules["grabowski_tasks"] = types.SimpleNamespace(
             return result
 
         monkeypatch.setattr(adapter.tasks, "_call", change)
-        with pytest.raises(StateError, match="checkout assignment changed"):
-            dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+        if drift == "direct_reservation":
+            from bureau.approval import explicit_operator_approval
+
+            row = dispatcher.claim_next("worker", ("repository",))["run"]
+            rid = row["run_id"]
+            # The direct caller checks its own policy. Bureau must compare
+            # reservations even when no checkout-specific callback is present.
+            approval = explicit_operator_approval(
+                source="direct", approved=True, reviewer="worker", reference=rid,
+                task_id=row["task_id"], scope="agent_dispatch",
+            )
+            with pytest.raises(StateError, match="assignment changed"):
+                dispatcher.dispatch_run(
+                    rid, worker_id="worker", expected_envelope_sha256=row["envelope_sha256"],
+                    approval=approval, recover_unstarted=True, validate_prepared=lambda: None,
+                    verify_receipt=lambda external, actual: None,
+                )
+        else:
+            with pytest.raises(StateError, match="assignment changed"):
+                dispatcher.checkout_next("worker", ("repository",), dispatch=True)
         run, = store.list_runs()
         assert run["external_system"] is None and not sent.exists()
         return

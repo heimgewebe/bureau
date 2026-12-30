@@ -6696,6 +6696,7 @@ class StateStore:
     def prepare_dispatch(
         self, run_id: str, system: str, *, handoff: dict[str, Any] | None = None,
         validate_prepared: Callable[[], None] | None = None,
+        expected_assignment: dict[str, Any] | None = None,
         registration_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Install the unique intent, optionally bound to a native pre-launch snapshot."""
@@ -6711,6 +6712,14 @@ class StateStore:
             fields = ("external_id", "external_system", "external_state")
             if any(row[k] is not None for k in fields):
                 raise legacy.StateError("dispatch already prepared or bound; reconcile only")
+            if expected_assignment is not None:
+                # The direct guarded API and checkout share the same CAS.
+                # A caller's policy callback cannot replace this comparison.
+                current = self._run_on(connection, run_id)
+                if (current.get("error") is not None
+                        or self._dispatch_binding(current)
+                        != self._dispatch_binding(expected_assignment)):
+                    raise legacy.StateError("dispatch assignment changed before preparation")
             if handoff is not None and (
                 not row["dispatch_request_id"]
                 or handoff.get("request_id") != row["dispatch_request_id"]
@@ -8940,6 +8949,7 @@ class Dispatcher(legacy.Dispatcher):
                             self.store.prepare_dispatch(
                                 run_id, system, handoff=handoff,
                                 validate_prepared=validate_prepared,
+                                expected_assignment=run,
                                 registration_sha256=digest,
                             )
                         external_id = self._send_prepared(

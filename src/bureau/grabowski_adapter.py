@@ -32,7 +32,7 @@ import sys
 request = json.load(sys.stdin)
 method = request["method"]
 allowed = {
-    "_probe",
+    "_probe", "registration_snapshot", "start_if_unregistered",
     "grabowski_task_start",
     "grabowski_task_find_by_request_id",
     "grabowski_task_status",
@@ -45,6 +45,31 @@ with contextlib.redirect_stdout(io.StringIO()):
     import grabowski_tasks
     if method == "_probe":
         result = {"python": list(sys.version_info[:2])}
+    elif method in ("registration_snapshot", "start_if_unregistered"):
+        # In a separate Nix interpreter the parent cannot retain the flock.
+        # Compare the same snapshot inside the actual child launch lock.
+        import hashlib
+        import re
+        handoff, expected = request["args"]
+        with grabowski_tasks._task_mutation_lock():
+            with grabowski_tasks._task_readonly_snapshot() as db:
+                version = grabowski_tasks._task_reconcile_revision_contract(db)
+                if (not version or version.get("contract_version") != "1"
+                        or not re.fullmatch("[a-f0-9]{64}", version["revision"])
+                        or "launching" not in grabowski_tasks.TASK_RECONCILE_CANDIDATE_STATES):
+                    raise RuntimeError("unverified task revision")
+                path = grabowski_tasks.TASK_DB
+                info = path.stat()
+                proof = [str(path), info.st_dev, info.st_ino, version, handoff]
+                result = hashlib.sha256(
+                    json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+            if grabowski_tasks.grabowski_task_find_by_request_id(handoff["request_id"]) is not None:
+                raise RuntimeError("registration already present")
+            if method == "start_if_unregistered":
+                if not expected or result != expected:
+                    raise RuntimeError("task registration changed")
+                result = grabowski_tasks.grabowski_task_start(**request["kwargs"])
     elif method == "grabowski_task_find_by_request_id" and not hasattr(
         grabowski_tasks, method
     ):
@@ -254,6 +279,16 @@ class GrabowskiTaskAdapter:
             raise RuntimeError("invalid Grabowski task record")
         return value.get("task", value)
 
+    @staticmethod
+    def registration_supported(handoff: dict[str, Any]) -> bool:
+        return bool(
+            handoff.get("host") == "heim-pc" and handoff.get("policy") == "autonomous"
+            and handoff.get("resume_policy") == "never"
+            and handoff.get("request_id") == handoff["run_id"] + ":dispatch-1"
+            and handoff.get("resource_keys") and handoff.get("argv")
+            and handoff["argv"][0] != RUNTIME_REFRESH_EXECUTOR_COMMAND
+        )
+
     @contextmanager
     def registration_window(self, handoff: dict[str, Any]):
         """Hold Grabowski's own reentrant task writer through registration.
@@ -263,13 +298,16 @@ class GrabowskiTaskAdapter:
         An unrelated task change can conservatively prevent recovery too.
         """
         tasks = self.tasks
-        if (isinstance(tasks, _NixTasksBridge) or handoff.get("host") != "heim-pc"
-                or handoff.get("policy") != "autonomous"
-                or handoff.get("resume_policy") != "never"
-                or handoff.get("request_id") != handoff["run_id"] + ":dispatch-1"
-                or not handoff.get("resource_keys") or not handoff.get("argv")
-                or handoff["argv"][0] == RUNTIME_REFRESH_EXECUTOR_COMMAND
-                or "launching" not in tasks.TASK_RECONCILE_CANDIDATE_STATES):
+        if not self.registration_supported(handoff):
+            raise RuntimeError("no local registration proof for this dispatch")
+        if isinstance(tasks, _NixTasksBridge):
+            digest = tasks._call("registration_snapshot", handoff, None)
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise RuntimeError("invalid native registration snapshot")
+            yield digest
+            return
+        if ("launching" not in tasks.TASK_RECONCILE_CANDIDATE_STATES
+                or not callable(getattr(tasks, "grabowski_task_find_by_request_id", None))):
             raise RuntimeError("no local registration proof for this dispatch")
         with tasks._task_mutation_lock():
             with tasks._task_readonly_snapshot() as db:
@@ -287,7 +325,7 @@ class GrabowskiTaskAdapter:
                 raise RuntimeError("registration already present; read back the original")
             yield digest
 
-    def dispatch(self, request: dict[str, Any]) -> str:
+    def dispatch(self, request: dict[str, Any], *, registration: str | None = None) -> str:
         start = self.tasks.grabowski_task_start
         argv = list(request["argv"])
         reserved = bool(argv) and argv[0] == RUNTIME_REFRESH_EXECUTOR_COMMAND
@@ -321,7 +359,12 @@ class GrabowskiTaskAdapter:
             for key in ("origin_ref", "request_id"):
                 if key in parameters and key in request:
                     kwargs[key] = request[key]
-        result = self._record(start(**kwargs))
+        if registration is not None and isinstance(self.tasks, _NixTasksBridge):
+            result = self._record(self.tasks._call(
+                "start_if_unregistered", request, registration, **kwargs,
+            ))
+        else:
+            result = self._record(start(**kwargs))
         task_id = result.get("task_id") or result.get("id")
         if not isinstance(task_id, str) or not task_id:
             raise RuntimeError("Grabowski did not return a task id")

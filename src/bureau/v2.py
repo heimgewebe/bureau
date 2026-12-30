@@ -6731,7 +6731,7 @@ class StateStore:
             return self._run_on(connection, run_id)
 
     def require_unsent_dispatch(self, run: dict[str, Any], digest: str) -> None:
-        """Check the original intent under the executor's still-held writer lock."""
+        """Compare the durable intent. The executor must also guard registration."""
         with self.connect() as connection:
             current = self._run_on(connection, run["run_id"])
             events = connection.execute(
@@ -6740,8 +6740,19 @@ class StateStore:
             ).fetchall()
         expected = {"system": "grabowski-task", "request_id": run["dispatch_request_id"],
                     "registration_sha256": digest}
+
+        # A concurrent heartbeat advances timestamps without transferring
+        # authority. Compare all assignment and dispatch fields and treat
+        # reservations as an unordered collection, retaining multiplicity.
+        def binding(snapshot):
+            return (
+                {k: v for k, v in snapshot.items()
+                 if k not in {"heartbeat_at", "updated_at", "reservations"}},
+                sorted(tuple(sorted(r.items())) for r in snapshot["reservations"]),
+            )
+
         if (len(events) != 1 or json.loads(events[0][0]) != expected
-                or current != run or current["external_state"] != "dispatching"
+                or binding(current) != binding(run) or current["external_state"] != "dispatching"
                 or current["external_id"] is not None or current.get("error") is not None):
             raise legacy.StateError("no proof of unchanged registration; reconcile only")
 
@@ -8698,7 +8709,18 @@ class Dispatcher(legacy.Dispatcher):
         base_dir: Path | None = None,
         dispatch: bool = False,
         resource: str | None = None,
+        *, resume_dispatch: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
+        if resume_dispatch is not None:
+            if not dispatch or base_dir or resource or capabilities or kind != "interactive-agent":
+                raise legacy.StateError("exact dispatch resume cannot select new work")
+            rid, expected = resume_dispatch
+            run = self.store.run(rid)
+            if (not worker_id or run["worker_id"] != worker_id
+                    or run["envelope_sha256"] != expected
+                    or run["external_system"] != "grabowski-task"):
+                raise legacy.StateError("no matching prepared dispatch")
+            return self._dispatch_checkout(run, worker_id)
         self._validate_resource_filter(resource)
         runtime_truth = self._runtime_execution_truth()
         runtime_stop = self._runtime_execution_stop(
@@ -8751,11 +8773,11 @@ class Dispatcher(legacy.Dispatcher):
         if brief_gate is not None:
             result["agent_brief"] = {**brief_gate, "status": "valid"}
         if dispatch:
-            dispatch_evidence = explicit_operator_approval(
-                source="cli --dispatch", approved=True, reviewer=worker_id,
-                reference=run["run_id"], task_id=run["task_id"], scope="agent_dispatch",
-            )
             if task.mode != "grabowski-task":
+                dispatch_evidence = explicit_operator_approval(
+                    source="cli --dispatch", approved=True, reviewer=worker_id,
+                    reference=run["run_id"], task_id=run["task_id"], scope="agent_dispatch",
+                )
                 result["dispatch"] = {
                     "status": "not-applicable",
                     "mode": task.mode,
@@ -8765,22 +8787,58 @@ class Dispatcher(legacy.Dispatcher):
                     ),
                 }
             else:
-                result.update(self.dispatch_run(
-                    run["run_id"], worker_id=worker_id,
-                    expected_envelope_sha256=run["envelope_sha256"],
-                    approval=dispatch_evidence,
-                ))
+                result.update(self._dispatch_checkout(run, worker_id))
         return result
+
+    def _dispatch_checkout(self, run: dict[str, Any], worker_id: str) -> dict[str, Any]:
+        from .grabowski_adapter import GrabowskiTaskAdapter
+
+        rid = run["run_id"]
+        handoff = grabowski_handoff(self.registry, self.store, rid)
+        adapter = self.adapters.get("grabowski-task")
+        guarded = type(adapter) is GrabowskiTaskAdapter and adapter.registration_supported(handoff)
+
+        def validate() -> None:
+            # Read the committed pre-state on a separate connection. No Git,
+            # external adapter or write is allowed inside the preparation.
+            from .read_only_state import ReadOnlyStateStore
+
+            current = ReadOnlyStateStore(self.store.path).run(rid)
+            if (current["worker_id"] != worker_id or current["attempt"] != run["attempt"]
+                    or current["state"] != run["state"]
+                    or current["workspace_path"] != run["workspace_path"]
+                    or current["workspace_branch"] != run["workspace_branch"]
+                    or current["envelope_sha256"] != run["envelope_sha256"]
+                    or current["external_state"] != run["external_state"]
+                    or current["external_id"] is not None):
+                raise legacy.StateError("checkout assignment changed")
+
+        def verify(external_id: str, actual: dict[str, Any]) -> None:
+            if actual != handoff or adapter.recover(handoff["request_id"]) != external_id:
+                raise legacy.StateError("checkout receipt changed")
+
+        return self.dispatch_run(
+            rid, worker_id=worker_id, expected_envelope_sha256=run["envelope_sha256"],
+            approval=explicit_operator_approval(
+                source="cli --dispatch", approved=True, reviewer=worker_id,
+                reference=rid, task_id=run["task_id"], scope="agent_dispatch",
+            ),
+            validate_prepared=validate if guarded else None,
+            verify_receipt=verify if guarded else None,
+            recover_unstarted=guarded, _checkout=True,
+        )
 
     def dispatch_run(
         self, run_id: str, *, worker_id: str, expected_envelope_sha256: str,
         approval: ApprovalEvidence, validate_prepared: Callable[[], None] | None = None,
         verify_receipt: Callable[[str, dict[str, Any]], None] | None = None,
-        recover_unstarted: bool = False,
+        recover_unstarted: bool = False, _checkout: bool = False,
     ) -> dict[str, Any]:
         """Deliver this assignment only. Never select or claim another task.
 
-        validate_prepared is a short, read-only local fence inside BEGIN IMMEDIATE.
+        validate_prepared must be local and read-only. Initial preparation calls
+        it after UPDATE inside BEGIN IMMEDIATE. External WAL readers see the
+        committed pre-state. Recovery calls it against committed dispatching.
         A failure rolls back the intent. Recovery normally reads receipts only.
         Opt-in local recovery additionally requires an identical task-store revision
         and frozen handoff under Grabowski's native registration lock.
@@ -8828,6 +8886,22 @@ class Dispatcher(legacy.Dispatcher):
                 if (self.enforce_runtime_gate
                         and self._runtime_execution_truth()["execution_blocked"]):
                     raise legacy.StateError("runtime drift blocks dispatch")
+                # Receipt recovery must still work after loss of the checkout.
+                # Only a new send needs the frozen task's actual worktree.
+                envelope = _claim_bound_envelope(self.store, run_id, expected_envelope_sha256)
+                task = _task_from_authoritative_spec(envelope["task"], run["task_sha256"])
+                if _task_uses_worktree_workspace(task):
+                    path = run["workspace_path"]
+                    if not path or handoff["cwd"] != path or not run["workspace_branch"]:
+                        raise legacy.StateError("isolated workspace not prepared")
+                    workspace = Path(path)
+                    repo = Path(task.execution["working_repository"]).expanduser().resolve()
+                    if (workspace.name != run_id or workspace.resolve() != workspace
+                            or not workspace.is_dir() or workspace == repo
+                            or workspace not in _worktree_paths(repo)
+                            or _git(workspace, "branch", "--show-current").stdout.strip()
+                            != run["workspace_branch"]):
+                        raise legacy.StateError("isolated workspace binding changed")
                 window = nullcontext()
                 if recover_unstarted is True:
                     from .grabowski_adapter import GrabowskiTaskAdapter
@@ -8836,7 +8910,15 @@ class Dispatcher(legacy.Dispatcher):
                             or verify_receipt is None):
                         raise legacy.StateError("guarded native registration required")
                     window = adapter.registration_window(handoff)
-                with window as digest:
+                with window as registration:
+                    digest = None
+                    if registration:
+                        # An ordinary checkout must never inherit the right to
+                        # replay a caller with different validation (e.g. Penny).
+                        digest = hashlib.sha256(json.dumps([
+                            "checkout-next" if _checkout else "guarded-caller",
+                            worker_id, run["attempt"], registration,
+                        ], separators=(",", ":")).encode()).hexdigest()
                     if pending:
                         if not digest or validate_prepared is None:
                             raise legacy.StateError("registration proof missing")
@@ -8847,7 +8929,9 @@ class Dispatcher(legacy.Dispatcher):
                             run_id, system, handoff=handoff, validate_prepared=validate_prepared,
                             registration_sha256=digest,
                         )
-                    external_id = self._send_prepared(adapter, run_id, handoff)
+                    external_id = self._send_prepared(
+                        adapter, run_id, handoff, registration=registration,
+                    )
                     status = "started"
         if verify_receipt is not None:
             verify_receipt(external_id, handoff)
@@ -8859,10 +8943,15 @@ class Dispatcher(legacy.Dispatcher):
                          "approval": approved},
         }
 
-    def _send_prepared(self, adapter: Any, run_id: str, handoff: dict[str, Any]) -> str:
+    def _send_prepared(
+        self, adapter: Any, run_id: str, handoff: dict[str, Any], *, registration: str | None,
+    ) -> str:
         request = handoff["request_id"]
         try:
-            external_id = _dispatch_id(adapter.dispatch(handoff))
+            if registration:
+                external_id = _dispatch_id(adapter.dispatch(handoff, registration=registration))
+            else:
+                external_id = _dispatch_id(adapter.dispatch(handoff))
         except _DISPATCH_ERRORS as exc:
             try:
                 external_id = _dispatch_id(adapter.recover(request))

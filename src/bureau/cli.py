@@ -500,6 +500,10 @@ def parser() -> argparse.ArgumentParser:
     checkout.add_argument("--resource")
     checkout.add_argument("--base-dir")
     checkout.add_argument("--dispatch", action="store_true")
+    checkout.add_argument(
+        "--resume-dispatch", nargs=2, metavar=("RUN", "ENVELOPE_SHA256"),
+        help="Resume only the named prepared checkout with --dispatch, never claim another task",
+    )
     sub.add_parser("runs")
     run = sub.add_parser("run")
     run.add_argument("run_id")
@@ -2456,6 +2460,7 @@ def main(argv: list[str] | None = None) -> int:
                     base,
                     args.dispatch,
                     resource=args.resource,
+                    resume_dispatch=args.resume_dispatch,
                 )
                 if value.get("status") == "runtime-drift-blocked":
                     emit(value, args.json)

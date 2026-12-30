@@ -3787,6 +3787,154 @@ def test_grabowski_rejects_malformed_transport_record(record):
         GrabowskiTaskAdapter._record(record)
 
 
+@pytest.mark.parametrize("drift", ["none", "before", "at_start"])
+def test_checkout_nix_resume_only_original_prepared_run(
+    registry_factory, tmp_path, monkeypatch, drift,
+):
+    import sys
+    from unittest.mock import Mock
+
+    from bureau import grabowski_adapter as native
+
+    root = registry_factory(1)
+    path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(path.read_text())
+    task["execution"].update(
+        mode="grabowski-task", argv=["/usr/bin/true"], resume_policy="never",
+        grabowski_resources=["repo:/tmp/test-repo"], preferred_host="heim-pc",
+    )
+    task["claims"][0]["isolation"] = "none"
+    path.write_text(json.dumps(task))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"source_commit": "b" * 40}))
+    monkeypatch.setenv("BUREAU_RUNTIME_MANIFEST", str(manifest))
+    revision = tmp_path / "revision"
+    revision.write_text("a" * 64)
+    sent = tmp_path / "sent"
+    # Run the actual isolated bridge in distinct Python processes. Replace
+    # only Grabowski's task backend. No real command is ever executed.
+    fixture = f"""
+import sys, types
+from pathlib import Path
+from contextlib import nullcontext
+revision = Path({str(revision)!r})
+sent = Path({str(sent)!r})
+def start(**kwargs):
+    with sent.open("x") as fh:
+        fh.write(kwargs["operation_identity"]["purpose"])
+    revision.write_text("c" * 64)
+    raise RuntimeError("lost reply after registration")
+sys.modules["grabowski_tasks"] = types.SimpleNamespace(
+    TASK_DB=revision, TASK_RECONCILE_CANDIDATE_STATES=("launching",),
+    _task_readonly_snapshot=nullcontext, _task_mutation_lock=nullcontext,
+    _task_reconcile_revision_contract=lambda db: dict(
+        contract_version="1", revision=revision.read_text()),
+    grabowski_task_find_by_request_id=lambda rid: (
+        dict(task_id="bound") if sent.exists() else None),
+    grabowski_task_start=start,
+)
+"""
+    monkeypatch.setattr(native, "_TASK_WORKER", fixture + native._TASK_WORKER)
+    adapter = native.GrabowskiTaskAdapter.__new__(native.GrabowskiTaskAdapter)
+    adapter.tasks = native._NixTasksBridge(Path(sys.executable))
+    adapters = AdapterRegistry([adapter])
+    _, store, dispatcher = setup(root, tmp_path, monkeypatch, adapters)
+    monkeypatch.setattr(dispatcher, "_send_prepared", Mock(side_effect=SystemExit))
+    with pytest.raises(SystemExit):
+        dispatcher.checkout_next("worker", ("repository",), dispatch=True)
+    run, = store.list_runs()
+    rid = run["run_id"]
+    assert run["external_state"] == "dispatching" and not sent.exists()
+    _, reopened, successor = setup(root, tmp_path, monkeypatch, adapters)
+    monkeypatch.setattr(successor, "claim_next", Mock(side_effect=AssertionError))
+    with pytest.raises(StateError, match="no matching prepared"):
+        successor.checkout_next("worker", (), dispatch=True, resume_dispatch=(rid, "0" * 64))
+    resume = (rid, run["envelope_sha256"])
+    if drift == "at_start":
+        call = adapter.tasks._call
+
+        def race(method, *args, **kwargs):
+            if method == "start_if_unregistered":
+                revision.write_text("e" * 64)
+            return call(method, *args, **kwargs)
+
+        monkeypatch.setattr(adapter.tasks, "_call", race)
+        with pytest.raises(StateError, match="uncertain"):
+            successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+        assert not sent.exists()
+        with pytest.raises(StateError, match="binding missing"):
+            successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+        assert not sent.exists()
+        return
+    if drift == "before":
+        revision.write_text("d" * 64)
+        with pytest.raises(StateError, match="unchanged registration"):
+            successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+        assert not sent.exists()
+        return
+    store.heartbeat(rid, "worker")
+    first = successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+    assert first["dispatch"]["external_id"] == "bound"
+    assert sent.read_text() == "bureau-dispatch:" + run["dispatch_request_id"]
+    second = successor.checkout_next("worker", (), dispatch=True, resume_dispatch=resume)
+    assert second["dispatch"]["status"] == "existing"
+    assert len(reopened.list_runs()) == 1
+
+
+@pytest.mark.parametrize("by_claim", [True, False])
+def test_isolated_dispatch_requires_registered_workspace(
+    registry_factory, tmp_path, monkeypatch, by_claim,
+):
+    from bureau.approval import explicit_operator_approval
+
+    root = registry_factory(1)
+    path = next((root / "registry/tasks").glob("*.json"))
+    task = json.loads(path.read_text())
+    task["execution"].update(
+        mode="grabowski-task", argv=["/usr/bin/true"], cwd=str(root),
+        working_repository=str(root), grabowski_resources=["repo:/tmp/test-repo"],
+    )
+    task["claims"][0]["isolation"] = "worktree" if by_claim else "none"
+    if not by_claim:
+        task["claims"] = []
+        task["execution"]["workspace_isolation"] = "worktree"
+        task["execution"]["grabowski_resources"] = [f"path:{root / 'component'}"]
+    path.write_text(json.dumps(task))
+    for args in (["init", "-b", "main"], ["add", "."],
+                 ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                  "commit", "-m", "base"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    adapter = FakeAdapter()
+    registry, store, dispatcher = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
+    run = dispatcher.claim_next("worker", ("repository",))["run"]
+    rid = run["run_id"]
+    args = dict(worker_id="worker", expected_envelope_sha256=run["envelope_sha256"],
+                approval=explicit_operator_approval(
+                    source="test", approved=True, reviewer="worker", reference=rid,
+                    task_id=run["task_id"], scope="agent_dispatch",
+                ))
+    with pytest.raises(StateError, match="isolated workspace"):
+        dispatcher.dispatch_run(rid, **args)
+    assert store.run(rid)["external_state"] is None
+    assert not adapter.dispatched
+    prepared = bureau_v2.create_workspace(registry, store, rid, tmp_path / "worktrees")
+    workspace = Path(prepared["workspace_path"])
+    assert workspace != root
+    git_output(workspace, "switch", "--detach")
+    with pytest.raises(StateError, match="isolated workspace binding changed"):
+        dispatcher.dispatch_run(rid, **args)
+    assert not adapter.dispatched
+    git_output(workspace, "switch", prepared["workspace_branch"])
+    result = dispatcher.dispatch_run(rid, **args)
+    assert result["dispatch"]["status"] == "started"
+    assert len(adapter.dispatched) == 1
+    assert adapter.dispatched[0]["cwd"] == str(workspace)
+    # Loss of the checkout after a send must not hide an existing binding.
+    workspace.rename(tmp_path / "moved")
+    assert dispatcher.dispatch_run(rid, **args)["dispatch"]["status"] == "existing"
+    assert len(adapter.dispatched) == 1
+
+
 def test_resume_requires_exact_unmodified_task_store(registry_factory, tmp_path, monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -3809,6 +3957,7 @@ def test_resume_requires_exact_unmodified_task_store(registry_factory, tmp_path,
     version = {"contract_version": "1", "revision": "a" * 64}
     adapter.tasks = SimpleNamespace(
         TASK_DB=path, TASK_RECONCILE_CANDIDATE_STATES=("launching",),
+        grabowski_task_find_by_request_id=Mock(return_value=None),
         _task_mutation_lock=nullcontext, _task_readonly_snapshot=nullcontext,
         _task_reconcile_revision_contract=lambda db: version,
     )
@@ -3845,6 +3994,20 @@ def test_resume_requires_exact_unmodified_task_store(registry_factory, tmp_path,
         successor.dispatch_run(rid, **args)
     guard.side_effect = None
     send.assert_not_called()
+    # A heartbeat between the caller snapshot and lock acquisition must not
+    # invalidate a still-identical registration. A worker change must.
+    with pytest.raises(StateError, match="assignment changed"):
+        successor.dispatch_run(rid, **dict(args, worker_id="other"))
+
+    @contextmanager
+    def registration_after_heartbeat():
+        before = reopened.run(rid)["heartbeat_at"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(store.heartbeat, rid, "worker").result(timeout=5)
+        assert reopened.run(rid)["heartbeat_at"] != before
+        yield
+
+    adapter.tasks._task_mutation_lock = registration_after_heartbeat
     assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "started"
     assert reopened.run(rid)["external_id"] == "external-1"
     assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "existing"

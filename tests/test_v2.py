@@ -829,6 +829,24 @@ def test_reconcile_reports_missing_adapter(registry_factory, tmp_path, monkeypat
     assert store.run(run["run_id"])["state"] == "running"
 
 
+def test_reconcile_uses_fresh_heartbeat_before_orphaning(registry_factory, tmp_path, monkeypatch):
+    _registry, store, dispatcher = setup(registry_factory(1), tmp_path, monkeypatch)
+    rid = dispatcher.claim_next("first", ("repository",))["run"]["run_id"]
+    immediate = store.immediate
+    with immediate() as db:
+        db.execute("UPDATE runs SET heartbeat_at='2000-01-01T00:00:00Z' WHERE run_id=?", (rid,))
+
+    def advance():
+        with immediate() as db:
+            db.execute("UPDATE runs SET heartbeat_at=? WHERE run_id=?", (legacy.utc_now(), rid))
+        return immediate()
+
+    monkeypatch.setattr(store, "immediate", advance)
+    result = dispatcher.reconcile(60)
+    assert result["orphaned"] == result["unobserved"] == []
+    assert store.run(rid)["reservations"]
+
+
 def test_claim_next_reconciles_orphan_automatically(registry_factory, tmp_path, monkeypatch):
     _registry, store, dispatcher = setup(registry_factory(1), tmp_path, monkeypatch)
     first = dispatcher.claim_next("first", ("repository",))["run"]
@@ -12227,9 +12245,14 @@ def test_reconcile_observes_without_writer_and_discards_drift(
     monkeypatch.setattr(adapter, "observe", competing_observation)
     result = dispatcher.reconcile(1)
     assert wrote == [rid]
-    assert result["terminal"] == result["refreshed"] == []
-    assert result["unobserved"][0]["reason"] == "assignment changed during reconciliation"
-    assert store.run(rid)["reservations"]
+    if change == "heartbeat":
+        assert result["terminal"] == [rid]
+        assert result["unobserved"] == []
+        assert not store.run(rid)["reservations"]
+    else:
+        assert result["terminal"] == result["refreshed"] == []
+        assert result["unobserved"][0]["reason"] == "assignment changed during reconciliation"
+        assert store.run(rid)["reservations"]
     assert adapter.dispatched == []
 
 
@@ -12266,8 +12289,9 @@ def test_reconcile_releases_bureau_before_waiting_for_task_lock(
     assert adapter.dispatched == []
 
 
+@pytest.mark.parametrize("heartbeat", [False, True])
 def test_reconcile_recovery_rechecks_before_binding(
-    registry_factory, tmp_path, monkeypatch,
+    registry_factory, tmp_path, monkeypatch, heartbeat,
 ):
     adapter = FakeAdapter()
     store, dispatcher, run = stale_bound_run(
@@ -12281,13 +12305,21 @@ def test_reconcile_recovery_rechecks_before_binding(
         with store.connect() as other:
             other.execute("PRAGMA busy_timeout=0")
             other.execute("BEGIN IMMEDIATE")
-            other.execute("UPDATE runs SET external_id='winner' WHERE run_id=?", (rid,))
-        return "stale"
+            if heartbeat:
+                other.execute("UPDATE runs SET heartbeat_at=?, updated_at=? WHERE run_id=?",
+                              (legacy.utc_now(), legacy.utc_now(), rid))
+            else:
+                other.execute("UPDATE runs SET external_id='winner' WHERE run_id=?", (rid,))
+        return "recovered-id"
 
     monkeypatch.setattr(adapter, "recover", recover)
     result = dispatcher.reconcile(1)
-    assert result["recovered"] == result["refreshed"] == []
-    assert store.run(rid)["external_id"] == "winner"
+    if heartbeat:
+        assert result["recovered"] == [rid]
+        assert store.run(rid)["external_id"] == "recovered-id"
+    else:
+        assert result["recovered"] == result["refreshed"] == []
+        assert store.run(rid)["external_id"] == "winner"
     assert adapter.dispatched == []
 
 def test_exact_voluntary_return_never_closes_a_changed_assignment(

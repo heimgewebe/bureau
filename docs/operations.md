@@ -275,7 +275,10 @@ write transaction. A separate WAL reader sees the last committed state. Keep
 the callback read-only and local. The in-process adapter also holds Grabowski's
 task lock here. Reconciliation reads the run and its reservations in one
 snapshot and closes it before adapter recovery and observation. It compares
-the entire run and reservations again under the Bureau write transaction.
+the full assignment, reservations and successor again under the Bureau write
+transaction. A heartbeat changes only heartbeat_at and updated_at. It does
+not invalidate the observation. Stale-worker detection uses the current
+heartbeat from the write transaction.
 A changed binding discards the result until the next reconciliation. This
 path never initiates a dispatch and never relies on a lock timeout.
 

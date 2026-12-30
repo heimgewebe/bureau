@@ -9544,10 +9544,15 @@ class Dispatcher(legacy.Dispatcher):
         inspected_run_ids: set[str] = set()
         # No external I/O under BEGIN IMMEDIATE. In particular a dispatch
         # can already hold the native task lock when it needs Bureau.
-        def reservations(db: sqlite3.Connection, rid: str) -> list[sqlite3.Row]:
-            return db.execute(
-                "SELECT * FROM reservations WHERE run_id=? ORDER BY resource_id", (rid,)
-            ).fetchall()
+        def binding(db: sqlite3.Connection, row: sqlite3.Row) -> tuple:
+            # Include the private envelope and all reservation columns. Only
+            # timestamps advanced by a heartbeat are outside the assignment.
+            held = db.execute(
+                "SELECT * FROM reservations WHERE run_id=?", (row["run_id"],)
+            )
+            return self.store._dispatch_binding({
+                **dict(row), "reservations": [dict(item) for item in held],
+            })
 
         def successor(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str | None]:
             if row["external_system"] != PR_VERIFICATION_SYSTEM:
@@ -9560,11 +9565,11 @@ class Dispatcher(legacy.Dispatcher):
         with closing(self.store.connect()) as reader, reader:
             reader.execute("BEGIN")
             candidates = [
-                (row, reservations(reader, row["run_id"]), successor(reader, row))
+                (row, binding(reader, row), successor(reader, row))
                 for row in self.store.active_runs(reader)
             ]
 
-        for row, held, previous in candidates:
+        for row, expected, previous in candidates:
             rid = row["run_id"]
             inspected_run_ids.add(rid)
             system = row["external_system"]
@@ -9606,13 +9611,16 @@ class Dispatcher(legacy.Dispatcher):
                 current = connection.execute(
                     "SELECT * FROM runs WHERE run_id=?", (rid,)
                 ).fetchone()
-                if (current != row or reservations(connection, rid) != held
-                        or successor(connection, row) != previous):
+                if (current is None or binding(connection, current) != expected
+                        or successor(connection, current) != previous):
                     unobserved.append({
                         "run_id": rid, "system": system or "",
                         "reason": "assignment changed during reconciliation",
                     })
                     continue
+                # In particular, never orphan a freshly heartbeating worker
+                # using the timestamp from the earlier read transaction.
+                row = current
                 path = self.store.envelope_path(row["run_id"])
                 if not path.exists():
                     legacy.atomic_write(

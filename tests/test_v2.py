@@ -3826,9 +3826,11 @@ def test_dispatch_precommit_rollback_and_resume(registry_factory, tmp_path, monk
             raise StateError("prepared read failed")
         return row
 
-    with patch.object(store, "_run_on", side_effect=fail_prepared_read):
-        with pytest.raises(StateError, match="prepared read failed"):
-            dispatcher.dispatch_run(rid, **args)
+    with (
+        patch.object(store, "_run_on", side_effect=fail_prepared_read),
+        pytest.raises(StateError, match="prepared read failed"),
+    ):
+        dispatcher.dispatch_run(rid, **args)
     assert not adapter.dispatched
     _, reopened, successor = setup(root, tmp_path, monkeypatch, AdapterRegistry([adapter]))
     assert reopened.run(rid) == before
@@ -3844,9 +3846,11 @@ def test_dispatch_precommit_rollback_and_resume(registry_factory, tmp_path, monk
         successor.dispatch_run(rid, **args, verify_receipt=missing_receipt)
     assert reopened.run(rid)["external_state"] == "dispatching"
     assert reopened.run(rid)["external_id"] is None
-    with patch.object(adapter, "recover", return_value=None):
-        with pytest.raises(StateError, match="dispatch binding missing; reconcile only"):
-            successor.dispatch_run(rid, **args)
+    with (
+        patch.object(adapter, "recover", return_value=None),
+        pytest.raises(StateError, match="dispatch binding missing; reconcile only"),
+    ):
+        successor.dispatch_run(rid, **args)
     assert len(adapter.dispatched) == 1
     assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "recovered"
     assert successor.dispatch_run(rid, **args)["dispatch"]["status"] == "existing"

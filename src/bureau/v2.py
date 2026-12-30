@@ -8767,7 +8767,8 @@ class Dispatcher(legacy.Dispatcher):
         A resumed process cannot infer non-delivery from an empty lookup.
         """
         run = self.store.run(run_id)
-        if (run["state"] not in legacy.ACTIVE_STATES or not worker_id or run["worker_id"] != worker_id
+        if (run["state"] not in legacy.ACTIVE_STATES or not worker_id
+                or run["worker_id"] != worker_id
                 or run["envelope_sha256"] != expected_envelope_sha256):
             raise legacy.StateError("dispatch assignment changed")
         approved = require_approval(

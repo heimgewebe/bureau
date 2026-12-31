@@ -9125,8 +9125,9 @@ def test_terminal_pr_handoff(registry_factory, tmp_path, monkeypatch, case):
         assert current["heartbeat_at"] == orphan["heartbeat_at"]
 
 
+@pytest.mark.parametrize("reentered", [False, True])
 def test_pr_verification_native_journal_and_atomic_receipt_recovery(
-    registry_factory, tmp_path, monkeypatch
+    registry_factory, tmp_path, monkeypatch, reentered,
 ):
     registry, store, _, run, intent, database, head, _ = _pr_handoff_fixture(
         registry_factory, tmp_path, monkeypatch
@@ -9205,6 +9206,35 @@ def test_pr_verification_native_journal_and_atomic_receipt_recovery(
     with pytest.raises(StateError, match="receipt binding drift"):
         bureau_v2.reconcile_pr_handoff_release(store, run_id, resource_db=database)
     assert store.run(run_id)["reservations"] == run["reservations"]
+    if reentered:
+        # Exercise the entire receipt reader. The final owner still matches
+        # even when an intermediate generation has been omitted.
+        first, *others = receipt["released"]
+        key = first["resource_key"]
+
+        def successor(previous, digit):
+            start = previous["expires_at_unix"] + 1
+            return dict(previous, acquired_at_unix=start, updated_at_unix=start,
+                        expires_at_unix=start + 60, metadata_sha256=digit * 64)
+
+        middle = successor(first, "b")
+        last = successor(middle, "c")
+        receipt.pop("receipt_sha256")
+        receipt.update(released=[last, *others], released_at_unix=last["updated_at_unix"])
+        links = [[first, middle], [middle, last]]
+        for history in ({}, {key: links[1:]}, {key: links[:1]}, {"foreign": links}):
+            incomplete = dict(receipt, reentries=history)
+            incomplete["receipt_sha256"] = legacy.sha256_json(incomplete)
+            with sqlite3.connect(database) as connection:
+                connection.execute(
+                    "UPDATE metadata SET value=? WHERE key=?",
+                    (legacy.canonical_json(incomplete), receipt_key),
+                )
+            with pytest.raises(StateError, match=r"lineage drift|history keys invalid"):
+                bureau_v2.reconcile_pr_handoff_release(store, run_id, resource_db=database)
+            assert store.run(run_id)["reservations"] == run["reservations"]
+        receipt["reentries"] = {key: links}
+        receipt["receipt_sha256"] = legacy.sha256_json(receipt)
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE metadata SET value=? WHERE key=?",

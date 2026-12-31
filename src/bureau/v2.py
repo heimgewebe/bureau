@@ -13044,6 +13044,13 @@ def _pr_continuity(before, after, links):
         return False
 
 
+# Reviewed disposal of one expired generation after irreversible PR retirement.
+# This pin covers the full input, including both snapshots and the reservation.
+# It is not a continuity proof. Retain the reader after writer expiry for replay.
+_RETIRED_EXPIRY_CASE = "4085e4c107603f8424b7ec797796c59a875e1cd344bd7aeff48edb6f59314d3a"
+_RETIRED_EXPIRY_END = 1798761600  # 2027-01-01 UTC
+
+
 def _native_pr_owner_release_receipt(
     run: dict[str, Any],
     envelope: dict[str, Any],
@@ -13104,6 +13111,22 @@ def _native_pr_owner_release_receipt(
         or [item.get("resource_key") for item in released] != keys
     ):
         raise legacy.StateError("native PR owner release snapshots incomplete")
+    if "unproven_history_expiry" in receipt:
+        case = legacy.sha256_json([
+            "retired-pr-expiry-v1", run["run_id"], intent["intent_sha256"],
+            expected["publication_sha256"], original, released, run.get("reservations"),
+        ])
+        if (
+            case != _RETIRED_EXPIRY_CASE
+            or receipt["unproven_history_expiry"] != case
+            or "reentries" in receipt
+            or run.get("external_state") != "succeeded"
+            or not released
+            or not max(item["expires_at_unix"] for item in released)
+            < receipt["released_at_unix"] < _RETIRED_EXPIRY_END
+        ):
+            raise legacy.StateError("retired PR expiry decision drift")
+        return receipt
     histories = receipt.get("reentries", {})
     if not isinstance(histories, dict) or set(histories).difference(keys):
         raise legacy.StateError("native PR owner release history keys invalid")
@@ -13193,9 +13216,14 @@ def _confirm_pr_handoff_owner_release(
                 key: value for key, value in run.items() if key != "reservations"
             }:
                 raise legacy.StateError("PR handoff release run changed before commit")
-            _pr_handoff_publication(connection, run)
+            publication = _pr_handoff_publication(connection, run)
             if _pr_handoff_release_confirmed(connection, run):
                 return {"status": "already-confirmed", "run": run}
+            if "unproven_history_expiry" in receipt and (
+                store._run_on(connection, run_id)["reservations"] != run["reservations"]
+                or legacy.sha256_json(publication) != receipt["publication_sha256"]
+            ):
+                raise legacy.StateError("retired PR reservation or publication changed")
             connection.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
             store.event(connection, "run-heartbeat", {
                 "source": "pr-verification-owner-release",

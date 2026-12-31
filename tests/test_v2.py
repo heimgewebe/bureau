@@ -9125,13 +9125,17 @@ def test_terminal_pr_handoff(registry_factory, tmp_path, monkeypatch, case):
         assert current["heartbeat_at"] == orphan["heartbeat_at"]
 
 
-@pytest.mark.parametrize("reentered", [False, True])
+@pytest.mark.parametrize("reentered", [False, True, "expiry"])
 def test_pr_verification_native_journal_and_atomic_receipt_recovery(
     registry_factory, tmp_path, monkeypatch, reentered,
 ):
-    registry, store, _, run, intent, database, head, _ = _pr_handoff_fixture(
+    registry, store, _, run, intent, database, head, pr = _pr_handoff_fixture(
         registry_factory, tmp_path, monkeypatch
     )
+    if reentered == "expiry":
+        pr.update(
+            state="closed", merged=True, merged_at=legacy.utc_now(), merge_commit_sha="b" * 40
+        )
     run_id = run["run_id"]
     journal = database.parent / "bureau-pickup" / "runs" / run_id
     journal.parent.parent.mkdir(mode=0o700)
@@ -9233,7 +9237,40 @@ def test_pr_verification_native_journal_and_atomic_receipt_recovery(
             with pytest.raises(StateError, match=r"lineage drift|history keys invalid"):
                 bureau_v2.reconcile_pr_handoff_release(store, run_id, resource_db=database)
             assert store.run(run_id)["reservations"] == run["reservations"]
-        receipt["reentries"] = {key: links}
+        if reentered == "expiry":
+            current = store.run(run_id)
+            case = legacy.sha256_json([
+                "retired-pr-expiry-v1", run_id, intent["intent_sha256"],
+                receipt["publication_sha256"], envelope["lease_binding"]["lease_snapshots"],
+                receipt["released"], current["reservations"],
+            ])
+            stamp = max(row["expires_at_unix"] for row in receipt["released"]) + 1
+            receipt.update(unproven_history_expiry=case, released_at_unix=stamp)
+            monkeypatch.setattr(bureau_v2, "_RETIRED_EXPIRY_END", stamp + 1)
+
+            def verify(**changes):
+                candidate = {**receipt, **changes}
+                candidate["receipt_sha256"] = legacy.sha256_json(candidate)
+                with sqlite3.connect(database) as connection:
+                    connection.execute(
+                        "UPDATE metadata SET value=? WHERE key=?",
+                        (legacy.canonical_json(candidate), receipt_key),
+                    )
+                return bureau_v2.reconcile_pr_handoff_release(store, run_id, resource_db=database)
+
+            with pytest.raises(StateError, match="expiry decision drift"):
+                verify()
+            monkeypatch.setattr(bureau_v2, "_RETIRED_EXPIRY_CASE", case)
+            for change in [
+                {"released_at_unix": stamp - 1}, {"released_at_unix": stamp + 1},
+                {"unproven_history_expiry": "0" * 64}, {"reentries": {}},
+                {"released": [dict(last, metadata_sha256="e" * 64), *others]},
+            ]:
+                with pytest.raises(StateError, match="expiry decision drift"):
+                    verify(**change)
+                assert store.run(run_id)["reservations"] == current["reservations"]
+        else:
+            receipt["reentries"] = {key: links}
         receipt["receipt_sha256"] = legacy.sha256_json(receipt)
     with sqlite3.connect(database) as connection:
         connection.execute(

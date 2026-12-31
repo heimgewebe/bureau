@@ -8795,6 +8795,27 @@ def test_pr_verification_handoff_releases_worker_slot_not_task_slot(
     assert StateStore(store.path).run(next_run["run_id"])["state"] == "assigned"
 
 
+def test_pr_continuity_needs_every_generation():
+    base = dict(resource_key="repo:/test", owner_id="bureau-run:example",
+                acquired_at_unix=10, updated_at_unix=11, expires_at_unix=30, metadata_sha256="a"*64)
+    old = dict(base, updated_at_unix=19, expires_at_unix=38)
+    second = dict(base, acquired_at_unix=39, updated_at_unix=39, expires_at_unix=49,
+                  metadata_sha256="b"*64)
+    current = dict(second, updated_at_unix=41, expires_at_unix=51)
+    links = [[old, second]]
+    check = bureau_v2._pr_continuity
+    assert check(base, old, [])
+    assert check(base, current, links)
+    assert not check(base, current, [])
+    assert not check(base, current, [[dict(old, expires_at_unix=40), second]])
+    assert not check(base, current, [[dict(old, updated_at_unix=True), second]])
+    assert not check(base, current, [[dict(old, metadata_sha256="b"*64), second]])
+    assert not check(base, current, [[old, dict(second, owner_id="foreign")]])
+    assert not check(base, current, [[old, dict(second, resource_key="repo:/other")]])
+    assert not check(base, current, [[old, None]])
+    assert not check(base, current, links * 2)
+
+
 def test_pr_verification_handoff_requires_native_retirement(
     registry_factory, tmp_path, monkeypatch
 ):

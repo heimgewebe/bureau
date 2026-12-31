@@ -13009,6 +13009,41 @@ def record_native_pr_writer_retirement(
     )
 
 
+def _pr_renewed(before, after):
+    """Same generation, allowing only monotone heartbeat movement."""
+    return (
+        all(after[k] == before[k] for k in (
+            "owner_id", "resource_key", "metadata_sha256", "acquired_at_unix",
+        ))
+        and all(type(s[k]) is int for s in (before, after)
+                for k in ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
+        and before["acquired_at_unix"] <= before["updated_at_unix"] < before["expires_at_unix"]
+        and before["updated_at_unix"] <= after["updated_at_unix"] < after["expires_at_unix"]
+        and before["expires_at_unix"] <= after["expires_at_unix"]
+    )
+
+
+def _pr_continuity(before, after, links):
+    """Replay only the resource writer's atomic expired-owner transitions."""
+    try:
+        if not isinstance(links, list) or len(links) > 128:
+            return False
+        for expired, acquired in links:
+            if (not _pr_renewed(before, expired)
+                    or not _pr_renewed(acquired, acquired)
+                    or acquired["resource_key"] != expired["resource_key"]
+                    or acquired["owner_id"] != expired["owner_id"]
+                    or expired["expires_at_unix"] > acquired["acquired_at_unix"]
+                    or acquired["updated_at_unix"] != acquired["acquired_at_unix"]
+                    or not isinstance(acquired["metadata_sha256"], str)
+                    or re.fullmatch("[0-9a-f]{64}", acquired["metadata_sha256"]) is None):
+                return False
+            before = acquired
+        return _pr_renewed(before, after)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def _native_pr_owner_release_receipt(
     run: dict[str, Any],
     envelope: dict[str, Any],
@@ -13069,16 +13104,12 @@ def _native_pr_owner_release_receipt(
         or [item.get("resource_key") for item in released] != keys
     ):
         raise legacy.StateError("native PR owner release snapshots incomplete")
+    histories = receipt.get("reentries", {})
+    if not isinstance(histories, dict) or set(histories).difference(keys):
+        raise legacy.StateError("native PR owner release history keys invalid")
     for before, after in zip(original, released, strict=True):
-        if (
-            after.get("owner_id") != owner
-            or any(after.get(key) != before.get(key) for key in (
-                "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
-            ))
-            or any(type(after.get(key)) is not int or type(before.get(key)) is not int
-                   or after[key] < before[key]
-                   for key in ("updated_at_unix", "expires_at_unix"))
-        ):
+        if (after.get("owner_id") != owner
+                or not _pr_continuity(before, after, histories.get(before["resource_key"], []))):
             raise legacy.StateError("native PR owner release original lineage drift")
     return receipt
 

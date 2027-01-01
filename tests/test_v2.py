@@ -6829,7 +6829,8 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     ):
         resource_path = root / "registry/resources/1.json"
         resource = json.loads(resource_path.read_text())
-        if revision_case in {"unchanged-repo", "unchanged-implicit"} or revision_case.startswith("add-projected"):
+        if (revision_case in {"unchanged-repo", "unchanged-implicit"}
+                or revision_case.startswith("add-projected")):
             resource["grabowski_key"] = f"repo:{root}"
         resource_path.write_text(json.dumps(resource))
         task_path = next((root / "registry/tasks").glob("*.json"))

@@ -6901,7 +6901,8 @@ class StateStore:
                         if not _periodic_pickup_expiry_proven(
                             intent, binding, resource_connection,
                             resource_db=resource_db, now=now,
-                            activity=heartbeat.get("activity_id") if stale_unbound_activity else None,
+                            activity=(heartbeat.get("activity_id")
+                                      if stale_unbound_activity else None),
                             run=row,
                         ):
                             result["preserved"].append(

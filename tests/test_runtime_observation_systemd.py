@@ -265,7 +265,8 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
                 groups=[dict(group=keys[0], method="same-owner-rebind",
                              reacquired_resource_keys=keys, resource_keys=keys)],
                 external_binding=dict(external_id=None, external_observed_at=None,
-                                      external_system=None, external_state=None, external_unbound=True),
+                                      external_system=None, external_state=None,
+                                      external_unbound=True),
                 lease_generation=[snap], lease_generation_sha256=v2.legacy.sha256_json([snap]),
             )
             if case == "repair_envelope":

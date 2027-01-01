@@ -1936,10 +1936,12 @@ def main(argv: list[str] | None = None) -> int:
             and registry_selection == "canonical-runtime-default"
             and _CLI_RUNTIME_IDENTITY.get("module", {}).get("source_kind") == "immutable-release"
             and _CLI_RUNTIME_IDENTITY.get("manifest", {}).get("valid") is True
-            and _CLI_RUNTIME_IDENTITY.get("compatibility", {}).get("status") == "canonical-read-only"
+            and _CLI_RUNTIME_IDENTITY.get("compatibility", {}).get("status")
+            == "canonical-read-only"
             and canonical_registry.get("valid") is True
             and canonical_registry.get("root") == str(root)
-            and _CLI_RUNTIME_IDENTITY.get("registry", {}).get("role") == "canonical-runtime-snapshot"
+            and _CLI_RUNTIME_IDENTITY.get("registry", {}).get("role")
+            == "canonical-runtime-snapshot"
             and _CLI_RUNTIME_IDENTITY["registry"].get("root") == str(root)
         ):
             store = ReadOnlyStateStore(state_path, state_root)

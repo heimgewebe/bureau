@@ -954,6 +954,44 @@ def test_run_and_runs_cli_include_common_heartbeat_projection(
         assert projected_run["heartbeat_projection"]["activity_id"] == ("normal-run-output")
 
 
+def test_run_progress_reuses_verified_default_but_reloads_run(
+    registry_factory, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    root, store, run = _claim(registry_factory, tmp_path)
+    identity = _canonical_runtime_identity(root)
+    identity["module"] = {"source_kind": "immutable-release"}
+    monkeypatch.setattr(bureau_cli, "bureau_runtime_identity", lambda *a, **kw: identity)
+    args = ["--state-root", str(store.state_root), "--json", "run", run["run_id"], "--progress"]
+    assert bureau_cli.main(["--root", str(root), *args]) == 0
+    expected = json.loads(capsys.readouterr().out)["result"]
+    monkeypatch.setattr(
+        bureau_cli, "resolve_registry_root", lambda _: (root, "canonical-runtime-default")
+    )
+    loads = []
+    load = Registry.load
+    monkeypatch.setattr(Registry, "load", lambda path: loads.append(path) or load(path))
+    assert bureau_cli.main(args) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["result"] == expected
+    assert first["runtime_identity"]["command_effect_scope"] == "read_only"
+    assert loads == []
+    store.bind(run["run_id"], "grabowski-task", "changed-between-reads")
+    assert bureau_cli.main(args) == 0
+    updated = json.loads(capsys.readouterr().out)["result"]
+    assert updated["external_id"] == "changed-between-reads"
+    assert "acceptance_progress" in updated and "heartbeat_projection" in updated
+    assert loads == []
+    identity["module"]["source_kind"] = "checkout"
+    assert bureau_cli.main(args) == 0
+    capsys.readouterr()
+    assert loads == [root]
+    identity["module"]["source_kind"] = "immutable-release"
+    identity["manifest"]["canonical_registry"]["valid"] = False
+    assert bureau_cli.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["result"]["status"] == "canonical-registry-invalid"
+    assert loads == [root]
+
+
 def test_run_summary_is_bounded_and_separate_from_acceptance(
     registry_factory, tmp_path: Path, monkeypatch, capsys
 ) -> None:

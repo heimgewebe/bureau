@@ -161,6 +161,14 @@ def test_timers_reference_their_services_and_persist() -> None:
         ("metadata_drift", False),
         ("unavailable_db", False),
         ("bound_expired", True),
+        ("bound_repair", True),
+        ("bound_repair_live", False),
+        ("bound_repair_missing", False),
+        ("bound_repair_removed", False),
+        ("bound_repair_changed", False),
+        ("bound_repair_envelope", False),
+        ("bound_repair_hash", False),
+        ("bound_repair_foreign", False),
         ("bound_expired_removed", True),
         ("bound_fresh_heartbeat", False),
         ("bound_still_live", False),
@@ -184,7 +192,25 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
     from bureau import v2
 
     root = registry_factory(1, mode="write")
-    task_id = prepare_coordinated_registry(root)
+    import json
+
+    if case.startswith("bound_repair"):
+        from test_v2 import init_clean_origin_main
+
+        path = next((root / "registry/tasks").glob("*.json"))
+        spec = json.loads(path.read_text())
+        spec["execution"]["policy"] = "review-before-effect"
+        spec["execution"].pop("grabowski_resources", None)
+        spec["claims"] = [dict(spec["claims"][0], resource="repo", isolation="worktree")]
+        resource = root / "registry/resources/1.json"
+        item = json.loads(resource.read_text())
+        item["grabowski_key"] = f"repo:{root}"
+        resource.write_text(json.dumps(item))
+        path.write_text(json.dumps(spec))
+        init_clean_origin_main(root)
+        task_id = spec["id"]
+    else:
+        task_id = prepare_coordinated_registry(root)
     registry, store, dispatcher = setup(root, tmp_path, monkeypatch)
     intent = dispatcher.claim_intent(
         "operator", ("repository",), task_id=task_id,
@@ -208,10 +234,58 @@ def test_periodic_reconcile_preserves_exact_execution_and_lease_boundaries(
         from bureau import bound_activity
 
         run = store.run(run_id)
+        activity_id = "periodic-exact-unbound-test"
+        if case.startswith("repair"):
+            keys = intent["required_resource_keys"]
+            assert len(keys) == 1 and keys[0].startswith("repo:")
+            with sqlite3.connect(database) as leases:
+                leases.row_factory = sqlite3.Row
+                leases.execute(
+                    "UPDATE leases SET updated_at_unix=expires_at_unix+2,"
+                    "expires_at_unix=expires_at_unix+?",
+                    (9000 if case == "repair_live" else 600,),
+                )
+                snap = dict(leases.execute(
+                    "SELECT resource_key,owner_id,acquired_at_unix,updated_at_unix,"
+                    "expires_at_unix,metadata_sha256 FROM leases"
+                ).fetchone())
+                if case == "repair_changed":
+                    leases.execute("UPDATE leases SET expires_at_unix=expires_at_unix+1")
+                if case == "repair_removed":
+                    leases.execute("DELETE FROM leases")
+                if case == "repair_foreign":
+                    leases.execute("UPDATE leases SET owner_id='foreign'")
+            heartbeat_at = actual_now + timedelta(seconds=3610)
+            proof = {k: run[k] for k in (
+                "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256", "envelope_sha256",
+            )}
+            proof.update(
+                schema_version=1, kind="grabowski_bureau_pickup_lease_reacquire",
+                claim_intent_sha256=intent["intent_sha256"], resource_keys=keys,
+                groups=[dict(group=keys[0], method="same-owner-rebind",
+                             reacquired_resource_keys=keys, resource_keys=keys)],
+                external_binding=dict(external_id=None, external_observed_at=None,
+                                      external_system=None, external_state=None, external_unbound=True),
+                lease_generation=[snap], lease_generation_sha256=v2.legacy.sha256_json([snap]),
+            )
+            if case == "repair_envelope":
+                proof["envelope_sha256"] = "0"*64
+            digest = v2.legacy.sha256_json(proof)
+            activity_id = "lease-repair:" + digest
+            if case != "repair_missing":
+                journal = database.parent
+                for part in ("bureau-pickup", "runs", run_id):
+                    journal /= part
+                    journal.mkdir(mode=0o700)
+                if case == "repair_hash":
+                    proof["worker_id"] = "changed"
+                proof_path = journal / f"lease-repair-obligation-{digest}.json"
+                proof_path.write_text(json.dumps(dict(proof, receipt_sha256=digest)))
+                proof_path.chmod(0o600)
         with monkeypatch.context() as activity_clock:
             activity_clock.setattr(bound_activity, "utc_now", lambda: heartbeat_at.isoformat())
             bound_activity.bound_activity_heartbeat(
-                store, root, run_id, activity_id="periodic-exact-unbound-test",
+                store, root, run_id, activity_id=activity_id,
                 task_id=task_id, worker_id=run["worker_id"],
                 task_sha256=run["task_sha256"], plan_sha256=run["plan_sha256"],
                 envelope_sha256=run["envelope_sha256"], external_unbound=True,

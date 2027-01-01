@@ -6824,12 +6824,12 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     for name in ("leased-component", "provider-catalog.json", "other.json"):
         (root / name).write_text("{}")
     if (
-        revision_case in {"unchanged-repo", "unchanged-published"}
+        revision_case in {"unchanged-repo", "unchanged-published", "unchanged-implicit"}
         or revision_case.startswith("add-projected")
     ):
         resource_path = root / "registry/resources/1.json"
         resource = json.loads(resource_path.read_text())
-        if revision_case == "unchanged-repo" or revision_case.startswith("add-projected"):
+        if revision_case in {"unchanged-repo", "unchanged-implicit"} or revision_case.startswith("add-projected"):
             resource["grabowski_key"] = f"repo:{root}"
         resource_path.write_text(json.dumps(resource))
         task_path = next((root / "registry/tasks").glob("*.json"))
@@ -6837,6 +6837,14 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
         spec["claims"][0]["resource"] = "repo"
         task_path.write_text(json.dumps(spec))
     task_id = prepare_coordinated_registry(root)
+    if revision_case == "unchanged-implicit":
+        spec = json.loads(task_path.read_text())
+        del spec["execution"]["grabowski_resources"]
+        spec["claims"] = [dict(spec["claims"][0], isolation="worktree")]
+        task_path.write_text(json.dumps(spec))
+        git_output(root, "add", "registry")
+        git_output(root, "commit", "-m", "implicit repository guard")
+        git_output(root, "update-ref", "refs/remotes/origin/main", "HEAD")
     if revision_case.startswith("unchanged-multirepo"):
         secondary = tmp_path / "secondary-repo"
         secondary.mkdir()
@@ -6929,8 +6937,8 @@ def _scope_amendment_fixture(registry_factory, tmp_path, monkeypatch, *, revisio
     assert current is not None
     revised = json.loads(json.dumps(current["spec"]))
     new_key = f"path:{root / 'provider-catalog.json'}"
-    paths = revised["execution"]["grabowski_resources"]
     if not revision_case.startswith("unchanged"):
+        paths = revised["execution"]["grabowski_resources"]
         if revision_case == "remove":
             paths[:] = [new_key]
         elif revision_case == "directory":
@@ -7292,7 +7300,7 @@ def test_orphan_scope_amendment_rejects_drift_and_inexact_new_lease(
 
 @pytest.mark.parametrize("revision_case", [
     "unchanged", "unchanged-repo", "unchanged-dirty", "unchanged-multirepo",
-    "unchanged-published",
+    "unchanged-published", "unchanged-implicit",
 ])
 def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     registry_factory, tmp_path, monkeypatch, revision_case
@@ -7317,6 +7325,15 @@ def test_orphan_same_scope_successor_preserves_run_and_uses_fresh_leases(
     # history may have been reclaimed by the time the owner requests recovery.
     with sqlite3.connect(database) as target:
         target.execute("DELETE FROM leases")
+    if revision_case == "unchanged-implicit":
+        assert original["required_resource_keys"] == [f"repo:{original['workspace']['repository']}"]
+        clean = retained_file.read_bytes()
+        retained_file.write_text("unapproved edit")
+        with pytest.raises(StateError):
+            dispatcher.resume_orphaned_run(run_id, **arguments)
+        assert store.run(run_id) == orphaned
+        assert retained_file.read_text() == "unapproved edit"
+        retained_file.write_bytes(clean)
     if revision_case == "unchanged-repo":
         # A new open PR can narrow the ordinary *new* claim to file keys.
         # Recovery must still acquire the original guard, with fresh evidence.

@@ -4061,7 +4061,19 @@ def _scope_amendment(
         publication_idempotency_key = mutations[0]["idempotency_key"]
     old_keys = before["execution"].get("grabowski_resources")
     new_keys = task.execution.get("grabowski_resources")
-    if any(
+    # The registry may supply the only repository guard. An omitted file
+    # list is never an additive grant or authority to retain local edits.
+    implicit = (same_scope and not active
+                and "grabowski_resources" not in before["execution"]
+                and "grabowski_resources" not in task.execution
+                and task.mode == "interactive-agent" and task.policy == "review-before-effect"
+                and len(task.claims) == 1 and task.claims[0].mode == "write"
+                and task.claims[0].isolation == "worktree"
+                and required_keys == [f"repo:{task.execution.get('working_repository')}"]
+                and original.get("required_resource_keys") == required_keys)
+    if implicit:
+        old_keys, new_keys = [], []
+    elif any(
         not isinstance(keys, list) or not keys
         or any(not isinstance(key, str) for key in keys)
         or len(set(keys)) != len(keys)
@@ -4129,7 +4141,8 @@ def _scope_amendment(
     # Native publication may replace only its own provenance metadata.
     # All other operational semantics, including acceptance, stay unchanged.
     revised = json.loads(legacy.canonical_json(task.raw))
-    revised["execution"]["grabowski_resources"] = old_keys
+    if not implicit:
+        revised["execution"]["grabowski_resources"] = old_keys
     baseline = json.loads(legacy.canonical_json(before))
     for spec in (baseline, revised):
         if isinstance(spec.get("metadata"), dict):
@@ -4278,6 +4291,9 @@ def _scope_amendment(
             previous_run_id=row["run_id"], head_oid=workspace_preimage["head"],
             same_run_recovery=True,
         )
+        if implicit and (workspace_preimage["head"] != envelope["baseline_commit"]
+                         or retained_patch is not None):
+            raise legacy.StateError("implicit guard requires clean original baseline")
         if observe_original_workspace() != workspace_preimage:
             raise legacy.StateError("scope amendment retained workspace preimage changed")
     if active:

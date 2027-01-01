@@ -6901,6 +6901,9 @@ class StateStore:
                         if not _periodic_pickup_expiry_proven(
                             intent, binding, resource_connection,
                             resource_db=resource_db, now=now,
+                            activity=(heartbeat.get("activity_id")
+                                      if stale_unbound_activity else None),
+                            run=row,
                         ):
                             result["preserved"].append(
                                 {"run_id": run_id, "reason": "lease-expiry-not-proven"}
@@ -10607,6 +10610,53 @@ def _historical_pickup_lease_status(
     }
 
 
+def _expired_rebind_proven(
+    resource_db: Path, run: sqlite3.Row, intent: dict[str, Any], digest: str,
+    original: dict[str, Any], current: dict[str, Any], expiry: int,
+) -> bool:
+    """Only an exact, unbound, single-repo repair can supersede the original."""
+    keys = intent["required_resource_keys"]
+    if (
+        len(keys) != 1 or not keys[0].startswith("repo:")
+        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        or not re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}", run["run_id"])
+        or any(current[k] != original[k] for k in (
+            "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
+        ))
+        or not (original["expires_at_unix"] <= current["updated_at_unix"]
+                < current["expires_at_unix"] <= expiry)
+        or current["updated_at_unix"] > legacy.parse_time(run["heartbeat_at"]).timestamp()
+    ):
+        return False
+
+    journal = resource_db.parent / "bureau-pickup" / "runs" / run["run_id"]
+    try:
+        proof = _read_pickup_evidence(journal, f"lease-repair-obligation-{digest}.json", None)
+    except (OSError, legacy.StateError):
+        return False
+    return (
+        proof.pop("receipt_sha256", None) == digest
+        and legacy.sha256_json(proof) == digest
+        and proof.get("schema_version") == 1
+        and proof.get("kind") == "grabowski_bureau_pickup_lease_reacquire"
+        and all(proof.get(k) == run[k] for k in (
+            "run_id", "task_id", "worker_id", "task_sha256", "plan_sha256", "envelope_sha256",
+        ))
+        and proof.get("claim_intent_sha256") == intent["intent_sha256"]
+        and proof.get("resource_keys") == keys
+        and proof.get("groups") == [{
+            "group": keys[0], "method": "same-owner-rebind",
+            "reacquired_resource_keys": keys, "resource_keys": keys,
+        }]
+        and proof.get("external_binding") == {
+            "external_id": None, "external_observed_at": None, "external_state": None,
+            "external_system": None, "external_unbound": True,
+        }
+        and proof.get("lease_generation") == [current]
+        and proof.get("lease_generation_sha256") == legacy.sha256_json([current])
+    )
+
+
 def _periodic_pickup_expiry_proven(
     intent: dict[str, Any],
     binding: dict[str, Any],
@@ -10614,8 +10664,10 @@ def _periodic_pickup_expiry_proven(
     *,
     resource_db: Path,
     now: datetime,
+    activity: str | None = None,
+    run: sqlite3.Row | None = None,
 ) -> bool:
-    """Check original lease expiry and unchanged lineage under the writer barrier."""
+    """Require the original snapshot or its exact journaled, expired rebind."""
     keys = intent["required_resource_keys"]
     owner = intent["lease_owner_id"]
     material = {key: value for key, value in binding.items() if key != "lease_binding_sha256"}
@@ -10649,13 +10701,22 @@ def _periodic_pickup_expiry_proven(
                FROM leases WHERE resource_key=?""",
             (item["resource_key"],),
         ).fetchone()
+        repair = activity is not None and activity.startswith("lease-repair:")
         if row is None:
+            if repair:
+                return False
             continue
         observed = dict(row)
         metadata_json = observed.pop("metadata_json")
-        if observed != item or legacy.sha256_json(
-            json.loads(metadata_json)
-        ) != item["metadata_sha256"]:
+        if legacy.sha256_json(json.loads(metadata_json)) != item["metadata_sha256"]:
+            return False
+        if repair:
+            if run is None or not _expired_rebind_proven(
+                resource_db, run, intent, activity.removeprefix("lease-repair:"),
+                item, observed, expiry,
+            ):
+                return False
+        elif observed != item:
             return False
     # Reuse established contract validation after exact original snapshots
     # have been checked. Missing keys alone are never evidence of expiry.

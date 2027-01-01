@@ -747,6 +747,17 @@ def _runs_with_heartbeat_projections(
     ]
 
 
+def _run_progress(store: StateStore, run: dict[str, Any]) -> dict[str, Any]:
+    value = _runs_with_heartbeat_projections(store, [run])[0]
+    value["acceptance_progress"] = manual_acceptance_progress(store, run["run_id"])
+    # Preserve the frozen external_id. Only the validated journal
+    # may supply a later head, never a live branch tip.
+    successor = pr_head_successor(store, run)
+    if successor is not None:
+        value["pr_head_successor_sha"] = successor
+    return value
+
+
 def read_only_state_integrity(args: argparse.Namespace) -> dict[str, Any]:
     if args.state_db:
         state_path = Path(args.state_db).expanduser()
@@ -1916,6 +1927,26 @@ def main(argv: list[str] | None = None) -> int:
                 write_receipt(args.receipt_out, value)
             emit(value, args.json)
             return 0 if value["decision"] == "allow" else 2
+        # A run projection uses the frozen envelope and validated journal,
+        # not a Dispatcher or the global operational TaskSpec projection.
+        # Only the verified immutable default can reuse its snapshot check.
+        if (
+            args.command == "run" and args.progress
+            and effect_scope == _COMMAND_EFFECT_READ_ONLY
+            and registry_selection == "canonical-runtime-default"
+            and _CLI_RUNTIME_IDENTITY.get("module", {}).get("source_kind") == "immutable-release"
+            and _CLI_RUNTIME_IDENTITY.get("manifest", {}).get("valid") is True
+            and _CLI_RUNTIME_IDENTITY.get("compatibility", {}).get("status")
+            == "canonical-read-only"
+            and canonical_registry.get("valid") is True
+            and canonical_registry.get("root") == str(root)
+            and _CLI_RUNTIME_IDENTITY.get("registry", {}).get("role")
+            == "canonical-runtime-snapshot"
+            and _CLI_RUNTIME_IDENTITY["registry"].get("root") == str(root)
+        ):
+            store = ReadOnlyStateStore(state_path, state_root)
+            emit(_run_progress(store, store.run(args.run_id)), args.json)
+            return 0
         registry = Registry.load(root)
 
         if args.command == "doctor" and args.inventory == "broad-bureau-leases":
@@ -2486,15 +2517,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 value = {field: run[field] for field in fields}
                 value["reservation_count"] = len(run["reservations"])
+            elif args.progress:
+                value = _run_progress(store, run)
             else:
                 value = _runs_with_heartbeat_projections(store, [run])[0]
-                if args.progress:
-                    value["acceptance_progress"] = manual_acceptance_progress(store, args.run_id)
-                    # Preserve the frozen external_id. Only the validated journal
-                    # may supply a later head, never a live branch tip.
-                    successor = pr_head_successor(store, run)
-                    if successor is not None:
-                        value["pr_head_successor_sha"] = successor
         elif args.command == "bind":
             value = store.bind(args.run_id, args.system, args.external_id)
         elif args.command == "heartbeat":

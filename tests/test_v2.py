@@ -8758,6 +8758,67 @@ def test_pr_verification_handoff_preserves_run(registry_factory, tmp_path, monke
     )
 
 
+def test_active_pr_retirement_accepts_shallow_checkout_but_not_ancestry_or_dirty(
+    registry_factory, tmp_path, monkeypatch
+):
+    registry, store, _, run, intent, database, _, pr = _pr_handoff_fixture(
+        registry_factory, tmp_path, monkeypatch,
+    )
+    workspace = Path(run["workspace_path"])
+    git_output(workspace, "commit", "--allow-empty", "-m", "published change")
+    head = git_output(workspace, "rev-parse", "HEAD")
+    published = tmp_path / "published.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(workspace), str(published)],
+        capture_output=True, check=True,
+    )
+    # A real bounded Git fetch in an isolated fixture, not a crafted state flag.
+    git_output(workspace, "fetch", "--depth=1", published.as_uri(), "HEAD")
+    assert git_output(workspace, "rev-parse", "--is-shallow-repository") == "true"
+    assert git_output(workspace, "rev-list", "--count", "HEAD") == "1"
+    pr["head"]["sha"] = head
+    with pytest.raises(StateError, match="clean attached full checkout"):
+        bureau_v2._own_pr_convergence_observation(workspace, run["workspace_branch"])
+
+    def handoff(retired):
+        return bureau_v2._record_pr_verification_handoff(
+            registry, store, run["run_id"], 7, head,
+            verify_writer_retired=retired, resource_db=database,
+        )
+
+    dirty = workspace / "untracked-retirement-test"
+    dirty.write_text("still writing")
+    with pytest.raises(StateError, match="clean attached"):
+        handoff(lambda *_: pytest.fail("dirty checkout must not reach retirement"))
+    dirty.unlink()
+
+    from bureau.github_observer import OpenPullRequestObservationError
+    pr["head"]["sha"] = "0" * 40
+    with pytest.raises(OpenPullRequestObservationError, match="PR identity mismatch"):
+        handoff(lambda *_: pytest.fail("wrong published head must not reach retirement"))
+    pr["head"]["sha"] = head
+
+    def still_writing(*_):
+        raise StateError("native writer still running")
+
+    with pytest.raises(StateError, match="native writer still running"):
+        handoff(still_writing)
+    assert store.run(run["run_id"]) == run
+
+    def retired(current, envelope):
+        assert current["run_id"] == run["run_id"]
+        assert envelope["claim_intent"]["intent_sha256"] == intent["intent_sha256"]
+        return "a" * 64
+
+    result = handoff(retired)
+    assert result["status"] == "recorded"
+    assert result["run"]["state"] == "verifying"
+    assert result["run"]["reservations"] == run["reservations"]
+    assert result["publication"]["head_sha"] == head
+    assert result["release_confirmed"] is False
+    assert store.receipt(run["run_id"]) is None
+
+
 def test_pr_verification_handoff_releases_worker_slot_not_task_slot(
     registry_factory, tmp_path, monkeypatch
 ):
@@ -9009,7 +9070,7 @@ def test_terminal_pr_conflicts_follow_original_scope(broad, other, blocked):
 
 @pytest.mark.parametrize("case", [
     "lost-reply", "missing", "tampered", "claim", "scope", "checkout", "head", "audit",
-    "writer", "process", "registry", "rollback", "generation", "release", "drift",
+    "writer", "process", "registry", "rollback", "generation", "release", "drift", "shallow",
 ])
 def test_terminal_pr_handoff(registry_factory, tmp_path, monkeypatch, case):
     from datetime import datetime, timezone
@@ -9083,6 +9144,13 @@ def test_terminal_pr_handoff(registry_factory, tmp_path, monkeypatch, case):
         save("pr-retirement-{}.json", retirement), save("terminal-readback.json", terminal),
         save("release-result.json", release), audit["record_sha256"],
     )
+    if case == "shallow":
+        workspace = Path(run["workspace_path"])
+        shallow = Path(git_output(workspace, "rev-parse", "--git-path", "shallow"))
+        if not shallow.is_absolute():
+            shallow = workspace / shallow
+        shallow.write_text(head + "\n")
+        assert git_output(workspace, "rev-parse", "--is-shallow-repository") == "true"
     if case == "missing":
         (journal / "release-result.json").unlink()
     if case == "tampered":

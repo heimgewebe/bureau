@@ -2791,11 +2791,13 @@ def _own_pr_convergence_git(path: Path, *args: str) -> bytes:
 
 def _own_pr_convergence_observation(
     path: Path, branch: str, *, allow_scoped_dirty: bool = False,
+    require_full_history: bool = True,
 ) -> dict[str, Any]:
     """Prove physical checkout identity and index integrity.
 
     Same-run recovery and explicitly approved orphan transfers may defer the
-    clean check to exact patch observation.
+    clean check to exact patch observation. Only active published PR retirement
+    needs no ancestry proof; all recovery/convergence paths require full history.
     """
     def read(*args: str) -> bytes:
         return _own_pr_convergence_git(path, *args)
@@ -2804,7 +2806,9 @@ def _own_pr_convergence_observation(
         if (
             Path(os.fsdecode(read("rev-parse", "--show-toplevel").strip())) != path
             or read("symbolic-ref", "--short", "HEAD").decode("utf-8").strip() != branch
-            or read("rev-parse", "--is-shallow-repository").strip() != b"false"
+            or read("rev-parse", "--is-shallow-repository").strip() not in (
+                {b"false"} if require_full_history else {b"false", b"true"}
+            )
             or (not allow_scoped_dirty and read(
                 "status", "--porcelain=v1", "-z", "--untracked-files=all",
                 "--ignore-submodules=none"))
@@ -12835,7 +12839,13 @@ def _record_pr_verification_handoff(
             "status": "already-recorded", "run": run, "publication": publication,
             "release_confirmed": confirmed,
         }
-    checkout = _own_pr_convergence_observation(workspace, run["workspace_branch"])
+    # Active native retirement observes an exact published head, not an
+    # ancestry relation. Keep the full-history guard for historical terminal
+    # recovery and compare the identical physical/index observation at commit.
+    require_full_history = terminal is not None
+    checkout = _own_pr_convergence_observation(
+        workspace, run["workspace_branch"], require_full_history=require_full_history,
+    )
     if checkout["head"] != expected_head:
         raise legacy.StateError("PR handoff checkout head mismatch")
     publication = observe_run_pr_publication(run, repository, pull_request, expected_head)
@@ -12874,7 +12884,9 @@ def _record_pr_verification_handoff(
             or revision.plan_sha256 != run["plan_sha256"]
         ):
             raise legacy.StateError("PR handoff task or plan revision changed")
-        if _own_pr_convergence_observation(workspace, run["workspace_branch"]) != checkout:
+        if _own_pr_convergence_observation(
+            workspace, run["workspace_branch"], require_full_history=require_full_history,
+        ) != checkout:
             raise legacy.StateError("PR handoff checkout changed")
         if terminal:
             reason = _historical_orphaned_closeout_precondition_reason(connection, row)
